@@ -378,7 +378,7 @@ mod tests {
     fn sse_body(text: &str) -> String {
         format!(
             "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]}),
             json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}),
         )
     }

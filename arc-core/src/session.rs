@@ -201,6 +201,9 @@ pub enum Error {
     #[error("the model produced no reply")]
     EmptyReply,
 
+    #[error("the model stopped without a complete reply ({reason})")]
+    IncompleteReply { reason: &'static str },
+
     #[error("thinking update position exceeds transcript length")]
     InvalidThinkingPosition,
 
@@ -1610,13 +1613,23 @@ impl Engine {
                     self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)?;
                     None
                 }
-                Ending::Done(_) => {
+                Ending::Done(stop) => {
+                    let partial = stop.is_incomplete();
+                    if partial && text.is_empty() {
+                        if self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)? {
+                            continue;
+                        }
+                        span.record("outcome", stop.outcome());
+                        break Err(Error::IncompleteReply {
+                            reason: stop.outcome(),
+                        });
+                    }
                     let elapsed_ms = elapsed_ms_since(turn_start);
                     let seq = self.append_reply(
                         session_id,
                         turn_id,
                         &text,
-                        false,
+                        partial,
                         total_usage,
                         elapsed_ms,
                         grounding.clone().unwrap_or_default(),
@@ -1630,7 +1643,7 @@ impl Engine {
                     // the turn going instead of ending it unanswered
                     let steered =
                         self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)?;
-                    (!steered).then_some(seq)
+                    (!steered).then_some((seq, stop))
                 }
                 Ending::Cut { cancelled } if text.is_empty() => {
                     span.record("outcome", if cancelled { "cancelled" } else { "error" });
@@ -1683,7 +1696,7 @@ impl Engine {
                     break Err(error.into());
                 }
             };
-            if over_budget {
+            if over_budget && completed_seq.is_none_or(|(_, stop)| !stop.is_incomplete()) {
                 let cutoff = self.compaction_cutoff(session_id)?;
                 if cutoff > attempted_compaction {
                     attempted_compaction = cutoff;
@@ -1694,14 +1707,15 @@ impl Engine {
                     }
                 }
             }
-            if let Some(seq) = completed_seq {
-                span.record("outcome", "done");
+            if let Some((seq, stop)) = completed_seq {
+                let partial = stop.is_incomplete();
+                span.record("outcome", if partial { stop.outcome() } else { "done" });
                 span.record("assistant_seq", seq);
                 break Ok(Reply {
                     session_id: session_id.to_owned(),
                     seq,
                     usage: total_usage,
-                    partial: false,
+                    partial,
                     step_capped: last_step,
                     grounding_json: grounding.clone().unwrap_or_default(),
                     jobs,
@@ -2248,12 +2262,7 @@ impl Engine {
         )
     }
 
-    /// Replaces the session's transcript through a cutoff seq with one
-    /// summary the runner's own model writes. Returns whether a
-    /// `SessionCompacted` event was appended; `false` covers every reason it
-    /// wasn't — nothing to compact, a provider error, a summary that failed
-    /// validation — and the turn (or the hand-triggered `:compact`) is meant
-    /// to carry on uncompacted in every one of them.
+    /// Compacts an eligible prefix; failures leave its history untouched.
     #[tracing::instrument(
         name = "session.compact",
         skip_all,
@@ -2496,6 +2505,12 @@ impl Engine {
                 CompletionDelta::UnmeasuredDone {
                     stop: Stop::EndTurn,
                 } => finished = true,
+                CompletionDelta::Done { stop, .. } | CompletionDelta::UnmeasuredDone { stop } => {
+                    return Err(format!(
+                        "the model stopped before completing the summary ({})",
+                        stop.outcome()
+                    ));
+                }
             }
         }
         if !finished {
@@ -3887,6 +3902,164 @@ mod tests {
                 prose_entry(Role::Assistant as i32, "partial tex", true),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_stops_append_partial_replies_without_running_tools() {
+        for stop in [Stop::Truncated, Stop::Filtered, Stop::Incomplete] {
+            for measured in [false, true] {
+                let provider = ScriptedProvider::scripted(vec![vec![
+                    Ok(CompletionDelta::Text("partial reply".to_owned())),
+                    Ok(call("not-run", 0, "lookup", "{}")),
+                    Ok(if measured {
+                        CompletionDelta::Done {
+                            usage: usage(),
+                            stop,
+                        }
+                    } else {
+                        CompletionDelta::UnmeasuredDone { stop }
+                    }),
+                ]]);
+                let dir = TempDir::new().unwrap();
+                let (engine, run) =
+                    engine_with_tools(&provider, &dir, tools(&[("lookup", "unexpected", true)]));
+                let (tx, _rx) = channel();
+                let reply = engine.send_message(&run, None, "go", tx).await.unwrap();
+                assert!(reply.partial, "{stop:?}");
+                assert_eq!(reply.usage, measured.then(usage));
+                assert_eq!(provider.requests().len(), 1);
+                let events = replay_log(dir.path());
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    session_event::Event::ToolCallIssued(_)
+                        | session_event::Event::ToolResultRecorded(_)
+                )));
+                let assistant = events
+                    .iter()
+                    .find_map(|event| match event {
+                        session_event::Event::MessageAppended(message)
+                            if message.session_id == reply.session_id
+                                && message.role == Role::Assistant as i32 =>
+                        {
+                            Some(message)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(assistant.partial);
+                assert_eq!(assistant.content, "partial reply");
+                assert_eq!(
+                    assistant.input_tokens,
+                    if measured { usage().input_tokens } else { 0 }
+                );
+                assert_eq!(
+                    assistant.output_tokens,
+                    if measured { usage().output_tokens } else { 0 }
+                );
+                let expected = engine.transcript(&reply.session_id).unwrap();
+                drop(engine);
+                let (reopened, _) = reopened_engine(&provider, &dir, Registry::new(512));
+                assert_eq!(reopened.transcript(&reply.session_id).unwrap(), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_stops_without_visible_text_surface_the_reason() {
+        for stop in [Stop::Truncated, Stop::Filtered, Stop::Incomplete] {
+            for measured in [false, true] {
+                let provider = ScriptedProvider::scripted(vec![vec![
+                    Ok(CompletionDelta::Reasoning("not a reply".to_owned())),
+                    Ok(call("not-run", 0, "lookup", "{}")),
+                    Ok(if measured {
+                        CompletionDelta::Done {
+                            usage: usage(),
+                            stop,
+                        }
+                    } else {
+                        CompletionDelta::UnmeasuredDone { stop }
+                    }),
+                ]]);
+                let dir = TempDir::new().unwrap();
+                let (engine, run) =
+                    engine_with_tools(&provider, &dir, tools(&[("lookup", "unexpected", true)]));
+                let (tx, _rx) = channel();
+                let error = engine.send_message(&run, None, "go", tx).await.unwrap_err();
+                assert!(
+                    matches!(error, Error::IncompleteReply { reason } if reason == stop.outcome())
+                );
+                assert!(!replay_log(dir.path()).iter().any(|event| match event {
+                    session_event::Event::ToolCallIssued(_)
+                    | session_event::Event::ToolResultRecorded(_) => true,
+                    session_event::Event::MessageAppended(message) =>
+                        message.role == Role::Assistant as i32,
+                    _ => false,
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_stops_do_not_drop_queued_steering() {
+        for visible in [false, true] {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let mut after = Vec::new();
+            if visible {
+                after.push(Ok(CompletionDelta::Text("partial reply".to_owned())));
+            }
+            after.push(Ok(CompletionDelta::Done {
+                usage: usage(),
+                stop: Stop::Truncated,
+            }));
+            let provider = ScriptedProvider::scripted_steps(vec![
+                Step::Gated {
+                    before: vec![Ok(CompletionDelta::Reasoning("working".to_owned()))],
+                    notify: Arc::clone(&gate),
+                    after,
+                },
+                Step::Immediate(done_reply("answered the correction")),
+            ]);
+            let dir = TempDir::new().unwrap();
+            let (engine, run) = engine(&provider, &dir);
+            let engine = Arc::new(engine);
+            let (tx, mut rx) = channel();
+            let handle = tokio::spawn({
+                let engine = Arc::clone(&engine);
+                async move { engine.send_message(&run, None, "go", tx).await }
+            });
+            let id = match rx.recv().await.unwrap() {
+                EngineEvent::Accepted { session_id } => session_id,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                EngineEvent::Reasoning("working".to_owned())
+            );
+            assert!(engine.queue_message(&id, "use this correction", Source::User));
+            gate.notify_one();
+            let reply = handle.await.unwrap().unwrap();
+            assert!(!reply.partial);
+            assert_eq!(provider.requests().len(), 2);
+            assert!(provider.requests()[1].messages.iter().any(|message| matches!(
+                message,
+                Message::Text { role: Role::User, content, .. } if content == "use this correction"
+            )));
+            let history = replay_log(dir.path());
+            assert!(history.iter().any(|event| matches!(
+                event,
+                session_event::Event::MessageAppended(message) if message.content == "use this correction"
+            )));
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|event| matches!(
+                        event,
+                        session_event::Event::MessageAppended(message) if message.partial
+                    ))
+                    .count(),
+                usize::from(visible)
+            );
+        }
     }
 
     #[tokio::test]
@@ -6860,6 +7033,111 @@ mod tests {
         assert!(
             compacted_event(&conversation_log(dir.path())).is_none(),
             "an invalid summary writes nothing to the log"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_compaction_and_repair_leave_context_unchanged() {
+        for stop in [
+            Some(Stop::Truncated),
+            Some(Stop::Filtered),
+            Some(Stop::Incomplete),
+            Some(Stop::ToolCalls),
+            None,
+        ] {
+            for measured in [false, true] {
+                for repair in [false, true] {
+                    let mut script =
+                        vec![done_reply("one"), done_reply("two"), done_reply("three")];
+                    if repair {
+                        script.push(done_reply(
+                            &"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1),
+                        ));
+                    }
+                    let mut draft = vec![Ok(CompletionDelta::Text(
+                        "a short unfinished checkpoint".to_owned(),
+                    ))];
+                    if let Some(stop) = stop {
+                        draft.push(Ok(if measured {
+                            CompletionDelta::Done {
+                                usage: usage(),
+                                stop,
+                            }
+                        } else {
+                            CompletionDelta::UnmeasuredDone { stop }
+                        }));
+                    }
+                    script.push(draft);
+                    let provider = ScriptedProvider::scripted(script);
+                    let dir = TempDir::new().unwrap();
+                    let (engine, run) = engine(&provider, &dir);
+                    let id = hi_then_more(&engine, &run).await;
+                    let (tx, _rx) = channel();
+                    engine
+                        .send_message(&run, Some(&id), "third", tx)
+                        .await
+                        .unwrap();
+                    let before = engine
+                        .with_store(|store| store.projection().lineage_messages(&id))
+                        .unwrap();
+                    let error = engine.compact(&run, &id, "manual").await.unwrap_err();
+                    let Error::CompactionFailed { reason } = error else {
+                        panic!("{error:?}");
+                    };
+                    assert!(
+                        reason.contains(match stop {
+                            Some(Stop::ToolCalls) => "tool calls",
+                            Some(stop) => stop.outcome(),
+                            None => "stream cut",
+                        }),
+                        "{reason}"
+                    );
+                    assert!(compacted_event(&conversation_log(dir.path())).is_none());
+                    assert_eq!(
+                        engine
+                            .with_store(|store| store.projection().lineage_messages(&id))
+                            .unwrap(),
+                        before,
+                        "{stop:?}, measured={measured}, repair={repair}"
+                    );
+                    assert_eq!(provider.requests().len(), 4 + usize::from(repair));
+                    let mut projection = Projection::in_memory().unwrap();
+                    for event in replay_events(dir.path()) {
+                        projection.apply(&event).unwrap();
+                    }
+                    assert_eq!(projection.lineage_messages(&id).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unmeasured_completed_compaction_can_install_a_checkpoint() {
+        let provider = ScriptedProvider::scripted(vec![
+            done_reply("one"),
+            done_reply("two"),
+            done_reply("three"),
+            vec![
+                Ok(CompletionDelta::Text("completed checkpoint".to_owned())),
+                Ok(CompletionDelta::UnmeasuredDone {
+                    stop: Stop::EndTurn,
+                }),
+            ],
+        ]);
+        let dir = TempDir::new().unwrap();
+        let (engine, run) = engine(&provider, &dir);
+        let id = hi_then_more(&engine, &run).await;
+        let (tx, _rx) = channel();
+        engine
+            .send_message(&run, Some(&id), "third", tx)
+            .await
+            .unwrap();
+        assert!(engine.compact(&run, &id, "manual").await.unwrap());
+        assert!(
+            compacted_event(&conversation_log(dir.path()))
+                .unwrap()
+                .summary
+                .starts_with("completed checkpoint")
         );
     }
 

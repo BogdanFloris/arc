@@ -28,11 +28,23 @@ impl FrameParser for Parser {
             if let Some(grounding) = candidate.grounding_metadata {
                 items.push(CompletionDelta::Grounding(grounding.to_string()));
             }
-            if candidate.finish_reason.is_some() {
-                finished = Some(if self.calls > 0 {
-                    Stop::ToolCalls
-                } else {
-                    Stop::EndTurn
+            if let Some(reason) = candidate.finish_reason {
+                finished = Some(match reason.as_str() {
+                    "STOP" if self.calls > 0 => Stop::ToolCalls,
+                    "STOP" => Stop::EndTurn,
+                    "MAX_TOKENS" => Stop::Truncated,
+                    "SAFETY"
+                    | "RECITATION"
+                    | "LANGUAGE"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION"
+                    | "ESCALATION"
+                    | "PUP_LIMITED_DISABLED" => Stop::Filtered,
+                    _ => Stop::Incomplete,
                 });
             }
         }
@@ -285,5 +297,67 @@ mod tests {
             panic!("a frame that is not JSON is malformed");
         };
         assert!(err.to_string().contains("not a completion chunk"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn finish_reasons_survive_with_and_without_calls_and_usage() {
+        for (reason, stop) in [
+            ("STOP", Stop::EndTurn),
+            ("MAX_TOKENS", Stop::Truncated),
+            ("SAFETY", Stop::Filtered),
+            ("RECITATION", Stop::Filtered),
+            ("BLOCKLIST", Stop::Filtered),
+            ("PROHIBITED_CONTENT", Stop::Filtered),
+            ("SPII", Stop::Filtered),
+            ("OTHER", Stop::Incomplete),
+            ("FUTURE_REASON", Stop::Incomplete),
+        ] {
+            for calls in [false, true] {
+                for measured in [false, true] {
+                    let part = if calls {
+                        serde_json::json!({"functionCall": {"name": "read", "args": {}}})
+                    } else {
+                        serde_json::json!({"text": "draft"})
+                    };
+                    let mut frame = serde_json::json!({
+                        "candidates": [{"content": {"parts": [part]}, "finishReason": reason}]
+                    });
+                    if measured {
+                        frame["usageMetadata"] = serde_json::json!({
+                            "promptTokenCount": 17,
+                            "candidatesTokenCount": 7
+                        });
+                    }
+                    let body = format!("data: {frame}\n\n");
+                    let bytes = futures::stream::iter([Ok::<_, reqwest::Error>(body.into_bytes())]);
+                    let deltas = DeltaStream::new(bytes, Parser::default(), tracing::Span::none())
+                        .collect::<Vec<_>>()
+                        .await
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    let stop = if reason == "STOP" && calls {
+                        Stop::ToolCalls
+                    } else {
+                        stop
+                    };
+                    assert_eq!(
+                        deltas.last(),
+                        Some(&if measured {
+                            CompletionDelta::Done {
+                                usage: Usage {
+                                    input_tokens: 17,
+                                    output_tokens: 7,
+                                },
+                                stop,
+                            }
+                        } else {
+                            CompletionDelta::UnmeasuredDone { stop }
+                        }),
+                        "{reason}, calls={calls}, measured={measured}"
+                    );
+                }
+            }
+        }
     }
 }

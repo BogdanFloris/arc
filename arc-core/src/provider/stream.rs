@@ -83,9 +83,9 @@ impl<S, P: FrameParser> DeltaStream<S, P> {
         let provider = P::PROVIDER;
 
         self.span.in_scope(|| match outcome {
-            Outcome::Done => tracing::info!(
+            Outcome::Done(stop) => tracing::info!(
                 provider,
-                outcome = "done",
+                outcome = stop.outcome(),
                 counter.input_tokens = input,
                 counter.output_tokens = output,
                 "completion finished"
@@ -127,11 +127,10 @@ where
 
         loop {
             if let Some(delta) = this.pending.pop_front() {
-                if matches!(
-                    delta,
-                    CompletionDelta::Done { .. } | CompletionDelta::UnmeasuredDone { .. }
-                ) {
-                    this.end(Outcome::Done);
+                if let CompletionDelta::Done { stop, .. }
+                | CompletionDelta::UnmeasuredDone { stop } = &delta
+                {
+                    this.end(Outcome::Done(*stop));
                 }
                 return Poll::Ready(Some(Ok(delta)));
             }
@@ -162,7 +161,7 @@ where
 
 #[derive(Clone, Copy)]
 enum Outcome<'a> {
-    Done,
+    Done(Stop),
 
     Cut,
 
@@ -194,6 +193,9 @@ mod tests {
                 finished: match payload {
                     "done" => Some(Stop::EndTurn),
                     "tools" => Some(Stop::ToolCalls),
+                    "truncated" => Some(Stop::Truncated),
+                    "filtered" => Some(Stop::Filtered),
+                    "incomplete" => Some(Stop::Incomplete),
                     _ => None,
                 },
             })
@@ -211,7 +213,13 @@ mod tests {
 
     #[tokio::test]
     async fn missing_usage_finishes_once_with_the_original_stop_reason() {
-        for (frame, stop) in [("done", Stop::EndTurn), ("tools", Stop::ToolCalls)] {
+        for (frame, stop) in [
+            ("done", Stop::EndTurn),
+            ("tools", Stop::ToolCalls),
+            ("truncated", Stop::Truncated),
+            ("filtered", Stop::Filtered),
+            ("incomplete", Stop::Incomplete),
+        ] {
             assert_eq!(
                 drain(&format!("data: {frame}\n\ndata: usage\n\ndata: done\n\n")).await,
                 [CompletionDelta::UnmeasuredDone { stop }]

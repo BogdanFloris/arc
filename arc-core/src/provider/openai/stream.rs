@@ -7,8 +7,6 @@ use crate::provider::{CompletionDelta, Error, Stop, ToolCall, Usage};
 
 const DONE: &str = "[DONE]";
 
-const TOOL_CALLS: &str = "tool_calls";
-
 #[derive(Default)]
 pub(super) struct Parser {
     building: BTreeMap<u32, Building>,
@@ -27,7 +25,7 @@ impl FrameParser for Parser {
             return Ok(Deltas {
                 items: Vec::new(),
                 usage: None,
-                finished: Some(self.stop.unwrap_or(Stop::EndTurn)),
+                finished: Some(self.stop.unwrap_or(Stop::Incomplete)),
             });
         }
 
@@ -118,11 +116,12 @@ impl Parser {
             .map(|(index, building)| building.finish(index).map(CompletionDelta::ToolCall))
             .collect::<Result<_, _>>()?;
 
-        // some endpoints say "stop" while still emitting tool calls
-        self.stop = Some(if reason == TOOL_CALLS || !calls.is_empty() {
-            Stop::ToolCalls
-        } else {
-            Stop::EndTurn
+        self.stop = Some(match reason {
+            "stop" if calls.is_empty() => Stop::EndTurn,
+            "stop" | "tool_calls" => Stop::ToolCalls,
+            "length" => Stop::Truncated,
+            "content_filter" => Stop::Filtered,
+            _ => Stop::Incomplete,
         });
         Ok(calls)
     }
@@ -293,6 +292,80 @@ mod tests {
     #[tokio::test]
     async fn a_completion_decodes_to_its_text_and_a_closing_usage() {
         assert_eq!(ok(vec![FIXTURE.to_vec()]).await, whole_fixture());
+    }
+
+    #[tokio::test]
+    async fn finish_reasons_survive_with_and_without_usage() {
+        for (reason, stop) in [
+            ("stop", Stop::EndTurn),
+            ("tool_calls", Stop::ToolCalls),
+            ("length", Stop::Truncated),
+            ("content_filter", Stop::Filtered),
+            ("unknown", Stop::Incomplete),
+        ] {
+            for measured in [false, true] {
+                let mut body = format!(
+                    "data: {}\n\n",
+                    serde_json::json!({
+                        "choices": [{"delta": {"content": "draft"}, "finish_reason": reason}]
+                    })
+                );
+                if measured {
+                    body.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":7}}\n\n");
+                }
+                body.push_str("data: [DONE]\n\n");
+                let seen = ok(vec![body.into_bytes()]).await;
+                assert_eq!(
+                    seen,
+                    [
+                        text("draft"),
+                        if measured {
+                            done(17, 7, stop)
+                        } else {
+                            CompletionDelta::UnmeasuredDone { stop }
+                        }
+                    ],
+                    "{reason}, measured={measured}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_done_sentinel_without_a_finish_reason_is_incomplete() {
+        assert_eq!(
+            ok(vec![b"data: [DONE]\n\n".to_vec()]).await,
+            [CompletionDelta::UnmeasuredDone {
+                stop: Stop::Incomplete,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn calls_do_not_override_an_incomplete_finish_reason() {
+        for (reason, stop) in [
+            ("stop", Stop::ToolCalls),
+            ("length", Stop::Truncated),
+            ("content_filter", Stop::Filtered),
+            ("unknown", Stop::Incomplete),
+        ] {
+            let body = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                serde_json::json!({"choices": [{"delta": {"tool_calls": [{
+                    "index": 0, "id": "call", "function": {"name": "read", "arguments": "{}"}
+                }]}}]}),
+                serde_json::json!({"choices": [{"delta": {}, "finish_reason": reason}]})
+            );
+            let seen = ok(vec![body.into_bytes()]).await;
+            assert_eq!(
+                seen,
+                [
+                    call("call", 0, "read", "{}"),
+                    CompletionDelta::UnmeasuredDone { stop },
+                ],
+                "{reason}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -470,6 +543,12 @@ mod tests {
             seen.iter()
                 .any(|delta| matches!(delta, CompletionDelta::Text(text) if text == "hi")),
             "{seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&CompletionDelta::UnmeasuredDone {
+                stop: Stop::Incomplete
+            })
         );
     }
 }

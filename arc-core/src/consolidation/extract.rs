@@ -155,6 +155,12 @@ impl ModelExtractor {
                         "the model stopped for tool calls with no tools offered".to_owned(),
                     ));
                 }
+                CompletionDelta::Done { stop, .. } | CompletionDelta::UnmeasuredDone { stop } => {
+                    return Err(ExtractError(format!(
+                        "the model stopped before completing the response ({})",
+                        stop.outcome()
+                    )));
+                }
             }
         }
         if !finished {
@@ -736,6 +742,31 @@ mod tests {
     const WRITE_OP: &str = r#"{"operations":[{"op":"write","kind":"preference",
         "title":"Terse replies","summary":"User prefers short answers",
         "body":"User prefers short answers in chat.","links":[]}]}"#;
+
+    #[tokio::test]
+    async fn incomplete_stops_reject_even_valid_memory_operations() {
+        for stop in [Stop::Truncated, Stop::Filtered, Stop::Incomplete] {
+            for measured in [false, true] {
+                let error = extract_from(
+                    vec![
+                        Ok(CompletionDelta::Text(WRITE_OP.to_owned())),
+                        Ok(if measured {
+                            CompletionDelta::Done {
+                                usage: usage(),
+                                stop,
+                            }
+                        } else {
+                            CompletionDelta::UnmeasuredDone { stop }
+                        }),
+                    ],
+                    Vec::new(),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.to_string().contains(stop.outcome()), "{error}");
+            }
+        }
+    }
 
     const OVERLAP_WRITE_OP: &str = r#"{"operations":[{"op":"write","kind":"fact",
         "title":"Coffee habit","summary":"drinks coffee every day",

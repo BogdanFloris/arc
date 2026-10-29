@@ -179,6 +179,25 @@ pub enum CompletionDelta {
 pub enum Stop {
     EndTurn,
     ToolCalls,
+    Truncated,
+    Filtered,
+    Incomplete,
+}
+
+impl Stop {
+    pub(crate) fn is_incomplete(self) -> bool {
+        matches!(self, Self::Truncated | Self::Filtered | Self::Incomplete)
+    }
+
+    pub(crate) fn outcome(self) -> &'static str {
+        match self {
+            Self::EndTurn => "done",
+            Self::ToolCalls => "tool_calls",
+            Self::Truncated => "truncated",
+            Self::Filtered => "filtered",
+            Self::Incomplete => "incomplete",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

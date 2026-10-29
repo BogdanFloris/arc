@@ -187,10 +187,25 @@ impl FrameParser for Parser {
                         CompletionDelta::ToolCall(call)
                     })
                     .collect();
-                let stop = if calls.is_empty() {
-                    Stop::EndTurn
+                let stop = if event.kind == "response.incomplete"
+                    || response.status.as_deref() == Some("incomplete")
+                    || response.incomplete_details.is_some()
+                {
+                    match response
+                        .incomplete_details
+                        .and_then(|details| details.reason)
+                        .as_deref()
+                    {
+                        Some("max_output_tokens") => Stop::Truncated,
+                        Some("content_filter") => Stop::Filtered,
+                        _ => Stop::Incomplete,
+                    }
                 } else {
-                    Stop::ToolCalls
+                    match response.status.as_deref() {
+                        Some("completed") | None if !calls.is_empty() => Stop::ToolCalls,
+                        Some("completed") | None => Stop::EndTurn,
+                        _ => Stop::Incomplete,
+                    }
                 };
                 if !self.citations.is_empty() {
                     let citations = std::mem::take(&mut self.citations);
@@ -298,8 +313,15 @@ impl Item {
 
 #[derive(Default, Deserialize)]
 struct ResponseJson {
+    status: Option<String>,
     usage: Option<UsageJson>,
     error: Option<ErrorJson>,
+    incomplete_details: Option<IncompleteDetails>,
+}
+
+#[derive(Deserialize)]
+struct IncompleteDetails {
+    reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -416,6 +438,79 @@ mod tests {
                     stop: Stop::EndTurn,
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_responses_preserve_their_reason_and_usage() {
+        for event_type in ["response.incomplete", "response.done", "response.completed"] {
+            for (reason, stop) in [
+                (Some("max_output_tokens"), Stop::Truncated),
+                (Some("content_filter"), Stop::Filtered),
+                (Some("unknown"), Stop::Incomplete),
+                (None, Stop::Incomplete),
+            ] {
+                for measured in [false, true] {
+                    let mut events = text_turn();
+                    events.pop();
+                    let mut response = json!({"status": "incomplete"});
+                    if let Some(reason) = reason {
+                        response["incomplete_details"] = json!({"reason": reason});
+                    }
+                    if measured {
+                        response["usage"] = completed(17, 7, 0)["response"]["usage"].clone();
+                    }
+                    events.push(json!({"type": event_type, "response": response}));
+                    let seen = ok(vec![sse(&events)]).await;
+                    assert_eq!(
+                        seen.last(),
+                        Some(&if measured {
+                            CompletionDelta::Done {
+                                usage: Usage {
+                                    input_tokens: 17,
+                                    output_tokens: 7,
+                                },
+                                stop,
+                            }
+                        } else {
+                            CompletionDelta::UnmeasuredDone { stop }
+                        }),
+                        "{event_type}, {reason:?}, measured={measured}"
+                    );
+                    assert!(seen.contains(&CompletionDelta::Text("Hello".to_owned())));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_event_without_details_is_not_completed() {
+        let seen = ok(vec![sse(&[json!({"type": "response.incomplete"})])]).await;
+        assert_eq!(
+            seen,
+            [CompletionDelta::UnmeasuredDone {
+                stop: Stop::Incomplete
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn calls_do_not_override_an_incomplete_response() {
+        let mut events = tool_turn();
+        events.pop();
+        events.push(json!({"type": "response.incomplete", "response": {
+            "incomplete_details": {"reason": "max_output_tokens"},
+        }}));
+        let seen = ok(vec![sse(&events)]).await;
+        assert_eq!(
+            seen.last(),
+            Some(&CompletionDelta::UnmeasuredDone {
+                stop: Stop::Truncated
+            })
+        );
+        assert!(
+            seen.iter()
+                .any(|delta| matches!(delta, CompletionDelta::ToolCall(_)))
         );
     }
 
