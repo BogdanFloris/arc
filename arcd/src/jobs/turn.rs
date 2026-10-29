@@ -22,6 +22,8 @@ use super::{
 
 pub(super) const EVENT_BUFFER: usize = 64;
 const JOB_SILENCE_TIMEOUT: Duration = Duration::from_secs(600);
+// Let healthy forwarders drain finite bursts before detaching.
+const DISPLAY_GRACE: Duration = Duration::from_millis(10);
 
 pub(super) struct Task {
     pub(super) job: DispatchedJob,
@@ -97,7 +99,7 @@ pub(super) async fn run_task(
             TurnOutcome::Success(reply) => reply,
             TurnOutcome::Stopped(reason, error) => {
                 end_task(&shared, &job, dispatched, &mut inbox_rx, start, reason);
-                end_attached(&mut attached, error.map(Err)).await;
+                end_attached(&mut attached, &session_id, error.map(Err)).await;
                 return;
             }
         };
@@ -134,7 +136,7 @@ pub(super) async fn run_task(
         } else {
             next_inbound(&shared, &mut inbox_rx, &session_id)
         };
-        end_attached(&mut attached, Some(Ok(reply))).await;
+        end_attached(&mut attached, &session_id, Some(Ok(reply))).await;
 
         if cancelled {
             end_task(
@@ -201,13 +203,14 @@ fn next_inbound(
 
 async fn end_attached(
     attached: &mut Option<mpsc::Sender<TurnEvent>>,
+    session_id: &str,
     ended: Option<Result<Reply, SessionError>>,
 ) {
     let Some(events) = attached.take() else {
         return;
     };
     if let Some(ended) = ended {
-        let _ = events.send(TurnEvent::Ended(ended)).await;
+        deliver(&events, session_id, TurnEvent::Ended(ended)).await;
     }
 }
 
@@ -382,12 +385,37 @@ async fn handle_event(
     }
     debug!(session_id, ?event, "turn event");
     *deadline = Instant::now() + JOB_SILENCE_TIMEOUT;
-    let Some(events) = attached.as_ref() else {
+    let Some(events) = attached.clone() else {
         return;
     };
-    if events.send(TurnEvent::Engine(event)).await.is_err() {
-        info!(session_id, "the connection watching this turn went away");
+    if !deliver(&events, session_id, TurnEvent::Engine(event)).await {
         *attached = None;
+    }
+}
+
+async fn deliver(events: &mpsc::Sender<TurnEvent>, session_id: &str, event: TurnEvent) -> bool {
+    match events.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            info!(session_id, "the connection watching this turn went away");
+            false
+        }
+        Err(mpsc::error::TrySendError::Full(returned)) => {
+            match tokio::time::timeout(DISPLAY_GRACE, events.send(returned)).await {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => {
+                    info!(session_id, "the connection watching this turn went away");
+                    false
+                }
+                Err(_) => {
+                    warn!(
+                        session_id,
+                        "a connection fell behind its turn; detaching it so the turn keeps running"
+                    );
+                    false
+                }
+            }
+        }
     }
 }
 
@@ -528,12 +556,207 @@ mod tests {
     use arc_proto::v1::{Role, SessionRole, job_info};
     use tempfile::TempDir;
 
+    use crate::jobs::SendOutcome;
     use crate::jobs::Supervisor;
     use crate::jobs::handback::NO_REPLY;
     use crate::jobs::tests_common::testkit::{
         GatedTool, child_session, child_user_messages, engine_for_project, executor_runner,
         only_job, parent_session, steer, wait_for_message_count, wait_for_tool_call_issued,
     };
+
+    fn counted_text(deltas: usize) -> String {
+        (0..deltas).fold(String::new(), |mut text, index| {
+            let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{index} "));
+            text
+        })
+    }
+
+    async fn wait_until_stopped(supervisor: &Supervisor, session_id: &str) {
+        for _ in 0..400 {
+            if !supervisor.turn_running(session_id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for session {session_id} to stop");
+    }
+
+    #[tokio::test]
+    async fn a_full_display_queue_detaches_the_connection_and_the_reply_still_lands() {
+        const DELTAS: usize = EVENT_BUFFER * 3;
+
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+
+        let mut script: Vec<_> = (0..DELTAS)
+            .map(|index| Ok(CompletionDelta::Text(format!("{index} "))))
+            .collect();
+        script.push(Ok(CompletionDelta::Done {
+            usage: usage(),
+            stop: Stop::EndTurn,
+        }));
+        let chat_provider = ScriptedProvider::scripted_steps(vec![Step::Immediate(script)]);
+
+        let engine = engine_for_project(&dir, &root);
+        let supervisor = Supervisor::for_test(Arc::clone(&engine), BTreeMap::new())
+            .with_chat(runner(&chat_provider));
+
+        let SendOutcome::Started { session_id, events } = supervisor
+            .send(None, "count", Source::User, Vec::new(), true)
+            .expect("send the turn")
+        else {
+            panic!("a new session starts its turn");
+        };
+        // nothing ever drains this: the display is stuck for the whole turn
+        let mut events = events.expect("an attached turn");
+
+        wait_until_stopped(&supervisor, &session_id).await;
+
+        let expected = counted_text(DELTAS);
+        assert_eq!(
+            child_user_messages(dir.path(), &session_id),
+            [
+                (Role::User, "count".to_owned()),
+                (Role::Assistant, expected),
+            ],
+            "the model finished the whole reply without its display"
+        );
+
+        let mut delivered = 0;
+        while events.try_recv().is_ok() {
+            delivered += 1;
+        }
+        assert_eq!(
+            delivered, EVENT_BUFFER,
+            "the display held a bounded queue and was then detached"
+        );
+        assert!(
+            events.is_closed(),
+            "the detached display's channel is closed, not merely idle"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_queue_full_at_the_turn_end_loses_only_the_ending() {
+        const DELTAS: usize = EVENT_BUFFER - 1;
+
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+
+        let mut script: Vec<_> = (0..DELTAS)
+            .map(|index| Ok(CompletionDelta::Text(format!("{index} "))))
+            .collect();
+        script.push(Ok(CompletionDelta::Done {
+            usage: usage(),
+            stop: Stop::EndTurn,
+        }));
+        let chat_provider = ScriptedProvider::scripted_steps(vec![Step::Immediate(script)]);
+
+        let engine = engine_for_project(&dir, &root);
+        let supervisor = Supervisor::for_test(Arc::clone(&engine), BTreeMap::new())
+            .with_chat(runner(&chat_provider));
+
+        let SendOutcome::Started { session_id, events } = supervisor
+            .send(None, "count", Source::User, Vec::new(), true)
+            .expect("send the turn")
+        else {
+            panic!("a new session starts its turn");
+        };
+        // exactly the queue's depth, so the ending finds no room
+        let mut events = events.expect("an attached turn");
+
+        wait_until_stopped(&supervisor, &session_id).await;
+
+        let expected = counted_text(DELTAS);
+        assert_eq!(
+            child_user_messages(dir.path(), &session_id),
+            [
+                (Role::User, "count".to_owned()),
+                (Role::Assistant, expected),
+            ],
+            "the reply landed whole without its ending"
+        );
+
+        for _ in 0..400 {
+            if events.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            events.is_closed(),
+            "the stream ends by closing for the client to refetch"
+        );
+
+        let mut delivered = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            delivered.push(event);
+        }
+        assert_eq!(delivered.len(), EVENT_BUFFER, "every event fit");
+        assert!(
+            delivered
+                .iter()
+                .all(|event| !matches!(event, TurnEvent::Ended(_))),
+            "the ending did not fit a saturated queue"
+        );
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_is_not_held_up_by_a_stalled_display() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+
+        let before: Vec<_> = (0..EVENT_BUFFER * 2)
+            .map(|index| Ok(CompletionDelta::Text(format!("{index} "))))
+            .collect();
+        let chat_provider = ScriptedProvider::scripted_steps(vec![Step::Gated {
+            before,
+            notify: Arc::new(tokio::sync::Notify::new()),
+            after: done_reply("never reached"),
+        }]);
+
+        let engine = engine_for_project(&dir, &root);
+        let supervisor = Supervisor::for_test(Arc::clone(&engine), BTreeMap::new())
+            .with_chat(runner(&chat_provider));
+
+        let SendOutcome::Started { session_id, events } = supervisor
+            .send(None, "count", Source::User, Vec::new(), true)
+            .expect("send the turn")
+        else {
+            panic!("a new session starts its turn");
+        };
+        let events = events.expect("an attached turn");
+
+        for _ in 0..400 {
+            if events.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(events.is_closed(), "the stalled display was detached");
+        assert!(
+            supervisor.turn_running(&session_id),
+            "the turn is still live while its display is gone"
+        );
+
+        assert!(supervisor.cancel(&session_id));
+        wait_until_stopped(&supervisor, &session_id).await;
+
+        assert_eq!(
+            child_user_messages(dir.path(), &session_id),
+            [(Role::User, "count".to_owned())],
+            "the cancelled turn appended no reply"
+        );
+
+        supervisor.shutdown().await;
+    }
 
     #[tokio::test]
     async fn a_failed_turn_drops_queued_steers_and_removes_the_live_entry() {

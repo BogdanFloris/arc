@@ -33,6 +33,8 @@ use crate::jobs::{SendOutcome, Supervisor, TurnEvent};
 type Socket = WebSocketStream<TcpStream>;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+// Bound writes to peers that stop reading.
+const WIRE_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 pub async fn serve(
     listener: TcpListener,
@@ -233,9 +235,9 @@ async fn push_notification(
         Err(broadcast::error::RecvError::Lagged(skipped)) => {
             warn!(
                 skipped,
-                "a subscriber lagged behind the notification broadcast"
+                "a subscriber lagged behind the notification broadcast; closing its connection so recovery is a reconnect"
             );
-            true
+            false
         }
         Err(broadcast::error::RecvError::Closed) => true,
     }
@@ -483,14 +485,9 @@ async fn forward(
             return ControlFlow::Break(());
         }
     }
-    flow(
-        send_frame(
-            ws,
-            request_id,
-            error_frame("internal", "the turn ended without a reply"),
-        )
-        .await,
-    )
+    // Disconnect forces recovery from authoritative history.
+    warn!("the turn watching this connection stopped reporting; closing it");
+    ControlFlow::Break(())
 }
 
 #[tracing::instrument(name = "server.session_status", skip_all, fields(session_id))]
@@ -657,10 +654,22 @@ async fn send_frame(ws: &mut Socket, request_id: u64, msg: server_frame::Msg) ->
         request_id,
         msg: Some(msg),
     };
-    match ws.send(WsMessage::binary(frame.encode_to_vec())).await {
-        Ok(()) => true,
-        Err(error) => {
+    match tokio::time::timeout(
+        WIRE_WRITE_DEADLINE,
+        ws.send(WsMessage::binary(frame.encode_to_vec())),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
             warn!(%error, "dropping a frame: the client went away");
+            false
+        }
+        Err(_) => {
+            warn!(
+                secs = WIRE_WRITE_DEADLINE.as_secs(),
+                "a client stopped reading; closing its connection"
+            );
             false
         }
     }
@@ -825,8 +834,8 @@ mod tests {
         HistoryEntry, HistoryMessage, HistoryToolCall, HistoryToolResult, ImageAttachment,
         ListMemoryRecords, ListModels, ListSessions, MarkBranch, MemoryEvent, MemoryRecord,
         MemoryRecordCreated, MemoryReviewAccept, MemoryReviewDelete, MemoryReviewList,
-        Notification, ProjectInfo, Role, SelectModel, SessionRole, Subscribe, ToolOutcome, event,
-        job_info, memory_event, memory_record, notification, session_event,
+        Notification, ProjectInfo, Role, SelectModel, SessionActivity, SessionRole, Subscribe,
+        ToolOutcome, event, job_info, memory_event, memory_record, notification, session_event,
     };
     use futures::stream;
     use tempfile::TempDir;
@@ -921,10 +930,13 @@ mod tests {
         addr: SocketAddr,
         provider: Arc<MockProvider>,
         supervisor: Arc<Supervisor>,
+        notifier: broadcast::Sender<Notification>,
         shutdown: Option<oneshot::Sender<()>>,
         server: JoinHandle<()>,
         dir: TempDir,
     }
+
+    const NOTIFICATION_BUFFER: usize = 256;
 
     const SEEDED_AT_MICROS: i64 = 1_700_000_000_000_000;
 
@@ -1026,7 +1038,7 @@ mod tests {
             arc_core::projection::replay(log.reader().expect("reader"), &mut projection)
                 .expect("replay");
             let provider = MockProvider::new(script);
-            let (notifier, _receiver) = broadcast::channel(256);
+            let (notifier, _receiver) = broadcast::channel(NOTIFICATION_BUFFER);
             // mirrors daemon.rs: a dispatched job records the role's own
             // runner, not the dispatching chat's
             let mut role_identities: BTreeMap<_, _> = job_runners
@@ -1096,6 +1108,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("local addr");
             let (shutdown, signal) = oneshot::channel();
+            let kept = notifier.clone();
             let server = tokio::spawn(serve(
                 listener,
                 vec!["https://erebor.taile59ef0.ts.net".to_owned()],
@@ -1112,6 +1125,7 @@ mod tests {
                 addr,
                 provider,
                 supervisor,
+                notifier: kept,
                 shutdown: Some(shutdown),
                 server,
                 dir,
@@ -1125,7 +1139,8 @@ mod tests {
             let mut projection = Projection::open(&index).expect("open projection");
             arc_core::projection::replay(log.reader().expect("reader"), &mut projection)
                 .expect("replay");
-            let (notifier, _receiver) = broadcast::channel(256);
+            let (notifier, _receiver) = broadcast::channel(NOTIFICATION_BUFFER);
+            let kept = notifier.clone();
             let engine = Arc::new(
                 Engine::new(Store::new(log, projection), registry).with_notifier(notifier.clone()),
             );
@@ -1165,6 +1180,7 @@ mod tests {
                 addr,
                 provider: MockProvider::new(Script::Echo),
                 supervisor,
+                notifier: kept,
                 shutdown: Some(shutdown),
                 server,
                 dir,
@@ -2848,6 +2864,32 @@ mod tests {
         send(ws, request_id, client_frame::Msg::Subscribe(Subscribe {})).await;
     }
 
+    fn counted_text(deltas: usize) -> String {
+        (0..deltas).fold(String::new(), |mut text, index| {
+            let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{index} "));
+            text
+        })
+    }
+
+    async fn closes(ws: &mut Client) {
+        loop {
+            let next = tokio::time::timeout(PATIENCE, ws.next())
+                .await
+                .expect("the connection closes within PATIENCE");
+            match next {
+                None | Some(Ok(WsMessage::Close(_)) | Err(_)) => return,
+                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_))) => {}
+                Some(Ok(WsMessage::Binary(bytes))) => panic!(
+                    "a lagged subscriber was sent a frame instead of a close: {:?}",
+                    ServerFrame::decode(bytes)
+                ),
+                Some(Ok(WsMessage::Text(text))) => {
+                    panic!("a lagged subscriber was sent text instead of a close: {text}")
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_subscribed_connection_is_pushed_job_changed_and_session_appended_notifications() {
         let (registry, _project_dir, projects) = dispatch_registry_and_projects();
@@ -2917,6 +2959,106 @@ mod tests {
             "the finished job's state change was pushed"
         );
         assert!(saw_handback_append, "the handback's append was pushed");
+
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_lagged_subscriber_loses_its_connection_and_recovers_from_history() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let chat_provider = ScriptedProvider::scripted_steps(vec![
+            Step::Gated {
+                before: vec![Ok(CompletionDelta::Text("part one ".to_owned()))],
+                notify: Arc::clone(&gate),
+                after: vec![
+                    Ok(CompletionDelta::Text("part two".to_owned())),
+                    Ok(CompletionDelta::Done {
+                        usage: usage(),
+                        stop: Stop::EndTurn,
+                    }),
+                ],
+            },
+            Step::Immediate(done_reply("noted")),
+        ]) as Arc<dyn Provider>;
+        let mut harness = Harness::with_chat_provider(chat_provider, Registry::new(512)).await;
+
+        let mut ws = harness.connect().await;
+        subscribe(&mut ws, 9).await;
+        send(&mut ws, 2, say("", "hello")).await;
+        let accepted = next_frame(&mut ws).await;
+        assert!(matches!(
+            accepted.msg,
+            Some(server_frame::Msg::MessageAccepted(_))
+        ));
+        let first = next_frame(&mut ws).await;
+        assert!(matches!(first.msg, Some(server_frame::Msg::Delta(_))));
+
+        // inside forward, so its subscription is not polled: push past capacity
+        for index in 0..NOTIFICATION_BUFFER + 64 {
+            let _ = harness.notifier.send(Notification {
+                event: Some(notification::Event::SessionActivity(SessionActivity {
+                    session_id: format!("elsewhere-{index}"),
+                    running: true,
+                })),
+            });
+        }
+        // the last notification it loses is a real append from another turn
+        let mut other = harness.connect().await;
+        send(&mut other, 3, say("", "hello")).await;
+        let (lost_session, answer, _) = turn(&mut other, 3).await;
+        assert_eq!(answer, "noted");
+
+        gate.notify_one();
+        let second = next_frame(&mut ws).await;
+        match second.msg {
+            Some(server_frame::Msg::Delta(delta)) => assert_eq!(delta.text, "part two"),
+            other => panic!("expected the second delta, got {other:?}"),
+        }
+        let end = next_frame(&mut ws).await;
+        assert!(matches!(end.msg, Some(server_frame::Msg::StreamEnd(_))));
+
+        closes(&mut ws).await;
+
+        // recovery is the reconnect's snapshot, with no further append
+        let mut fresh = harness.connect().await;
+        let history = history(&mut fresh, 4, &lost_session).await;
+        assert!(
+            said(&history).contains(&(Role::Assistant, "noted")),
+            "the append whose notification was lost is in history: {:?}",
+            said(&history)
+        );
+
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_reading_client_gets_a_whole_burst_and_its_stream_end() {
+        const DELTAS: usize = NOTIFICATION_BUFFER;
+
+        let mut script: Vec<_> = (0..DELTAS)
+            .map(|index| Ok(CompletionDelta::Text(format!("{index} "))))
+            .collect();
+        script.push(Ok(CompletionDelta::Done {
+            usage: usage(),
+            stop: Stop::EndTurn,
+        }));
+        let chat_provider =
+            ScriptedProvider::scripted_steps(vec![Step::Immediate(script)]) as Arc<dyn Provider>;
+        let mut harness = Harness::with_chat_provider(chat_provider, Registry::new(512)).await;
+
+        let mut ws = harness.connect().await;
+        send(&mut ws, 1, say("", "burst")).await;
+        let (session_id, text, closing) = turn(&mut ws, 1).await;
+
+        let expected = counted_text(DELTAS);
+        assert_eq!(text, expected, "a reading client keeps up with a burst");
+        assert!(!ended(closing).partial);
+
+        let history = history(&mut ws, 2, &session_id).await;
+        assert_eq!(
+            said(&history),
+            [(Role::User, "burst"), (Role::Assistant, expected.as_str())]
+        );
 
         harness.stop().await;
     }
