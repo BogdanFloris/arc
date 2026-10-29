@@ -11,10 +11,10 @@
 | Parent review | [Compaction continuation-quality review](2026-10-27-compaction-review.md) |
 | Authority | `docs/DESIGN.md` §4.4 |
 | Scope | Request framing, checkpoint structure and updating, synthetic evaluation corpus |
-| Status | Integration checks passed; semantic acceptance pending; not deployed |
+| Status | Live smoke passed; history fix tested but not deployed; paired quality comparison pending |
 | Format | NASA-inspired technical closeout, not an official NASA assessment |
 
-**The new contract is implemented, but better retention is not yet measured.**
+**The new contract is implemented, but improvement over v3 is not yet measured.**
 The tests establish request shape, validation, bounded repair and deterministic
 replay. They do not show that a real archivist preserves the source facts.
 
@@ -113,7 +113,7 @@ prove the associated semantic claims.
 | `f91791c2` | Amend the continuation-checkpoint contract |
 | `d318112a` | Implement v4 framing, validation, replay and regression corpus |
 
-## Evaluation and operational limits
+## Evaluation and operational limits at initial closeout
 
 The [evaluation protocol](../compaction-evaluation.md) describes the fixed
 synthetic sources, same-model pairing and factual continuation rubric. It does
@@ -138,3 +138,34 @@ on section headings and scripted summaries alone.
 
 Source metadata adds prompt overhead; its token and latency costs are unmeasured.
 This slice does not add a token-budgeted cutoff or overflow recovery.
+
+## October 29 live follow-up and client-history fix
+
+After deployment, one synthetic abandoned branch passed two v4 compactions and
+a continuation probe. The active archivist was `deepseek-v4.1-flash`, not the
+configured Codex alternative; continuation used the session's pinned
+`gpt-6.1-sol`. Neither selection changed. The probe retained the early constraint,
+rejected proposal, corrected path, exact error, unverified repair, active job,
+later completion update and next action. The old facts were absent from the
+literal user tail. This is a text-only smoke test, not a paired v3/v4 comparison.
+Artifacts: `target/compact-smoke/20261029/report.json`.
+
+The smoke test also exposed a missed pre-existing defect:
+`Reader::transcript`, used by `FetchHistory`, returned compacted model context.
+The original message events were intact, but client history replaced covered
+turns with the checkpoint. The prior review did not test this reader path.
+
+Client history now reads original lineage without applying compactions.
+Model context still uses the compacted lineage. No schema change, index rebuild,
+or history migration is needed. Existing covered turns become visible when
+clients refetch history after deploying the fix.
+
+The new regression failed before the fix and passes after it. It checks original
+messages, image markers, tool calls/results and sequence numbers across parent
+and child compactions, forks before/after a checkpoint, fresh replay and reopening.
+It separately checks that model context still uses the appropriate checkpoint.
+
+For this fix, `just fmt`, warning-free `just lint` and all **720 Rust tests**
+passed under `nix develop --offline`. Breakdown: TUI 133, core 470, protocol 21,
+daemon 96. Full log: `target/test-logs/20261029T181649Z-jiyjqgs2.log`.
+The history fix has not been installed or verified against a restarted daemon.

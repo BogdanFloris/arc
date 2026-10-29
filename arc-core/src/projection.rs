@@ -1085,10 +1085,9 @@ impl Reader {
         role_selection(&self.conn(), role)
     }
 
-    // the user rewinding must see the inherited history, so a branch's view
-    // is its own rows plus ancestry, same walk `open_turn` sends the model
+    // Compaction changes model context, never client history.
     pub fn transcript(&self, session_id: &str) -> Result<Vec<HistoryEntry>, Error> {
-        Ok(lineage_rows(&self.conn(), session_id)?
+        Ok(collect_lineage_rows(&self.conn(), session_id, false)?
             .into_iter()
             .map(|(seq, row)| HistoryEntry {
                 seq,
@@ -2491,11 +2490,12 @@ mod tests {
     use std::path::Path;
 
     use arc_proto::v1::{
-        BranchMarked, Event, ImageAttachment, MemoryEvent, MemoryRecord, MemoryRecordCreated,
-        MemoryRecordDeleted, MemoryRecordSuperseded, MemoryRecordUpdated, MessageAppended,
-        Provenance, ProvenanceEntry, Role, SessionCompacted, SessionConsolidated, SessionCreated,
-        SessionEvent, SessionRole, Source, ToolCallIssued, ToolOutcome, ToolResultRecorded,
-        WorkspaceGrant, event, history_entry, memory_event, memory_record, session_event,
+        BranchMarked, Event, HistoryEntry, ImageAttachment, MemoryEvent, MemoryRecord,
+        MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordSuperseded, MemoryRecordUpdated,
+        MessageAppended, Provenance, ProvenanceEntry, Role, SessionCompacted, SessionConsolidated,
+        SessionCreated, SessionEvent, SessionRole, Source, ToolCallIssued, ToolOutcome,
+        ToolResultRecorded, WorkspaceGrant, event, history_entry, memory_event, memory_record,
+        session_event,
     };
     use prost_types::Timestamp;
     use rusqlite::Connection;
@@ -3248,6 +3248,125 @@ mod tests {
                 ]
                 .map(message_row)
             );
+        }
+    }
+
+    #[test]
+    fn client_history_survives_compaction_and_forks_without_changing_model_context() {
+        let mut picture = message_appended(1, "inspect this");
+        let Some(event::Payload::Session(SessionEvent {
+            event: Some(session_event::Event::MessageAppended(message)),
+        })) = &mut picture.payload
+        else {
+            panic!("message");
+        };
+        message.attachments.push(ImageAttachment {
+            name: "screen.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            data: b"\x89PNG\r\n\x1a\nsynthetic".to_vec(),
+        });
+        let prefix = [
+            session_created(0),
+            picture,
+            tool_call(2, "c1", 0, "{}"),
+            tool_result(3, "c1", ToolOutcome::Error as i32, "failed", true),
+        ];
+        let rest = [
+            session_compacted(4, "s-01", 3, "parent checkpoint"),
+            message_appended(5, "parent tail"),
+            fork_created(6, "s-fork", "s-01", 5),
+            message_appended_for(7, "s-fork", "child instruction"),
+            session_compacted(8, "s-fork", 5, "first child checkpoint"),
+            message_appended_for(9, "s-fork", "child tail"),
+            session_compacted(10, "s-fork", 7, "second child checkpoint"),
+            fork_created(11, "s-before", "s-fork", 9),
+            fork_created(12, "s-after", "s-fork", 10),
+            message_appended(13, "later parent turn"),
+            message_appended_for(14, "s-fork", "later child turn"),
+            message_appended_for(15, "s-before", "before branch turn"),
+            message_appended_for(16, "s-after", "after branch turn"),
+        ];
+        for _ in 0..2 {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("index.db");
+            let mut projection = Projection::open(&path).unwrap();
+            let reader = super::Reader::open(&path).unwrap();
+            for event in &prefix {
+                projection.apply(event).unwrap();
+            }
+            let original = reader.transcript("s-01").unwrap();
+            assert_eq!(
+                original.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+            assert!(original.iter().any(|entry| matches!(
+                &entry.entry,
+                Some(history_entry::Entry::Message(message))
+                    if message.content == "[image: screen.png]\ninspect this"
+                        && message.source == Source::User as i32
+            )));
+            assert!(original.iter().any(|entry| matches!(
+                &entry.entry,
+                Some(history_entry::Entry::ToolResult(result))
+                    if result.call_id == "c1"
+                        && result.outcome == ToolOutcome::Error as i32
+                        && result.content == "failed"
+                        && result.truncated
+            )));
+            for event in &rest {
+                projection.apply(event).unwrap();
+            }
+            let expected = |tail: &[(u64, &str)]| {
+                let mut entries = original.clone();
+                entries.extend(tail.iter().map(|(seq, content)| HistoryEntry {
+                    seq: *seq,
+                    ..super::history_entry(message_row(content))
+                }));
+                entries
+            };
+            let check_history = |reader: &super::Reader| {
+                assert_eq!(
+                    reader.transcript("s-01").unwrap(),
+                    expected(&[(5, "parent tail"), (13, "later parent turn")])
+                );
+                for (id, last_seq, last_text) in [
+                    ("s-fork", 14, "later child turn"),
+                    ("s-before", 15, "before branch turn"),
+                    ("s-after", 16, "after branch turn"),
+                ] {
+                    assert_eq!(
+                        reader.transcript(id).unwrap(),
+                        expected(&[
+                            (5, "parent tail"),
+                            (7, "child instruction"),
+                            (9, "child tail"),
+                            (last_seq, last_text),
+                        ]),
+                        "{id}"
+                    );
+                }
+            };
+            check_history(&reader);
+            assert_eq!(
+                projection.lineage_messages("s-before").unwrap(),
+                [
+                    summary_row("first child checkpoint"),
+                    message_row("child instruction"),
+                    message_row("child tail"),
+                    message_row("before branch turn"),
+                ]
+            );
+            assert_eq!(
+                projection.lineage_messages("s-after").unwrap(),
+                [
+                    summary_row("second child checkpoint"),
+                    message_row("child tail"),
+                    message_row("after branch turn"),
+                ]
+            );
+            drop(reader);
+            drop(projection);
+            check_history(&super::Reader::open(&path).unwrap());
         }
     }
 
