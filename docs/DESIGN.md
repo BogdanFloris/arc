@@ -74,8 +74,8 @@ Recovery does not restart model turns. The next user message resumes the convers
 - Provider, framing, and log-write failures go only to the client. Failed appends abandon the turn.
 - If the model sees it, it is durable; a user-only failure is a wire `Error`.
 - Unknown outcome values read as UNKNOWN, never ERROR.
-- Cut text uses `MessageAppended.partial`. Calls are logged only with complete arguments; results arrive whole. Cut tool loops use orphaned calls, not `partial`.
-- The registry caps results before event construction (`max_tool_result_bytes`, initially 32 KiB), marks truncation, and stores exactly what the model saw. The event cap is a backstop.
+- Cut text uses `MessageAppended.partial`, including token-limited, filtered, and otherwise incomplete model stops. Preserve reported usage and consume queued steering at the boundary. An incomplete stop without visible text or queued input is a visible turn error. Never execute calls from an incomplete completion. Calls are logged only with complete arguments; results arrive whole. Cut tool loops use orphaned calls, not `partial`.
+- The registry caps results before event construction (`max_tool_result_bytes`, initially 32 KiB), keeps its truncation marker inside that cap, and stores exactly what the model saw. It supplies the budget to tools at registration: read pages reserve their continuation footer; Bash shares one budget across both streams' heads, tails, and labels. A read line larger than a page is explicitly cut; Bash can retrieve the omitted bytes. The event cap is a backstop.
 - Credential-using tools return references, not values. Keep credentials out of results before logging; post-hoc regex redaction is not the security boundary.
 
 The projection stores calls/results, turn IDs, outcomes, partial/truncated flags, and tool names. FTS indexes result content but excludes it from default archive search; arguments are not indexed. Revisit that default with real queries.
@@ -145,7 +145,7 @@ Compaction changes the provider transcript, never history.
 - `SessionCompacted` stores covered sequence, summary, prompt version, and model. Replay substitutes the summary through that sequence and retains the rest verbatim, without another model call. Archive and TUI history remain complete.
 - Trigger from the latest step's reported prompt tokens against a fraction of the configured window, never cumulative turn usage.
 - The selected archivist writes the summary without changing the session pin. Trace model, usage, and response byte counts, not response text.
-- Accept nonempty summaries within 32 KiB; headings are optional. Oversized drafts get one bounded shrink call containing the draft and limit, not history. Empty text or failed repair ends the turn visibly and appends no compaction. Never fall back to the session model.
+- Accept nonempty summaries within 32 KiB only after a complete model stop; headings are optional. Token-limited, filtered, unknown, or missing completion reasons cannot install a checkpoint or enter the shrinking repair. Oversized completed drafts get one bounded shrink call containing the draft and limit, not history. Empty text, incomplete generation, or failed repair ends the turn visibly and appends no compaction. Never fall back to the session model.
 - Summarize older user requirements. Append at most two newest original user messages covered by compaction, whole and ordered, when their contiguous tail fits 8 KiB. Apply this across ancestry and repeated compactions; never copy partial messages.
 - Keep the latest two user exchanges outside compaction when possible. Long exchanges may compact through completed tool batches, keeping the latest two batches whole. Never split a call from its result.
 - Recheck each step; repeated compaction requires an advancing cutoff.
@@ -270,6 +270,15 @@ The log records the model that actually ran.
 `wire.proto` defines protobuf over localhost WebSocket. Remote access uses Tailscale. arcd accepts browser WebSocket handshakes only from explicitly configured exact origins; Origin-bearing requests are denied by default. Requests without Origin remain available to native clients. This is browser-origin protection, not authentication; network access must remain limited to trusted tailnet clients.
 
 Send with empty session ID to create a session. Clients stream text/tool events and query history, metadata, jobs, and status. A local launch under a configured root starts a session in that project; elsewhere it starts an unscoped session. A local unmatched directory is recorded on session creation as its working directory and supplies `AGENTS.md` when present.
+
+Display delivery must not park execution or cancellation behind a client.
+A saturated turn observer gets up to 10 ms to drain, then detaches. Its
+connection closes rather than pretending the incomplete stream ended
+successfully. A lagged notification
+subscriber also loses its connection. Clients recover by reconnecting and
+querying durable history and current status, never by automatically resending
+input. Socket frame writes have a 30-second deadline. This is disconnect-based
+recovery, not cursor-based notification replay.
 
 **TUI**
 

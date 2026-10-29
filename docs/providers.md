@@ -54,6 +54,11 @@ Codex defaults to `read`, `bash`, `apply_patch`; other providers to `read`, `bas
 
 ## 4. Provider-specific operation
 
+**Completion integrity.** OpenAI-compatible endpoints must report a finish
+reason. `[DONE]` alone is incomplete: text is partial and that completion's
+tool requests never run. All providers must report a completed stop before
+compaction, memory extraction or titling can accept their output.
+
 **Codex.** `provider = "codex"`; `key` names the credential under `data/secrets/`. Run `arcd login codex` for device-code login, then restart the daemon after a fresh login. Refresh updates the credential in place. Responses use `store: false`; encrypted reasoning is preserved in tool-call roundtrip bytes. Requests carry ARC's session ID in `session-id`, the header codex-rs uses for the ChatGPT backend's prompt-cache affinity, and in `thread-id`, which codex-rs populates from its own thread identity. `thinking` maps to reasoning effort with `low` as floor; `default` omits it. Usage-limit errors report reset times. The plan meters rolling allowance windows, not token dollars.
 
 ```toml
