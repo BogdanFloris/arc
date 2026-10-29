@@ -9,22 +9,32 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::provider::ToolDefinition;
-use crate::tool::{Tool, ToolReply, ToolSource, TurnContext};
+use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool, ToolReply, ToolSource, TurnContext};
 
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
-const HEAD_BYTES: usize = 4 * 1024;
-const TAIL_BYTES: usize = 12 * 1024;
+// Reserve exit status, separators, and stream labels.
+const COMPOSE_OVERHEAD: usize = 128;
+const MARKER_OVERHEAD: usize = 40;
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 600;
 const ENV_ALLOWLIST: [&str; 5] = ["PATH", "HOME", "USER", "TMPDIR", "LANG"];
 
-#[derive(Default)]
-pub struct Bash;
+pub struct Bash {
+    output_budget: usize,
+}
 
 impl Bash {
     pub fn new() -> Self {
-        Self
+        Self {
+            output_budget: DEFAULT_MAX_RESULT_BYTES,
+        }
+    }
+}
+
+impl Default for Bash {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -40,8 +50,9 @@ impl Tool for Bash {
             name: "bash".to_owned(),
             description: "Run Bash in the session's working directory, falling back to the \
                           daemon's directory. The environment is scrubbed; daemon credentials \
-                          are not inherited. Output keeps the first 4 KiB and the last 12 KiB \
-                          of each stream, with a marker naming the bytes left out. \
+                          are not inherited. Output keeps the head and the tail of each stream, \
+                          with a marker naming the bytes left out, within one shared output \
+                          budget. \
                           If the call is cancelled or dropped, the whole process group is \
                           killed; a background job that redirects its output survives a \
                           normal return. Prefer narrow queries and plain output."
@@ -62,6 +73,10 @@ impl Tool for Bash {
 
     fn source(&self) -> ToolSource {
         ToolSource::Workspace
+    }
+
+    fn set_output_budget(&mut self, bytes: usize) {
+        self.output_budget = bytes;
     }
 
     fn execute(
@@ -103,12 +118,25 @@ impl Tool for Bash {
                     ));
                 }
             };
-            run(&args.command, &cwd, timeout_secs, &ctx.command_prefix).await
+            run(
+                &args.command,
+                &cwd,
+                timeout_secs,
+                &ctx.command_prefix,
+                self.output_budget,
+            )
+            .await
         })
     }
 }
 
-async fn run(command: &str, cwd: &Path, timeout_secs: u64, command_prefix: &[String]) -> ToolReply {
+async fn run(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+    command_prefix: &[String],
+    output_budget: usize,
+) -> ToolReply {
     if patches_via_bash(command) {
         tracing::warn!("the command starts apply_patch or applypatch; prefer the apply_patch tool");
     }
@@ -132,8 +160,13 @@ async fn run(command: &str, cwd: &Path, timeout_secs: u64, command_prefix: &[Str
     let mut group = KillGroup(pgid);
     let stdout_pipe = child.stdout.take().expect("stdout is piped");
     let stderr_pipe = child.stderr.take().expect("stderr is piped");
-    let mut drains =
-        tokio::spawn(async move { tokio::join!(drain(stdout_pipe), drain(stderr_pipe)) });
+    let (head_bytes, tail_bytes) = stream_share(output_budget);
+    let mut drains = tokio::spawn(async move {
+        tokio::join!(
+            drain(stdout_pipe, head_bytes, tail_bytes),
+            drain(stderr_pipe, head_bytes, tail_bytes)
+        )
+    });
 
     let wait_result = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
     if wait_result.is_err() {
@@ -274,7 +307,17 @@ fn starts_a_char(byte: u8) -> bool {
     byte & 0b1100_0000 != 0b1000_0000
 }
 
-async fn drain(mut reader: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Captured {
+fn stream_share(output_budget: usize) -> (usize, usize) {
+    let per_stream =
+        (output_budget.saturating_sub(COMPOSE_OVERHEAD) / 2).saturating_sub(MARKER_OVERHEAD);
+    (per_stream / 4, per_stream - per_stream / 4)
+}
+
+async fn drain(
+    mut reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> Captured {
     let mut head: Vec<u8> = Vec::new();
     let mut tail: Vec<u8> = Vec::new();
     let mut total: usize = 0;
@@ -285,11 +328,11 @@ async fn drain(mut reader: impl tokio::io::AsyncRead + Unpin + Send + 'static) -
             Ok(n) => n,
         };
         total += n;
-        let room = HEAD_BYTES.saturating_sub(head.len());
+        let room = head_bytes.saturating_sub(head.len());
         head.extend_from_slice(&chunk[..n.min(room)]);
         tail.extend_from_slice(&chunk[..n]);
-        if tail.len() > TAIL_BYTES {
-            let overflow = tail.len() - TAIL_BYTES;
+        if tail.len() > tail_bytes {
+            let overflow = tail.len() - tail_bytes;
             tail.drain(..overflow);
         }
     }
@@ -552,16 +595,22 @@ mod tests {
         assert!(reply.content.trim_end().ends_with('y'), "{}", reply.content);
     }
 
+    fn share() -> (usize, usize) {
+        super::stream_share(crate::tool::DEFAULT_MAX_RESULT_BYTES)
+    }
+
     async fn drained(input: Vec<u8>) -> String {
-        super::drain(Box::leak(input.into_boxed_slice()) as &[u8])
+        let (head, tail) = share();
+        super::drain(Box::leak(input.into_boxed_slice()) as &[u8], head, tail)
             .await
             .text
     }
 
     #[tokio::test]
     async fn drain_never_splits_a_multibyte_character_at_either_cut() {
-        // the accent straddles the head's cut at 4096
-        let mut input = vec![b'a'; 4095];
+        // the accent straddles the head's cut
+        let (head, _) = share();
+        let mut input = vec![b'a'; head - 1];
         input.extend_from_slice("é".repeat(9_999).as_bytes());
         let total = input.len();
 
@@ -570,7 +619,11 @@ mod tests {
         assert!(!text.contains('\u{FFFD}'), "{text:?}");
         let mut lines = text.split('\n');
         let head_line = lines.next().expect("a head");
-        assert_eq!(head_line.len(), 4095, "the head stops on a char boundary");
+        assert_eq!(
+            head_line.len(),
+            head - 1,
+            "the head stops on a char boundary"
+        );
         assert!(head_line.chars().all(|c| c == 'a'), "{head_line:?}");
         let marker = lines.next().expect("a marker");
         let omitted: usize = marker
@@ -592,7 +645,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_output_within_the_budget_is_whole_and_unmarked() {
-        for size in [16 * 1024, 15 * 1024, 12 * 1024 + 1, 1024] {
+        let (head, tail) = share();
+        for size in [head + tail, head + tail - 1, tail + 1, 1024] {
             let input = vec![b'z'; size];
             let text = drained(input.clone()).await;
             assert_eq!(text.len(), size, "{size} bytes come back whole");
@@ -603,9 +657,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_output_within_the_budget_survives_a_character_across_the_head_cut() {
-        let mut input = vec![b'a'; 4095];
+        let (head, tail) = share();
+        let mut input = vec![b'a'; head - 1];
         input.extend_from_slice("é".as_bytes());
-        input.resize(16 * 1024, b'b');
+        input.resize(head + tail, b'b');
         let expected = input.clone();
 
         let text = drained(input).await;

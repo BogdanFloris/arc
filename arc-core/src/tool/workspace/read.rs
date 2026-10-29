@@ -6,18 +6,23 @@ use serde::Deserialize;
 
 use super::{Workspace, resolve_path};
 use crate::provider::ToolDefinition;
-use crate::tool::{Tool, ToolReply, ToolSource, TurnContext};
+use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool, ToolReply, ToolSource, TurnContext};
 
 const DEFAULT_LIMIT: usize = 2000;
-const MAX_BYTES: usize = 48 * 1024;
+// longest footer, with 20-digit numbers
+const FOOTER_BYTES: usize = 192;
 
 pub struct Read {
     workspace: Arc<Workspace>,
+    output_budget: usize,
 }
 
 impl Read {
     pub fn new(workspace: Arc<Workspace>) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            output_budget: DEFAULT_MAX_RESULT_BYTES,
+        }
     }
 }
 
@@ -35,8 +40,9 @@ impl Tool for Read {
             name: "read".to_owned(),
             description: "Read a file by absolute path (or file_path), recording the version \
                           for later edits. \
-                          Returns up to limit lines and 48 KiB. Truncated pages include \
-                          the next offset."
+                          Returns up to limit lines, within one page of output; a truncated \
+                          page ends with its next offset, and a line longer than a page is \
+                          cut and marked."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -52,6 +58,10 @@ impl Tool for Read {
 
     fn source(&self) -> ToolSource {
         ToolSource::Workspace
+    }
+
+    fn set_output_budget(&mut self, bytes: usize) {
+        self.output_budget = bytes;
     }
 
     fn execute(
@@ -98,7 +108,7 @@ impl Tool for Read {
                 ));
             };
 
-            let window = match page(text, args.offset, args.limit) {
+            let window = match page(text, args.offset, args.limit, self.output_budget) {
                 Ok(window) => window,
                 Err(reason) => return ToolReply::error(format!("ERROR: {reason}")),
             };
@@ -110,7 +120,12 @@ impl Tool for Read {
     }
 }
 
-fn page(text: &str, offset: Option<usize>, limit: Option<usize>) -> Result<String, String> {
+fn page(
+    text: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    budget: usize,
+) -> Result<String, String> {
     let total = text.lines().count();
     if total == 0 {
         return Ok(String::new());
@@ -122,30 +137,56 @@ fn page(text: &str, offset: Option<usize>, limit: Option<usize>) -> Result<Strin
             "offset {first} is beyond the file's {total} lines."
         ));
     }
+    if budget <= FOOTER_BYTES {
+        return Err("output budget is too small for read pagination.".to_owned());
+    }
+    let body_bytes = budget - FOOTER_BYTES;
     let mut body = String::new();
     let mut last = first - 1;
-    for line in text
+    let mut cut = false;
+    let mut lines = text
         .lines()
         .skip(last)
-        .take(limit.unwrap_or(DEFAULT_LIMIT).max(1))
-    {
-        if last >= first && body.len() + 1 + line.len() > MAX_BYTES {
+        .take(limit.unwrap_or(DEFAULT_LIMIT).max(1));
+    if let Some(line) = lines.next() {
+        let shown = floor_char_boundary(line, body_bytes);
+        cut = shown < line.len();
+        body.push_str(&line[..shown]);
+        last += 1;
+    }
+    for line in lines {
+        if cut || body.len() + 1 + line.len() > body_bytes {
             break;
         }
-        if last >= first {
-            body.push('\n');
-        }
+        body.push('\n');
         body.push_str(line);
         last += 1;
     }
 
-    if first == 1 && last == total {
+    if first == 1 && last == total && !cut {
         return Ok(body);
     }
+    let cut_note = if cut {
+        format!("; line {last} cut; use bash for the rest")
+    } else {
+        String::new()
+    };
+    let next_note = if last < total {
+        format!("; continue with offset={}", last + 1)
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{body}\n[lines {first}-{last} of {total}; continue with offset={next}]",
-        next = last + 1
+        "{body}\n[lines {first}-{last} of {total}{cut_note}{next_note}]"
     ))
+}
+
+fn floor_char_boundary(text: &str, mut bytes: usize) -> usize {
+    bytes = bytes.min(text.len());
+    while !text.is_char_boundary(bytes) {
+        bytes -= 1;
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -157,7 +198,7 @@ mod tests {
 
     use super::Read;
     use crate::tool::workspace::{Grant, Grants, Mode, Workspace};
-    use crate::tool::{Tool as _, TurnContext};
+    use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool as _, TurnContext};
 
     fn workspace() -> Arc<Workspace> {
         Arc::new(Workspace::new())
@@ -220,9 +261,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_byte_cap_truncates_before_the_line_limit_on_a_line_boundary() {
+    async fn a_page_stops_before_the_output_cap_on_a_line_boundary() {
         let dir = TempDir::new().expect("tmp");
-        // each line is 1KiB; 100 lines is well past the 48KiB cap
+        // each line is 1KiB; 100 lines is well past the cap
         let lines: Vec<String> = (1..=100)
             .map(|n| format!("{n:04}-{}", "x".repeat(1020)))
             .collect();
@@ -242,8 +283,8 @@ mod tests {
 
         assert!(reply.ok, "{}", reply.content);
         assert!(
-            reply.content.len() <= 48 * 1024 + 64,
-            "the body plus marker should sit near the byte cap: {}",
+            reply.content.len() <= DEFAULT_MAX_RESULT_BYTES,
+            "the page and its footer fit the budget: {}",
             reply.content.len()
         );
         assert!(
@@ -252,6 +293,36 @@ mod tests {
         );
         assert!(
             reply.content.contains("of 100; continue with offset="),
+            "{}",
+            reply.content
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_longer_than_a_page_is_cut_and_marked() {
+        let dir = TempDir::new().expect("tmp");
+        let line = "é".repeat(40_000);
+        fs::write(dir.path().join("f.txt"), &line).expect("write");
+
+        let reply = Read::new(workspace())
+            .execute(
+                args(&dir.path().join("f.txt")),
+                ctx("s-1", dir.path(), Mode::ReadOnly),
+            )
+            .await;
+
+        assert!(reply.ok, "{}", reply.content);
+        assert!(
+            reply.content.len() <= DEFAULT_MAX_RESULT_BYTES,
+            "the page and its footer fit the budget: {}",
+            reply.content.len()
+        );
+        assert!(!reply.content.contains('\u{FFFD}'), "no split characters");
+        assert!(
+            reply
+                .content
+                .trim_end()
+                .ends_with("[lines 1-1 of 1; line 1 cut; use bash for the rest]"),
             "{}",
             reply.content
         );
