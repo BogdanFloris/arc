@@ -454,6 +454,13 @@ as they are in the historical sample.
 There is no recommendation to increase all budgets or switch models blindly.
 The 32 KiB cap is not why the sampled model bodies were short.
 
+**October 29 follow-up:** the [first reliability batch](2026-10-29-reliability-batch-1.md)
+implements the CP-03 completion checks. The
+[continuation-checkpoint slice](2026-10-29-compaction-checkpoints.md) implements
+CP-01/02 framing and structure, with a synthetic CP-10 corpus. Real-model quality
+acceptance remains open; neither slice is deployed. The evidence and source
+descriptions above remain the October 27 baseline, not the amended pipeline.
+
 ## 7. Closeout criteria and limits
 
 The compaction work is not closed until:
