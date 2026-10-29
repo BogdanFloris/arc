@@ -1338,8 +1338,7 @@ export type StreamEnd = Message<"arc.v1.StreamEnd"> & {
   stepCapped: boolean;
 
   /**
-   * grounding metadata for the reply just streamed, so a live turn can
-   * render citations without a refetch; empty when ungrounded
+   * Grounding offsets cover all text deltas in this turn.
    *
    * @generated from field: string grounding_json = 6;
    */
@@ -1442,7 +1441,7 @@ export type HistoryMessage = Message<"arc.v1.HistoryMessage"> & {
   elapsedMs: number;
 
   /**
-   * provider grounding metadata, verbatim; the client renders citations from it
+   * Provider grounding; citation offsets address this message's text.
    *
    * @generated from field: string grounding_json = 8;
    */

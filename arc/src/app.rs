@@ -322,6 +322,8 @@ struct SuspendedTurn {
     live_streams: u32,
     thinking_since: Option<Instant>,
     turn_started: Option<Instant>,
+    /// Where this turn's blocks begin; a steer adds inside it.
+    turn_start: Option<usize>,
     streamed_chars: usize,
     events: Vec<NetEvent>,
 }
@@ -364,6 +366,8 @@ pub struct App {
     sending_attachments: VecDeque<Vec<ImageAttachment>>,
     thinking_since: Option<Instant>,
     turn_started: Option<Instant>,
+    /// Transcript index of the first accepted stream of this turn.
+    turn_start: Option<usize>,
     streamed_chars: usize,
     pub scroll_back: usize,
     pub quit: bool,
@@ -487,6 +491,7 @@ impl App {
             sending_attachments: VecDeque::new(),
             thinking_since: None,
             turn_started: None,
+            turn_start: None,
             streamed_chars: 0,
             scroll_back: 0,
             quit: false,
@@ -522,6 +527,35 @@ impl App {
 
     fn pop_block(&mut self) -> Option<Block> {
         self.transcript.pop().map(|entry| entry.block)
+    }
+
+    // grounding arrives after the text; rewrite every reply block
+    fn cite_last_reply(&mut self, grounding_json: &str) -> Vec<(String, String)> {
+        let sources = grounding_sources(grounding_json);
+        let Some(turn) = self.turn_start else {
+            return sources;
+        };
+        let combined = self.transcript[turn..]
+            .iter()
+            .filter_map(|entry| match &entry.block {
+                Block::Arc { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        if combined.is_empty() {
+            return sources;
+        }
+        let citations = citation_markers(&combined, grounding_json, &sources);
+        let mut base = 0;
+        for entry in &mut self.transcript[turn..] {
+            let Block::Arc { text, .. } = &mut entry.block else {
+                continue;
+            };
+            let rewritten = crate::markdown::cite_from(text, &citations, base);
+            base += text.len();
+            *text = rewritten;
+        }
+        sources
     }
 
     pub fn on_scroll(&mut self, up: bool, lines: usize) {
@@ -2012,6 +2046,7 @@ impl App {
                         live_streams: self.live_streams,
                         thinking_since: self.thinking_since.take(),
                         turn_started: self.turn_started.take(),
+                        turn_start: self.turn_start.take(),
                         streamed_chars: self.streamed_chars,
                         events: Vec::new(),
                     },
@@ -2027,6 +2062,7 @@ impl App {
         self.live_streams = 0;
         self.thinking_since = None;
         self.turn_started = None;
+        self.turn_start = None;
         self.streamed_chars = 0;
         self.status = Status::Idle;
         self.transcript.clear();
@@ -2045,6 +2081,7 @@ impl App {
             self.live_streams = turn.live_streams;
             self.thinking_since = turn.thinking_since;
             self.turn_started = turn.turn_started;
+            self.turn_start = turn.turn_start;
             self.streamed_chars = turn.streamed_chars;
             self.status = Status::Streaming;
             for event in turn.events {
@@ -2316,6 +2353,7 @@ impl App {
                 self.status = Status::Streaming;
                 self.session_id = Some(session_id);
                 if first_stream {
+                    self.turn_start = Some(self.transcript.len());
                     self.push_block(Block::Arc {
                         text: String::new(),
                         partial: false,
@@ -2411,6 +2449,7 @@ impl App {
                 {
                     *p = partial;
                 }
+                let sources = self.cite_last_reply(&grounding_json);
                 let elapsed = self.turn_started.take().map(|since| since.elapsed());
                 if let Some(elapsed) = elapsed {
                     if input_tokens != 0 || output_tokens != 0 {
@@ -2424,7 +2463,6 @@ impl App {
                 if step_capped {
                     self.push_block(Block::StepCapped);
                 }
-                let sources = grounding_sources(&grounding_json);
                 if !sources.is_empty() {
                     self.push_block(Block::Sources(sources));
                 }
@@ -2930,7 +2968,7 @@ fn block_yank_text(block: &Block) -> Option<String> {
     }
 }
 
-const SUMMARY_KEYS: &[&str] = &["command", "query", "brief", "path", "id"];
+const SUMMARY_KEYS: &[&str] = &["command", "query", "url", "brief", "path", "id"];
 
 // two provider shapes, verbatim: Gemini's groundingChunks[].web and the
 // Responses API's url_citation annotations
@@ -2940,6 +2978,9 @@ fn grounding_sources(grounding_json: &str) -> Vec<(String, String)> {
     };
     let titled = |source: &serde_json::Value, uri_key: &str| {
         let uri = source.get(uri_key)?.as_str()?.to_owned();
+        if !is_web_url(&uri) {
+            return None;
+        }
         let title = source
             .get("title")
             .and_then(|t| t.as_str())
@@ -2948,20 +2989,39 @@ fn grounding_sources(grounding_json: &str) -> Vec<(String, String)> {
             .to_owned();
         Some((title, uri))
     };
+    let mut found: Vec<(String, String)> = Vec::new();
     if let Some(chunks) = value.get("groundingChunks").and_then(|c| c.as_array()) {
-        return chunks
-            .iter()
-            .filter_map(|chunk| titled(chunk.get("web")?, "uri"))
-            .collect();
+        found.extend(
+            chunks
+                .iter()
+                .filter_map(|chunk| titled(chunk.get("web")?, "uri")),
+        );
     }
     if let Some(annotations) = value.get("annotations").and_then(|a| a.as_array()) {
-        return annotations
-            .iter()
-            .filter(|a| a.get("type").and_then(|t| t.as_str()) == Some("url_citation"))
-            .filter_map(|a| titled(a, "url"))
-            .collect();
+        found.extend(
+            annotations
+                .iter()
+                .filter(|a| a.get("type").and_then(|t| t.as_str()) == Some("url_citation"))
+                .filter_map(|a| titled(a, "url")),
+        );
     }
-    Vec::new()
+    dedupe_sources(found)
+}
+
+// only the schemes the web view allows
+fn is_web_url(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://")
+}
+
+// one number per url; repeated citations share it
+fn dedupe_sources(sources: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (title, uri) in sources {
+        if !out.iter().any(|(_, seen)| *seen == uri) {
+            out.push((title, uri));
+        }
+    }
+    out
 }
 
 fn set_details(block: &mut Block, details: bool) {
@@ -2993,6 +3053,207 @@ pub fn tool_summary(arguments_json: &str) -> String {
         .find_map(|key| map.get(*key).and_then(string_of))
         .or_else(|| map.values().find_map(string_of))
         .unwrap_or_default()
+}
+
+// a hosted search reports its work in `action`, late
+pub fn tool_activity(arguments_json: &str, content: &str) -> String {
+    if let Some(detail) = web_activity(arguments_json).or_else(|| web_action(content)) {
+        return detail;
+    }
+    if pending_call(arguments_json) {
+        return String::new();
+    }
+    tool_summary(arguments_json)
+}
+
+fn web_activity(json: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    web_action_of(&value).or_else(|| {
+        let field = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+        };
+        field("query").or_else(|| field("url")).or_else(|| {
+            let queries = value.get("queries")?.as_array()?;
+            let first = queries.first()?.as_str()?.to_owned();
+            Some(if queries.len() > 1 {
+                format!("{first} …")
+            } else {
+                first
+            })
+        })
+    })
+}
+
+fn web_action(json: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    web_action_of(&value)
+}
+
+fn web_action_of(value: &serde_json::Value) -> Option<String> {
+    let action = value.get("action")?;
+    let text = |key: &str| {
+        action
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let detail = match action.get("type").and_then(|t| t.as_str()) {
+        Some("search") => text("query").or_else(|| {
+            let queries = action.get("queries")?.as_array()?;
+            let first = queries.first()?.as_str()?.to_owned();
+            Some(if queries.len() > 1 {
+                format!("{first} …")
+            } else {
+                first
+            })
+        }),
+        Some("open_page") => text("url"),
+        Some("find_in_page") => match (text("pattern"), text("url")) {
+            (Some(pattern), Some(url)) => Some(format!("'{pattern}' in {url}")),
+            (Some(pattern), None) => Some(format!("'{pattern}'")),
+            (None, url) => url,
+        },
+        _ => None,
+    };
+    detail.filter(|detail| !detail.trim().is_empty())
+}
+
+fn pending_call(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(|t| t.as_str())
+                .map(|t| t.ends_with("_call"))
+        })
+        .unwrap_or(false)
+}
+
+// markers resolve from recorded grounding, never by guess
+fn cited(text: &str, grounding_json: &str) -> (String, Vec<(String, String)>) {
+    let sources = grounding_sources(grounding_json);
+    let citations = citation_markers(text, grounding_json, &sources);
+    (crate::markdown::cite(text, &citations), sources)
+}
+
+fn citation_markers(
+    text: &str,
+    grounding_json: &str,
+    sources: &[(String, String)],
+) -> crate::markdown::Citations {
+    let mut citations = crate::markdown::Citations::default();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(grounding_json) else {
+        return citations;
+    };
+    if let Some(annotations) = value.get("annotations").and_then(|a| a.as_array()) {
+        for annotation in annotations
+            .iter()
+            .filter(|a| a.get("type").and_then(|t| t.as_str()) == Some("url_citation"))
+        {
+            let Some(uri) = annotation.get("url").and_then(|u| u.as_str()) else {
+                continue;
+            };
+            let Some(number) = source_number(sources, uri) else {
+                continue;
+            };
+            for key in ["citation_id", "ref_id", "ref", "source_id", "marker", "id"] {
+                if let Some(id) = annotation
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                {
+                    citations.refs.push((id.to_owned(), number));
+                }
+            }
+            let span = |key: &str| annotation.get(key).and_then(serde_json::Value::as_u64);
+            if let (Some(start), Some(end)) = (span("start_index"), span("end_index")) {
+                if let (Some(start), Some(end)) = (offset(text, start), offset(text, end)) {
+                    citations.spans.push((start, end, number));
+                }
+            }
+        }
+        return citations;
+    }
+    let Some(chunks) = value.get("groundingChunks").and_then(|c| c.as_array()) else {
+        return citations;
+    };
+    let mut numbers = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let uri = chunk
+            .get("web")
+            .and_then(|web| web.get("uri"))
+            .and_then(|uri| uri.as_str());
+        numbers.push(uri.and_then(|uri| source_number(sources, uri)));
+    }
+    let Some(supports) = value.get("groundingSupports").and_then(|s| s.as_array()) else {
+        return citations;
+    };
+    for support in supports {
+        let Some(segment) = support.get("segment") else {
+            continue;
+        };
+        if segment
+            .get("partIndex")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|index| index != 0)
+        {
+            continue;
+        }
+        let field = |key: &str| segment.get(key).and_then(serde_json::Value::as_u64);
+        let (Some(start), Some(end)) = (field("startIndex"), field("endIndex")) else {
+            continue;
+        };
+        let Some(quoted) = segment.get("text").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        // the quote proves the offsets' unit
+        let Some((start, end)) = offset_span(text, quoted, start, end) else {
+            continue;
+        };
+        for number in support
+            .get("groundingChunkIndices")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|index| {
+                let index = usize::try_from(index.as_u64()?).ok()?;
+                numbers.get(index).copied().flatten()
+            })
+        {
+            citations.spans.push((start, end, number));
+        }
+    }
+    citations
+}
+
+fn source_number(sources: &[(String, String)], uri: &str) -> Option<usize> {
+    sources
+        .iter()
+        .position(|(_, seen)| seen == uri)
+        .map(|at| at + 1)
+}
+
+fn offset(text: &str, chars: u64) -> Option<usize> {
+    let chars = usize::try_from(chars).ok()?;
+    if chars == 0 {
+        return Some(0);
+    }
+    text.char_indices()
+        .nth(chars)
+        .map(|(at, _)| at)
+        .or_else(|| (chars == text.chars().count()).then_some(text.len()))
+}
+
+// Gemini offsets count UTF-8 bytes within each part.
+fn offset_span(text: &str, quoted: &str, start: u64, end: u64) -> Option<(usize, usize)> {
+    let (start, end) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
+    (text.get(start..end) == Some(quoted)).then_some((start, end))
 }
 
 pub fn format_tokens(n: u64) -> String {
@@ -3072,8 +3333,16 @@ fn history_blocks(
                 let input_tokens = message.input_tokens;
                 let output_tokens = message.output_tokens;
                 let elapsed_ms = message.elapsed_ms;
-                let sources = grounding_sources(&message.grounding_json);
-                if let Some(block) = prose_block(message) {
+                let (text, sources) = match Role::try_from(message.role) {
+                    Ok(Role::Assistant) if !message.content.is_empty() => {
+                        cited(&message.content, &message.grounding_json)
+                    }
+                    _ => (message.content.clone(), Vec::new()),
+                };
+                if let Some(mut block) = prose_block(message) {
+                    if let Block::Arc { text: reply, .. } = &mut block {
+                        *reply = text;
+                    }
                     let is_arc = matches!(block, Block::Arc { .. });
                     blocks.push(Entry {
                         block,
@@ -3114,7 +3383,7 @@ fn history_blocks(
                         call_id: String::new(),
                         name: call.name,
                         args: call.arguments_json,
-                        outcome: Some("web"),
+                        outcome: Some("ok"),
                         content: call.response_json,
                         open: false,
                     },
@@ -3548,6 +3817,354 @@ mod tests {
         assert_eq!(
             grounding_sources("not json"),
             Vec::<(String, String)>::new()
+        );
+    }
+
+    const CODEX_CALL: &str = r#"{"type":"web_search_call","id":"ws_1","status":"in_progress"}"#;
+
+    #[test]
+    fn tool_activity_reports_what_the_hosted_search_did() {
+        let done = r#"{"type":"web_search_call","id":"ws_1","status":"completed",
+            "action":{"type":"search","query":"arc daemon"}}"#;
+        assert_eq!(tool_activity(CODEX_CALL, done), "arc daemon");
+        assert_eq!(tool_activity(CODEX_CALL, ""), "", "running shows no shape");
+        assert_eq!(
+            tool_activity(
+                r#"{"action":{"type":"search","queries":["arc","daemon"]}}"#,
+                ""
+            ),
+            "arc …"
+        );
+        assert_eq!(
+            tool_activity(
+                r#"{"action":{"type":"open_page","url":"https://example.org/x"}}"#,
+                ""
+            ),
+            "https://example.org/x"
+        );
+        assert_eq!(
+            tool_activity(
+                r#"{"action":{"type":"find_in_page","url":"https://example.org/x","pattern":"install"}}"#,
+                ""
+            ),
+            "'install' in https://example.org/x"
+        );
+        assert_eq!(
+            tool_activity(r#"{"name":"google_search","query":"arc notes"}"#, ""),
+            "arc notes"
+        );
+        assert_eq!(
+            tool_activity(r#"{"query":"shared search"}"#, ""),
+            "shared search"
+        );
+        assert_eq!(
+            tool_activity(r#"{"url":"https://example.org/y"}"#, ""),
+            "https://example.org/y"
+        );
+    }
+
+    #[test]
+    fn citation_spans_number_markers_and_never_invent_a_url() {
+        let text =
+            "one\u{e200}cite\u{e202}turn0search0\u{e201} two\u{e200}cite\u{e202}turn1news0\u{e201}";
+        let chars = |at: usize| text[..at].chars().count();
+        let first_close = text.find('\u{e201}').expect("first") + '\u{e201}'.len_utf8();
+        let second_open = text.rfind('\u{e200}').expect("second");
+        let grounding = serde_json::json!({
+            "annotations": [
+                {"type":"url_citation","url":"https://a.example/x","title":"A",
+                 "start_index": 0, "end_index": chars(first_close)},
+                {"type":"url_citation","url":"https://a.example/x","title": "A again",
+                 "start_index": chars(second_open), "end_index": chars(text.len())},
+                {"type":"url_citation","url":"https://b.example/y","title":"B",
+                 "start_index": 0, "end_index": 0},
+            ]
+        })
+        .to_string();
+
+        let (numbered, sources) = cited(text, &grounding);
+        assert_eq!(numbered, "one[1] two[1]", "one url, one number");
+        assert_eq!(
+            sources,
+            [
+                ("A".to_owned(), "https://a.example/x".to_owned()),
+                ("B".to_owned(), "https://b.example/y".to_owned()),
+            ]
+        );
+
+        let (unresolved, none) = cited(text, "");
+        assert_eq!(
+            unresolved, "one[source unavailable] two[source unavailable]",
+            "no metadata is never a guess"
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn gemini_support_segments_bind_offsets_only_when_the_quoted_text_matches() {
+        let quote = "water boils at \u{e200}cite\u{e202}turn0search0\u{e201}";
+        let grounding = serde_json::json!({
+            "groundingChunks": [{"web": {"uri": "https://example.org/w", "title": "Water"}}],
+            "groundingSupports": [{
+                "segment": {"startIndex": 0, "endIndex": quote.len(), "text": quote},
+                "groundingChunkIndices": [0]
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            cited(quote, &grounding),
+            (
+                "water boils at [1]".to_owned(),
+                vec![("Water".to_owned(), "https://example.org/w".to_owned())]
+            )
+        );
+
+        let mismatched = serde_json::json!({
+            "groundingChunks": [{"web": {"uri": "https://example.org/w"}}],
+            "groundingSupports": [{
+                "segment": {"startIndex": 0, "endIndex": quote.len(), "text": "different"},
+                "groundingChunkIndices": [0]
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            cited(quote, &mismatched).0,
+            "water boils at [source unavailable]",
+            "offsets are not trusted without the quoted text"
+        );
+    }
+
+    #[test]
+    fn non_ascii_text_keeps_citation_offsets_in_characters() {
+        let text = "héllo\u{e200}cite\u{e202}turn0search0\u{e201} fin";
+        let open = text.find('\u{e200}').expect("marker");
+        let close = text.find('\u{e201}').expect("marker") + '\u{e201}'.len_utf8();
+        let chars = |at: usize| text[..at].chars().count();
+        let grounding = serde_json::json!({
+            "annotations": [{"type":"url_citation","url":"https://a.example/x","title":"A",
+                "start_index": chars(open), "end_index": chars(close)}]
+        })
+        .to_string();
+        assert_eq!(cited(text, &grounding).0, "héllo[1] fin");
+    }
+
+    #[test]
+    fn gemini_uses_byte_offsets_and_rejects_unsupported_part_indices() {
+        let text = "α🙂 report";
+        let metadata = |end, part| {
+            serde_json::json!({
+                "groundingChunks": [
+                    {"web": {"uri": "https://first.example/"}},
+                    {"web": {"uri": "https://second.example/"}}
+                ],
+                "groundingSupports": [{
+                    "segment": {"startIndex": 0, "endIndex": end, "text": text, "partIndex": part},
+                    "groundingChunkIndices": [0, 1]
+                }]
+            })
+            .to_string()
+        };
+        assert_eq!(cited(text, &metadata(text.len(), 0)).0, "α🙂 report[1,2]");
+        assert_eq!(cited(text, &metadata(text.chars().count(), 0)).0, text);
+        assert_eq!(cited(text, &metadata(text.len(), 1)).0, text);
+    }
+
+    #[test]
+    fn a_grounded_end_normalizes_every_reply_block_of_the_turn() {
+        let mut app = App::new();
+        typed(&mut app, "search");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        app.on_net(NetEvent::Delta(
+            "first\u{e200}cite\u{e202}turn0search0\u{e201}".to_owned(),
+        ));
+        app.on_net(started("t1", "web_search"));
+        app.on_net(ended("t1", ToolOutcome::Ok as i32, "done"));
+        app.on_net(NetEvent::Delta(
+            "second\u{e200}cite\u{e202}turn1search0\u{e201}".to_owned(),
+        ));
+        let combined = "first\u{e200}cite\u{e202}turn0search0\u{e201}second\u{e200}cite\u{e202}turn1search0\u{e201}";
+        let first = combined.find('\u{e200}').expect("first");
+        let first_end = combined.find('\u{e201}').expect("first") + '\u{e201}'.len_utf8();
+        let second = combined.rfind('\u{e200}').expect("second");
+        let chars = |at: usize| combined[..at].chars().count();
+        let grounding = serde_json::json!({
+            "annotations": [
+                {"type":"url_citation","url":"https://a.example/x","title":"A",
+                 "start_index": chars(first), "end_index": chars(first_end)},
+                {"type":"url_citation","url":"https://b.example/y","title":"B",
+                 "start_index": chars(second), "end_index": chars(combined.len())},
+            ]
+        })
+        .to_string();
+        app.on_net(NetEvent::End {
+            partial: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            step_capped: false,
+            grounding_json: grounding,
+            queued: false,
+        });
+
+        let replies: Vec<&str> = app
+            .transcript
+            .iter()
+            .filter_map(|entry| match &entry.block {
+                Block::Arc { text, .. } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            ["first[1]", "second[2]"],
+            "offsets are cumulative across reply blocks"
+        );
+        assert!(matches!(
+            app.transcript.last().map(|entry| &entry.block),
+            Some(Block::Sources(sources)) if sources.len() == 2
+        ));
+    }
+
+    #[test]
+    fn a_steer_does_not_move_the_turn_boundary() {
+        let mut app = App::new();
+        typed(&mut app, "start");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        app.on_net(NetEvent::Delta(
+            "alpha\u{e200}cite\u{e202}turn0search0\u{e201}".to_owned(),
+        ));
+        typed(&mut app, "also this");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(NetEvent::Delta(
+            "beta\u{e200}cite\u{e202}turn1search0\u{e201}".to_owned(),
+        ));
+        let combined = "alpha\u{e200}cite\u{e202}turn0search0\u{e201}beta\u{e200}cite\u{e202}turn1search0\u{e201}";
+        let chars = |at: usize| combined[..at].chars().count();
+        let first = combined.find('\u{e200}').expect("first");
+        let first_end = combined.find('\u{e201}').expect("first") + '\u{e201}'.len_utf8();
+        let second = combined.rfind('\u{e200}').expect("second");
+        let grounding = serde_json::json!({
+            "annotations": [
+                {"type":"url_citation","url":"https://a.example/x","title":"A",
+                 "start_index": chars(first), "end_index": chars(first_end)},
+                {"type":"url_citation","url":"https://b.example/y","title":"B",
+                 "start_index": chars(second), "end_index": chars(combined.len())},
+            ]
+        })
+        .to_string();
+        app.on_net(NetEvent::End {
+            partial: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            step_capped: false,
+            grounding_json: grounding,
+            queued: false,
+        });
+
+        let replies: Vec<&str> = app
+            .transcript
+            .iter()
+            .filter_map(|entry| match &entry.block {
+                Block::Arc { text, .. } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            ["alpha[1]", "beta[2]"],
+            "the boundary precedes the steer"
+        );
+    }
+
+    #[test]
+    fn a_support_with_several_chunk_indices_cites_all_of_them() {
+        let quote = "both\u{e200}cite\u{e202}turn0search0\u{e201}";
+        let grounding = serde_json::json!({
+            "groundingChunks": [
+                {"web": {"uri": "https://a.example/x", "title": "A"}},
+                {"web": {"uri": "https://b.example/y", "title": "B"}},
+            ],
+            "groundingSupports": [{
+                "segment": {"startIndex": 0, "endIndex": quote.len(), "text": quote},
+                "groundingChunkIndices": [0, 1],
+            }]
+        })
+        .to_string();
+        let (text, sources) = cited(quote, &grounding);
+        assert_eq!(text, "both[1,2]");
+        assert_eq!(sources.len(), 2);
+    }
+
+    #[test]
+    fn a_historical_server_call_reports_the_query_it_ran() {
+        let completed = r#"{"type":"web_search_call","id":"ws_1","status":"completed",
+            "action":{"type":"search","query":"arc daemon"}}"#;
+        let blocks = history_blocks(
+            vec![HistoryEntry {
+                seq: 2,
+                entry: Some(history_entry::Entry::ServerCall(
+                    arc_proto::v1::HistoryServerCall {
+                        name: "web_search".to_owned(),
+                        arguments_json: CODEX_CALL.to_owned(),
+                        response_json: completed.to_owned(),
+                    },
+                )),
+            }],
+            "",
+            0,
+            &[],
+        );
+        let Block::Tool {
+            name,
+            args,
+            outcome,
+            content,
+            ..
+        } = &blocks[0].block
+        else {
+            panic!("a server call renders as a tool row: {:?}", blocks[0].block);
+        };
+        assert_eq!(name, "web_search");
+        assert_eq!(outcome, &Some("ok"));
+        assert_eq!(tool_activity(args, content), "arc daemon");
+    }
+
+    #[test]
+    fn only_web_sources_become_links() {
+        let grounding = serde_json::json!({
+            "annotations": [
+                {"type":"url_citation","url":"javascript:alert(1)","title":"bad"},
+                {"type":"url_citation","url":"https://example.org/ok","title":"ok"},
+                {"type":"url_citation","url":"file:///etc/passwd","title":"bad"},
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            grounding_sources(&grounding),
+            [("ok".to_owned(), "https://example.org/ok".to_owned())]
+        );
+    }
+
+    #[test]
+    fn history_markers_without_metadata_say_the_source_is_unavailable() {
+        let text = "claim\u{e200}cite\u{e202}turn0search0\u{e201}.";
+        let blocks = history_blocks(
+            vec![prose_entry_at(1, Role::Assistant as i32, text, false)],
+            "",
+            0,
+            &[],
+        );
+        assert_eq!(
+            blocks[0].block,
+            Block::Arc {
+                text: "claim[source unavailable].".to_owned(),
+                partial: false,
+            }
         );
     }
 

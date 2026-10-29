@@ -73,6 +73,9 @@ Daemon changes need a separate build/install and restart. Wait for active turns 
 - Keep the deployment origin, manifest identity, root scope, and `/arc` route stable so existing installations keep their state.
 - Drafts and uncertain input are host-scoped browser state. Never retry sends automatically or discard saved input during a storage migration.
 - Keep Markdown untrusted and user/tool text escaped.
+- KaTeX is pinned and renders only from the message text. Keep `trust: false`, `throwOnError: false`, and the `maxSize`/`maxExpand` bounds. Fonts are bundled and precached as woff2; do not use a CDN.
+- Citation markers link only through provider annotation offsets or explicit IDs. Unknown or ambiguous markers show `source unavailable`; never infer a URL from marker order or source numbering.
+- Gemini `groundingSupports` become inline numbers only when the quoted segment matches the raw UTF-8 byte slice, `partIndex` is absent or 0, and the render's own text and link count are unchanged. Live segments subtract their byte prefix; history starts at 0. Otherwise the source list alone is shown.
 - JetBrains Mono is bundled for offline use under its OFL license.
 
 ## Remaining work

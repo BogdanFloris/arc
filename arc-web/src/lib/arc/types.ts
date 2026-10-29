@@ -20,6 +20,10 @@ export type Message = {
   id: string;
   role: 'you' | 'arc' | 'handoff';
   content: string;
+  groundingJson?: string;
+  groundingOffset?: number;
+  groundingByteOffset?: number;
+  groundingEnd?: boolean;
   subject?: string;
   streaming?: boolean;
   partial?: boolean;

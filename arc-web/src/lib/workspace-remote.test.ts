@@ -602,6 +602,30 @@ describe('remote Workspace', () => {
     workspace.dispose();
   });
 
+  it('starts each live segment at its own code-point and byte prefix', async () => {
+    const completion = defer<unknown>();
+    const client = new FakeClient(undefined, makeHistory('history'), (_id, _text, emit) => {
+      emit({ msg: { case: 'messageAccepted', value: { sessionId: 's1' } } } as never);
+      emit({ msg: { case: 'delta', value: { text: 'α🙂 looking up' } } } as never);
+      emit({ msg: { case: 'toolCallStarted', value: { callId: 'tool-1', name: 'read', argumentsJson: '{}' } } } as never);
+      emit({ msg: { case: 'toolCallEnded', value: { callId: 'tool-1', outcome: 1, content: 'ok' } } } as never);
+      emit({ msg: { case: 'delta', value: { text: 'The arc is up.' } } } as never);
+      emit({ msg: { case: 'streamEnd', value: { sessionId: 's1', groundingJson: '{"annotations":[]}' } } } as never);
+      return completion.promise;
+    });
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    workspace.setDraft('check the prefix');
+    const sending = workspace.send(); await tick();
+    const replies = workspace.messages.filter((message) => message.role === 'arc' && message.content);
+    expect(replies.map((message) => message.content)).toEqual(['α🙂 looking up', 'The arc is up.']);
+    expect(replies.map((message) => message.groundingOffset)).toEqual([0, Array.from('α🙂 looking up').length]);
+    expect(replies.map((message) => message.groundingByteOffset)).toEqual([0, new TextEncoder().encode('α🙂 looking up').length]);
+    expect(replies.map((message) => message.groundingEnd)).toEqual([false, true]);
+    completion.resolve({}); await sending;
+    workspace.dispose();
+  });
+
   it('keeps a pending send durable when switching hosts closes observation', async () => {
     const send = defer<unknown>();
     const first = new FakeClient(undefined, makeHistory('history'), () => send.promise);

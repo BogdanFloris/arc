@@ -274,6 +274,10 @@ The log records the model that actually ran.
 
 Send with empty session ID to create a session. Clients stream text/tool events and query history, metadata, jobs, and status. A local launch under a configured root starts a session in that project; elsewhere it starts an unscoped session. A local unmatched directory is recorded on session creation as its working directory and supplies `AGENTS.md` when present.
 
+**Answer rendering.** The web/PWA typesets supported LaTeX math with locally bundled KaTeX; the TUI uses readable text notation. Math and citation rendering preserve code examples and never enable arbitrary HTML or unsafe links. Both clients show search queries and opened URLs when the provider supplies them, including actions that arrive only with the completed tool response.
+
+Grounding metadata survives live delivery and history. Codex citation annotations retain every distinct span, including repeated URLs. History offsets address each recorded assistant message; turn-end metadata combines grounded messages with offsets into all text deltas in that turn. Clients resolve inline references only from supplied source metadata, never by guessing a URL from a reference's number. Missing source metadata is shown as unavailable; historical answers without saved URLs cannot acquire them during rendering.
+
 Display delivery must not park execution or cancellation behind a client.
 A saturated turn observer gets up to 10 ms to drain, then detaches. Its
 connection closes rather than pretending the incomplete stream ended

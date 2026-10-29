@@ -11,7 +11,7 @@ pub(super) struct Parser {
     finished: Vec<ToolCall>,
     reasoning: Option<Vec<u8>>,
     encrypted_reasoning: u32,
-    citations: Vec<serde_json::Value>,
+    text_parts: BTreeMap<(u32, u32), TextPart>,
 }
 
 const WEB_SEARCH: &str = "web_search";
@@ -125,28 +125,48 @@ impl FrameParser for Parser {
                         payload_json: item.0.to_string(),
                     }),
                     "message" => {
-                        let parts = item.0["content"].as_array().cloned().unwrap_or_default();
-                        for annotation in parts
-                            .iter()
-                            .filter_map(|part| part["annotations"].as_array())
-                            .flatten()
-                            .filter(|it| it["type"] == "url_citation")
-                        {
-                            if !self
-                                .citations
-                                .iter()
-                                .any(|seen| seen["url"] == annotation["url"])
-                            {
-                                self.citations.push(annotation.clone());
-                            }
-                        }
+                        self.message(event.output_index.unwrap_or_default(), &item);
                     }
                     _ => {}
                 }
             }
             "response.output_text.delta" => {
                 if let Some(delta) = event.delta.filter(|it| !it.is_empty()) {
+                    let part = self
+                        .text_parts
+                        .entry((
+                            event.output_index.unwrap_or_default(),
+                            event.content_index.unwrap_or_default(),
+                        ))
+                        .or_default();
+                    if part.first_astral.is_none() {
+                        part.first_astral = delta
+                            .chars()
+                            .position(|character| u32::from(character) > 0xffff)
+                            .map(|index| part.text_chars + index as u64);
+                    }
+                    part.text_chars += delta.chars().count() as u64;
                     items.push(CompletionDelta::Text(delta));
+                }
+            }
+            "response.output_text.annotation.added" => {
+                if let Some(annotation) = event.annotation {
+                    self.text_parts
+                        .entry((
+                            event.output_index.unwrap_or_default(),
+                            event.content_index.unwrap_or_default(),
+                        ))
+                        .or_default()
+                        .annotate(annotation);
+                }
+            }
+            "response.content_part.done" => {
+                if let Some(part) = event.part {
+                    self.part(
+                        event.output_index.unwrap_or_default(),
+                        event.content_index.unwrap_or_default(),
+                        &part,
+                    );
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -159,6 +179,9 @@ impl FrameParser for Parser {
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 let response = event.response.unwrap_or_default();
+                for (index, item) in response.output.iter().enumerate() {
+                    self.message(u32::try_from(index).unwrap_or(u32::MAX), item);
+                }
                 let usage = response.usage.map(|usage| {
                     if usage.input_tokens_details.cached_tokens > 0 {
                         tracing::info!(
@@ -207,8 +230,8 @@ impl FrameParser for Parser {
                         _ => Stop::Incomplete,
                     }
                 };
-                if !self.citations.is_empty() {
-                    let citations = std::mem::take(&mut self.citations);
+                let citations = self.citations();
+                if !citations.is_empty() {
                     items.push(CompletionDelta::Grounding(
                         serde_json::json!({ "annotations": citations }).to_string(),
                     ));
@@ -238,6 +261,96 @@ impl FrameParser for Parser {
             usage: None,
             finished: None,
         })
+    }
+}
+
+impl Parser {
+    fn message(&mut self, output_index: u32, item: &Item) {
+        if item.kind() != "message" {
+            return;
+        }
+        if let Some(parts) = item.0["content"].as_array() {
+            for (index, part) in parts.iter().enumerate() {
+                self.part(output_index, u32::try_from(index).unwrap_or(u32::MAX), part);
+            }
+        }
+    }
+
+    fn part(&mut self, output_index: u32, content_index: u32, part: &serde_json::Value) {
+        if part["type"] != "output_text" {
+            return;
+        }
+        let text = self
+            .text_parts
+            .entry((output_index, content_index))
+            .or_default();
+        if let Some(annotations) = part["annotations"].as_array() {
+            for annotation in annotations {
+                text.annotate(annotation.clone());
+            }
+        }
+    }
+
+    fn citations(&mut self) -> Vec<serde_json::Value> {
+        let mut offset = 0;
+        let mut citations = Vec::new();
+        for ((_, content_index), part) in std::mem::take(&mut self.text_parts) {
+            let length = part.text_chars;
+            for mut annotation in part.annotations {
+                let start = annotation["start_index"].as_u64();
+                let end = annotation["end_index"].as_u64();
+                if let (Some(start), Some(end)) = (start, end) {
+                    // Unproven offset conventions must not create incorrect links.
+                    if start > end
+                        || end > length
+                        || content_index != 0
+                        || part.first_astral.is_some_and(|index| index < end)
+                    {
+                        if let Some(fields) = annotation.as_object_mut() {
+                            fields.remove("start_index");
+                            fields.remove("end_index");
+                        }
+                    } else {
+                        annotation["start_index"] = (offset + start).into();
+                        annotation["end_index"] = (offset + end).into();
+                    }
+                }
+                citations.push(annotation);
+            }
+            offset += length;
+        }
+        citations
+    }
+}
+
+#[derive(Default)]
+struct TextPart {
+    text_chars: u64,
+    first_astral: Option<u64>,
+    annotations: Vec<serde_json::Value>,
+}
+
+impl TextPart {
+    fn annotate(&mut self, annotation: serde_json::Value) {
+        if annotation["type"] == "url_citation"
+            && !self.annotations.iter().any(|seen| {
+                [
+                    "url",
+                    "start_index",
+                    "end_index",
+                    "citation_id",
+                    "ref_id",
+                    "ref",
+                    "source_id",
+                    "marker",
+                    "id",
+                ]
+                .iter()
+                .all(|key| seen[key] == annotation[key])
+            })
+        {
+            self.annotations.push(annotation);
+        }
     }
 }
 
@@ -286,10 +399,13 @@ struct Event {
     #[serde(rename = "type")]
     kind: String,
     output_index: Option<u32>,
+    content_index: Option<u32>,
     delta: Option<String>,
     arguments: Option<String>,
     input: Option<String>,
     item: Option<Item>,
+    part: Option<serde_json::Value>,
+    annotation: Option<serde_json::Value>,
     response: Option<ResponseJson>,
     code: Option<String>,
     message: Option<String>,
@@ -317,6 +433,8 @@ struct ResponseJson {
     usage: Option<UsageJson>,
     error: Option<ErrorJson>,
     incomplete_details: Option<IncompleteDetails>,
+    #[serde(default)]
+    output: Vec<Item>,
 }
 
 #[derive(Deserialize)]
@@ -637,9 +755,161 @@ mod tests {
             .collect();
         assert_eq!(
             urls,
-            ["https://a.example/x", "https://b.example/y"],
-            "deduplicated by url"
+            [
+                "https://a.example/x",
+                "https://a.example/x",
+                "https://b.example/y"
+            ],
+            "repeated citations retain their distinct spans"
         );
+    }
+
+    #[tokio::test]
+    async fn citations_from_stream_parts_and_final_output_share_message_offsets() {
+        let first = json!({
+            "type": "url_citation", "url": "https://a.example/",
+            "title": "A", "start_index": 2, "end_index": 3
+        });
+        let second = json!({
+            "type": "url_citation", "url": "https://a.example/",
+            "title": "A", "start_index": 0, "end_index": 1
+        });
+        let events = [
+            json!({
+                "type": "response.output_text.delta", "output_index": 0,
+                "content_index": 0, "delta": "α X"
+            }),
+            json!({
+                "type": "response.output_text.annotation.added", "output_index": 0,
+                "content_index": 0, "annotation": first
+            }),
+            json!({
+                "type": "response.content_part.done", "output_index": 0, "content_index": 0,
+                "part": {"type": "output_text", "text": "α X", "annotations": [first]}
+            }),
+            json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "content": [
+                    {"type": "output_text", "text": "α X", "annotations": [first]}
+                ]}
+            }),
+            json!({
+                "type": "response.output_text.delta", "output_index": 0,
+                "content_index": 1, "delta": "Y "
+            }),
+            json!({
+                "type": "response.output_text.annotation.added", "output_index": 0,
+                "content_index": 1, "annotation": second
+            }),
+            json!({
+                "type": "response.output_text.delta", "output_index": 2,
+                "content_index": 0, "delta": "Z"
+            }),
+            json!({
+                "type": "response.completed", "response": {
+                    "status": "completed", "output": [
+                        {"type": "message", "content": [
+                            {"type": "output_text", "text": "α X", "annotations": [first]},
+                            {"type": "output_text", "text": "Y ", "annotations": [second]}
+                        ]},
+                        {"type": "web_search_call"},
+                        {"type": "message", "content": [
+                            {"type": "output_text", "text": "Z", "annotations": [second]}
+                        ]}
+                    ]
+                }
+            }),
+        ];
+        let seen = ok(vec![sse(&events)]).await;
+        let grounding = seen
+            .iter()
+            .find_map(|delta| match delta {
+                CompletionDelta::Grounding(json) => Some(json),
+                _ => None,
+            })
+            .expect("citation metadata");
+        let grounding: Value = serde_json::from_str(grounding).expect("json");
+        let spans: Vec<_> = grounding["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|annotation| {
+                Some((
+                    annotation["start_index"].as_u64()?,
+                    annotation["end_index"].as_u64()?,
+                ))
+            })
+            .collect();
+        assert_eq!(spans, [(2, 3), (5, 6)]);
+        assert_eq!(grounding["annotations"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn uncertain_astral_offsets_keep_sources_without_guessing_positions() {
+        let seen = ok(vec![sse(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "🙂 answer"}),
+            json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "content": [{
+                    "type": "output_text", "text": "🙂 answer", "annotations": [{
+                        "type": "url_citation", "url": "https://example.test/",
+                        "start_index": 2, "end_index": 8
+                    }]
+                }]}
+            }),
+            completed(1, 1, 0),
+        ])])
+        .await;
+        let grounding: Value = seen
+            .iter()
+            .find_map(|delta| match delta {
+                CompletionDelta::Grounding(json) => Some(serde_json::from_str(json).unwrap()),
+                _ => None,
+            })
+            .unwrap();
+        let citation = &grounding["annotations"][0];
+        assert_eq!(citation["url"], "https://example.test/");
+        assert!(citation.get("start_index").is_none());
+        assert!(citation.get("end_index").is_none());
+    }
+
+    #[tokio::test]
+    async fn citation_offsets_outside_streamed_text_are_not_used_for_links() {
+        let annotations = [
+            json!({
+                "type": "url_citation", "url": "https://a.example/",
+                "start_index": 2, "end_index": 1
+            }),
+            json!({
+                "type": "url_citation", "url": "https://b.example/",
+                "start_index": 0, "end_index": 10
+            }),
+        ];
+        let seen = ok(vec![sse(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": "OK"}),
+            json!({
+                "type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "message", "content": [
+                    {"type": "output_text", "text": "OK", "annotations": annotations}
+                ]}
+            }),
+            completed(1, 1, 0),
+        ])])
+        .await;
+        let grounding: Value = seen
+            .iter()
+            .find_map(|delta| match delta {
+                CompletionDelta::Grounding(json) => Some(serde_json::from_str(json).unwrap()),
+                _ => None,
+            })
+            .expect("source URLs survive");
+        let annotations = grounding["annotations"].as_array().unwrap();
+        assert_eq!(annotations.len(), 2);
+        for annotation in annotations {
+            assert!(annotation.get("url").is_some());
+            assert!(annotation.get("start_index").is_none());
+            assert!(annotation.get("end_index").is_none());
+        }
     }
 
     #[tokio::test]

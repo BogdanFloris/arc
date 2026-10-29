@@ -6,6 +6,7 @@ use crate::provider::{CompletionDelta, Error, Stop, ToolCall, Usage};
 #[derive(Default)]
 pub(super) struct Parser {
     calls: u32,
+    grounding: Option<serde_json::Value>,
 }
 
 impl FrameParser for Parser {
@@ -26,7 +27,7 @@ impl FrameParser for Parser {
                 items.extend(self.part(part)?);
             }
             if let Some(grounding) = candidate.grounding_metadata {
-                items.push(CompletionDelta::Grounding(grounding.to_string()));
+                items.push(CompletionDelta::Grounding(self.grounding(&grounding)));
             }
             if let Some(reason) = candidate.finish_reason {
                 finished = Some(match reason.as_str() {
@@ -58,6 +59,30 @@ impl FrameParser for Parser {
 }
 
 impl Parser {
+    fn grounding(&mut self, incoming: &serde_json::Value) -> String {
+        let previous = self.grounding.get_or_insert_with(|| serde_json::json!({}));
+        if let (Some(previous), Some(incoming)) = (previous.as_object_mut(), incoming.as_object()) {
+            for (key, value) in incoming {
+                if matches!(
+                    key.as_str(),
+                    "groundingChunks" | "groundingSupports" | "webSearchQueries"
+                ) {
+                    if let (Some(serde_json::Value::Array(previous)), Some(next)) =
+                        (previous.get_mut(key), value.as_array())
+                    {
+                        previous.extend(next.iter().cloned());
+                        continue;
+                    }
+                }
+                previous.insert(key.clone(), value.clone());
+            }
+        }
+        self.grounding
+            .as_ref()
+            .expect("initialized grounding")
+            .to_string()
+    }
+
     fn part(&mut self, part: PartJson) -> Result<Option<CompletionDelta>, Error> {
         if let Some(call) = part.function_call {
             let arguments = serde_json::to_string(&call.args).map_err(|source| {
@@ -216,6 +241,48 @@ mod tests {
                 output_tokens: 2,
             },
             "minimal thinking reports no thoughts, so output is just the answer"
+        );
+    }
+
+    #[test]
+    fn streamed_grounding_chunks_accumulate_without_rebasing_global_indices() {
+        use serde_json::{Value, json};
+
+        let mut parser = Parser::default();
+        let mut last = String::new();
+        for (index, url) in ["https://first.example/", "https://second.example/"]
+            .iter()
+            .enumerate()
+        {
+            let chunk = json!({"candidates": [{
+                "groundingMetadata": {
+                    "groundingChunks": [{"web": {"uri": url}}],
+                    "groundingSupports": [{
+                        "segment": {"startIndex": index, "endIndex": index + 1, "text": "x"},
+                        "groundingChunkIndices": [index]
+                    }]
+                }
+            }]});
+            let deltas = parser.frame(&chunk.to_string()).unwrap();
+            for delta in deltas.items {
+                if let CompletionDelta::Grounding(json) = delta {
+                    last = json;
+                }
+            }
+        }
+        let grounding: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(grounding["groundingChunks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            grounding["groundingSupports"][0]["groundingChunkIndices"],
+            json!([0])
+        );
+        assert_eq!(
+            grounding["groundingSupports"][1]["groundingChunkIndices"],
+            json!([1])
+        );
+        assert_eq!(
+            grounding["groundingSupports"][1]["segment"]["startIndex"],
+            1
         );
     }
 

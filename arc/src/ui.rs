@@ -272,7 +272,8 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
                 let header = if *open {
                     format!("{fold} {name}")
                 } else {
-                    let summary = crate::app::tool_summary(args).replace(['\n', '\r'], " ");
+                    let summary =
+                        crate::app::tool_activity(args, content).replace(['\n', '\r'], " ");
                     format!("{fold} {name} {summary}")
                 };
                 out.push(Line::from(vec![
@@ -308,11 +309,11 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
                 }
             }
             Block::Sources(sources) => {
-                for (title, uri) in sources {
+                for (at, (title, uri)) in sources.iter().enumerate() {
                     let line = if title == uri {
-                        format!("- {uri}")
+                        format!("{}. {uri}", at + 1)
                     } else {
-                        format!("- {title} ({uri})")
+                        format!("{}. {title} ({uri})", at + 1)
                     };
                     out.push(Line::styled(elide(&line, width), theme::DIM));
                 }
@@ -2396,6 +2397,78 @@ mod tests {
         assert!(!compact.contains("Output"), "{compact}");
         assert!(!compact.contains("print(item)"), "{compact}");
         println!("COMPACT BASH FRAME\n{compact}");
+    }
+
+    #[test]
+    fn math_citations_and_hosted_search_render_in_one_frame() {
+        use crate::app::NetEvent;
+        use arc_proto::v1::ToolOutcome;
+
+        let mut app = App::new();
+        typed(&mut app, "check the numbers");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(NetEvent::Accepted {
+            session_id: "s1".to_owned(),
+        });
+        let equation = r"\[ x_{b,t} = E[\text{token}_{b,t}] + P[t] \]";
+        app.on_net(NetEvent::Delta(equation.to_owned()));
+        app.on_net(NetEvent::ToolStarted {
+            call_id: "ws_1".to_owned(),
+            name: "web_search".to_owned(),
+            arguments_json: r#"{"type":"web_search_call","id":"ws_1","status":"in_progress"}"#
+                .to_owned(),
+        });
+        let running = plain_text(&rendered_at(&mut app, 100, 30));
+        assert!(running.contains("+ web_search · running"), "{running}");
+        assert!(
+            running.contains("    x[b,t] = E[token[b,t]] + P[t]"),
+            "{running}"
+        );
+
+        app.on_net(NetEvent::ToolEnded {
+            call_id: "ws_1".to_owned(),
+            outcome: ToolOutcome::Ok as i32,
+            content: r#"{"type":"web_search_call","id":"ws_1","status":"completed",
+                "action":{"type":"search","query":"arc daemon"}}"#
+                .to_owned(),
+        });
+        let answer = "cited\u{e200}cite\u{e202}turn0search0\u{e201} and again\u{e200}cite\u{e202}turn9search1\u{e201}";
+        app.on_net(NetEvent::Delta(answer.to_owned()));
+
+        let combined = format!("{equation}{answer}");
+        let chars = |at: usize| combined[..at].chars().count();
+        let open = combined.find('\u{e200}').expect("marker");
+        let close = combined.find('\u{e201}').expect("marker") + '\u{e201}'.len_utf8();
+        let grounding = serde_json::json!({
+            "annotations": [{"type":"url_citation","url":"https://example.org/a","title":"Example A",
+                "start_index": chars(open), "end_index": chars(close)}]
+        })
+        .to_string();
+        app.on_net(NetEvent::End {
+            partial: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            step_capped: false,
+            grounding_json: grounding,
+            queued: false,
+        });
+
+        let frame = plain_text(&rendered_at(&mut app, 100, 40));
+        println!("MATH AND CITATIONS FRAME\n{frame}");
+        assert!(
+            frame.contains("    x[b,t] = E[token[b,t]] + P[t]"),
+            "{frame}"
+        );
+        assert!(frame.contains("+ web_search arc daemon · ok"), "{frame}");
+        assert!(
+            frame.contains("cited[1] and again[source unavailable]"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains("1. Example A (https://example.org/a)"),
+            "{frame}"
+        );
+        assert!(!frame.contains('\u{e200}'), "{frame}");
     }
 
     #[test]

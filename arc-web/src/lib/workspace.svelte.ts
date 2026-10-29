@@ -3,6 +3,7 @@ import { conversationSessions, historyMessages, jobSummaries, toolState } from '
 import { SessionRole, Source, Role } from './arc/gen/events_pb';
 import { SessionInfoSchema, type JobInfo, type Notification, type ServerFrame, type SessionInfo, type ModelChoice, type SessionStatus } from './arc/gen/wire_pb';
 import { create } from '@bufbuild/protobuf';
+import { byteLength } from './grounding';
 import type { HostProfile, Job, Message, SessionSummary } from './arc/types';
 
 const STORAGE_KEY = 'arc-web.local.v1';
@@ -732,6 +733,21 @@ export class Workspace {
       if (tool) {
         tool.output = value.content;
         tool.state = toolState(value.outcome);
+      }
+    } else if (msg.case === 'streamEnd') {
+      if (!msg.value.queued && msg.value.groundingJson) {
+        const replies = turn.messages.filter((message) => message.role === 'arc' && !!message.content);
+        let codepoints = 0;
+        let bytes = 0;
+        for (const reply of replies) {
+          reply.groundingJson = msg.value.groundingJson;
+          reply.groundingOffset = codepoints;
+          reply.groundingByteOffset = bytes;
+          reply.groundingEnd = false;
+          codepoints += Array.from(reply.content).length;
+          bytes += byteLength(reply.content);
+        }
+        if (replies.at(-1)) replies.at(-1)!.groundingEnd = true;
       }
     }
     this.paintStream();

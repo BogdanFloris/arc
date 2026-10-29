@@ -32,6 +32,13 @@ export default defineConfig({
       },
     }),
   ],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: (id: string) => (id.includes('/katex/') ? 'katex' : undefined),
+      },
+    },
+  },
   test: {
     include: ['src/**/*.test.ts'],
   },

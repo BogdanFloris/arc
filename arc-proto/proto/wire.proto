@@ -325,8 +325,7 @@ message StreamEnd {
   // the turn used every tool step its role allows and was forced to stop;
   // the reply narrates in-progress work, not a finished answer
   bool step_capped = 5;
-  // grounding metadata for the reply just streamed, so a live turn can
-  // render citations without a refetch; empty when ungrounded
+  // Grounding offsets cover all text deltas in this turn.
   string grounding_json = 6;
   // the message was queued into a turn already running in this session;
   // its answer arrives in that turn's stream, not this one
@@ -351,7 +350,7 @@ message HistoryMessage {
   uint32 input_tokens = 5;
   uint32 output_tokens = 6;
   uint32 elapsed_ms = 7;
-  // provider grounding metadata, verbatim; the client renders citations from it
+  // Provider grounding; citation offsets address this message's text.
   string grounding_json = 8;
 }
 

@@ -8,6 +8,10 @@ const CONTINUATION: &str = "  ";
 
 const CODE_INDENT: &str = "    ";
 
+const MARKER_OPEN: char = '\u{e200}';
+const MARKER_SEPARATOR: char = '\u{e202}';
+const MARKER_CLOSE: char = '\u{e201}';
+
 pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
     let width = width.max(8);
     let mut out = Vec::new();
@@ -31,6 +35,22 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
         if let Some((language, carry)) = fenced {
             fenced = Some((language, push_code(&mut out, raw, width, language, carry)));
             at += 1;
+            continue;
+        }
+        if let Some((body, span)) = math_block(&lines, at) {
+            for line in body {
+                wrap_into(
+                    &mut out,
+                    vec![(line, theme::CODE)],
+                    width,
+                    Indent {
+                        initial: CODE_INDENT,
+                        hanging: CODE_INDENT,
+                        style: theme::CODE,
+                    },
+                );
+            }
+            at += span;
             continue;
         }
         if let Some(span) = table_span(&lines, at) {
@@ -352,6 +372,12 @@ fn inline(line: &str, base: Style) -> Vec<(String, Style)> {
             flush(&mut out, &mut plain, base);
             out.push((body.to_owned(), theme::CODE));
             len
+        } else if let Some(len) = marker_run(rest) {
+            len
+        } else if let Some((body, len)) = inline_math(rest) {
+            flush(&mut out, &mut plain, base);
+            out.push((body, theme::CODE));
+            len
         } else if let Some((body, len)) = delimited(rest, "**") {
             flush(&mut out, &mut plain, base);
             out.push((body.to_owned(), base.patch(theme::STRONG)));
@@ -388,7 +414,7 @@ fn link(rest: &str) -> Option<(&str, &str, usize)> {
 fn escape(rest: &str) -> Option<char> {
     let after = rest.strip_prefix('\\')?;
     let c = after.chars().next()?;
-    matches!(c, '*' | '`' | '_' | '\\' | '#' | '>' | '-').then_some(c)
+    matches!(c, '*' | '`' | '_' | '\\' | '#' | '>' | '-' | '$').then_some(c)
 }
 
 fn delimited<'a>(rest: &'a str, mark: &str) -> Option<(&'a str, usize)> {
@@ -404,6 +430,424 @@ fn flush(out: &mut Vec<(String, Style)>, plain: &mut String, base: Style) {
     if !plain.is_empty() {
         out.push((std::mem::take(plain), base));
     }
+}
+
+fn marker_run(rest: &str) -> Option<usize> {
+    let after = rest.strip_prefix(MARKER_OPEN)?;
+    let close = after.find(MARKER_CLOSE)?;
+    let kind = after[..close].split(MARKER_SEPARATOR).next().unwrap_or("");
+    (kind.trim() == "cite").then(|| MARKER_OPEN.len_utf8() + close + MARKER_CLOSE.len_utf8())
+}
+
+fn inline_math(rest: &str) -> Option<(String, usize)> {
+    for (open, close) in [("\\(", "\\)"), ("\\[", "\\]")] {
+        if let Some(body) = rest.strip_prefix(open) {
+            let end = body.find(close)?;
+            let source = &body[..end];
+            return (!source.trim().is_empty())
+                .then(|| (plain_math(source), open.len() + end + close.len()));
+        }
+    }
+    let body = rest.strip_prefix('$')?;
+    if let Some(display) = body.strip_prefix('$') {
+        let end = display.find("$$")?;
+        let source = &display[..end];
+        return (!source.trim().is_empty()).then(|| (plain_math(source), 2 + 2 + end));
+    }
+    if body.chars().next()?.is_whitespace() {
+        return None;
+    }
+    let end = body.find('$')?;
+    let source = &body[..end];
+    // edge spaces and no math keep currency literal
+    if source.chars().next_back()?.is_whitespace()
+        || !source
+            .chars()
+            .any(|c| c.is_alphabetic() || matches!(c, '\\' | '_' | '^'))
+    {
+        return None;
+    }
+    Some((plain_math(source), 2 + end))
+}
+
+fn math_block(lines: &[&str], at: usize) -> Option<(Vec<String>, usize)> {
+    let trimmed = lines[at].trim();
+    let close = if trimmed.starts_with("\\[") {
+        "\\]"
+    } else if trimmed.starts_with("$$") {
+        "$$"
+    } else {
+        return None;
+    };
+    let body = &trimmed[2..];
+    if let Some(end) = body.find(close) {
+        if !body[end + close.len()..].trim().is_empty() {
+            return None;
+        }
+        return Some((vec![plain_math(&body[..end])], 1));
+    }
+    let mut body = vec![plain_math(body)];
+    for (offset, line) in lines[at + 1..].iter().enumerate() {
+        let line = line.trim();
+        if let Some(end) = line.find(close) {
+            if !line[end + close.len()..].trim().is_empty() {
+                return None;
+            }
+            body.push(plain_math(&line[..end]));
+            while body.first().is_some_and(String::is_empty) {
+                body.remove(0);
+            }
+            while body.last().is_some_and(String::is_empty) {
+                body.pop();
+            }
+            return Some((body, offset + 2));
+        }
+        body.push(plain_math(line));
+    }
+    None
+}
+
+const MATH_SYMBOLS: &[(&str, &str)] = &[
+    ("cdot", "·"),
+    ("times", "×"),
+    ("pm", "±"),
+    ("le", "≤"),
+    ("leq", "≤"),
+    ("ge", "≥"),
+    ("geq", "≥"),
+    ("ne", "≠"),
+    ("neq", "≠"),
+    ("approx", "≈"),
+    ("to", "→"),
+    ("infty", "∞"),
+    ("sum", "Σ"),
+    ("int", "∫"),
+    ("ldots", "…"),
+    ("dots", "…"),
+    ("alpha", "α"),
+    ("beta", "β"),
+    ("gamma", "γ"),
+    ("delta", "δ"),
+    ("theta", "θ"),
+    ("lambda", "λ"),
+    ("mu", "μ"),
+    ("pi", "π"),
+    ("sigma", "σ"),
+    ("phi", "φ"),
+    ("omega", "ω"),
+];
+
+// terminal fallback only: no positioning, no full TeX
+fn plain_math(source: &str) -> String {
+    let mut out = String::new();
+    let mut rest = source.trim();
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' {
+            let after = &rest[1..];
+            let name_len = after
+                .char_indices()
+                .find(|(_, c)| !c.is_ascii_alphabetic())
+                .map_or(after.len(), |(at, _)| at);
+            if name_len == 0 {
+                let Some(symbol) = after.chars().next() else {
+                    break;
+                };
+                match symbol {
+                    ',' | ';' | ':' | '!' | ' ' => out.push(' '),
+                    '[' | ']' | '(' | ')' => {}
+                    _ => {
+                        out.push('\\');
+                        out.push(symbol);
+                    }
+                }
+                rest = &after[symbol.len_utf8()..];
+                continue;
+            }
+            let (name, tail) = after.split_at(name_len);
+            rest = tail;
+            match name {
+                "left" | "right" => {}
+                "quad" => out.push_str("  "),
+                "qquad" => out.push_str("    "),
+                "text" | "mathrm" | "operatorname" | "mathit" => {
+                    if let Some((inner, tail)) = brace_group(rest) {
+                        out.push_str(inner.trim());
+                        rest = tail;
+                    } else {
+                        out.push_str(name);
+                    }
+                }
+                "sqrt" => {
+                    if let Some((inner, tail)) = brace_group(rest) {
+                        out.push_str("sqrt(");
+                        out.push_str(&plain_math(inner));
+                        out.push(')');
+                        rest = tail;
+                    } else {
+                        out.push_str(name);
+                    }
+                }
+                // unknown macros stay verbatim; a guess would misread them
+                _ => {
+                    if let Some((_, symbol)) =
+                        MATH_SYMBOLS.iter().find(|(command, _)| *command == name)
+                    {
+                        out.push_str(symbol);
+                    } else {
+                        out.push('\\');
+                        out.push_str(name);
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '_' || c == '^' {
+            if let Some((inner, tail)) = brace_group(&rest[c.len_utf8()..]) {
+                if c == '^' {
+                    out.push('^');
+                }
+                out.push('[');
+                out.push_str(&plain_math(inner));
+                out.push(']');
+                rest = tail;
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out.trim().to_owned()
+}
+
+fn brace_group(rest: &str) -> Option<(&str, &str)> {
+    let body = rest.strip_prefix('{')?;
+    let mut depth = 0usize;
+    for (at, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some((&body[..at], &body[at + 1..])),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Citations {
+    // provider reference id to 1-based source number
+    pub refs: Vec<(String, usize)>,
+    // byte start, byte end, 1-based source number
+    pub spans: Vec<(usize, usize, usize)>,
+}
+
+// numbered refs replace cite markers outside code
+pub(crate) fn cite(text: &str, citations: &Citations) -> String {
+    cite_from(text, citations, 0)
+}
+
+// base is this block's offset in the spans' message
+pub(crate) fn cite_from(text: &str, citations: &Citations, base: usize) -> String {
+    let code = code_spans(text);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let groups = groups(citations);
+    let mut cited = vec![false; groups.len()];
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find(MARKER_OPEN) {
+        let start = at + open;
+        let body = start + MARKER_OPEN.len_utf8();
+        let Some(close) = text[body..].find(MARKER_CLOSE) else {
+            break;
+        };
+        let end = body + close + MARKER_CLOSE.len_utf8();
+        let inner = &text[body..body + close];
+        let (kind, ids) = inner.split_once(MARKER_SEPARATOR).unwrap_or((inner, ""));
+        if code.iter().any(|(from, to)| *from <= start && end <= *to) {
+            at = end;
+            continue;
+        }
+        runs.push((start, end));
+        if kind.trim() != "cite" {
+            at = end;
+            continue;
+        }
+        for (index, (from, to, _)) in groups.iter().enumerate() {
+            if *from <= base + start && base + end <= *to {
+                cited[index] = true;
+            }
+        }
+        edits.push((
+            start,
+            end,
+            replacement(citations, &groups, ids, base + start, base + end),
+        ));
+        at = end;
+    }
+
+    for (index, (start, end, numbers)) in groups.iter().enumerate() {
+        if cited[index] || start >= end || *start < base || *end > base + text.len() {
+            continue;
+        }
+        let (start, end) = (*start - base, *end - base);
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if text[start..end].trim().is_empty() {
+            continue;
+        }
+        if code.iter().any(|(from, to)| *from <= end && end <= *to) {
+            continue;
+        }
+        if runs.iter().any(|(from, to)| *from < end && end < *to) {
+            continue;
+        }
+        let marker = format!("[{}]", join_numbers(numbers));
+        if edits
+            .iter()
+            .any(|(from, to, text)| *from == end && *to == end && *text == marker)
+        {
+            continue;
+        }
+        edits.push((end, end, marker));
+    }
+
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out = text.to_owned();
+    for (start, end, text) in edits {
+        if start <= end
+            && end <= out.len()
+            && out.is_char_boundary(start)
+            && out.is_char_boundary(end)
+        {
+            out.replace_range(start..end, &text);
+        }
+    }
+    out
+}
+
+// one span can cite several sources
+fn groups(citations: &Citations) -> Vec<(usize, usize, Vec<usize>)> {
+    let mut groups: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    for (start, end, number) in &citations.spans {
+        match groups
+            .iter_mut()
+            .find(|(from, to, _)| from == start && to == end)
+        {
+            Some((_, _, numbers)) => {
+                if !numbers.contains(number) {
+                    numbers.push(*number);
+                }
+            }
+            None => groups.push((*start, *end, vec![*number])),
+        }
+    }
+    groups
+}
+
+fn join_numbers(numbers: &[usize]) -> String {
+    numbers
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn replacement(
+    citations: &Citations,
+    groups: &[(usize, usize, Vec<usize>)],
+    ids: &str,
+    start: usize,
+    end: usize,
+) -> String {
+    let mut numbers: Vec<usize> = Vec::new();
+    let mut unresolved = false;
+    for id in ids
+        .split(MARKER_SEPARATOR)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let found = resolve(citations, groups, id, start, end);
+        if found.is_empty() {
+            unresolved = true;
+        }
+        for number in found {
+            if !numbers.contains(&number) {
+                numbers.push(number);
+            }
+        }
+    }
+    let mut text = if numbers.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", join_numbers(&numbers))
+    };
+    if unresolved || text.is_empty() {
+        text.push_str("[source unavailable]");
+    }
+    text
+}
+
+fn resolve(
+    citations: &Citations,
+    groups: &[(usize, usize, Vec<usize>)],
+    id: &str,
+    start: usize,
+    end: usize,
+) -> Vec<usize> {
+    let mut found: Vec<usize> = citations
+        .refs
+        .iter()
+        .filter(|(name, _)| name == id)
+        .map(|(_, number)| *number)
+        .collect();
+    if !found.is_empty() {
+        found.sort_unstable();
+        found.dedup();
+        return found;
+    }
+    for (from, to, numbers) in groups {
+        if *from <= start && end <= *to {
+            found.extend(numbers.iter().copied());
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+fn code_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    let mut fenced: Option<usize> = None;
+    for line in text.split('\n') {
+        let start = offset;
+        offset += line.len() + 1;
+        if fence_info(line).is_some() {
+            match fenced.take() {
+                Some(from) => spans.push((from, offset.min(text.len()))),
+                None => fenced = Some(start),
+            }
+            continue;
+        }
+        if fenced.is_some() {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(backtick) = rest.find('`') {
+            let consumed = start + line.len() - rest.len() + backtick;
+            let Some((_, len)) = delimited(&rest[backtick..], "`") else {
+                rest = &rest[backtick + 1..];
+                continue;
+            };
+            spans.push((consumed, consumed + len));
+            rest = &rest[backtick + len..];
+        }
+    }
+    if let Some(from) = fenced {
+        spans.push((from, text.len()));
+    }
+    spans
 }
 
 #[derive(Clone, Copy)]
@@ -640,6 +1084,144 @@ mod tests {
             text("xxxxx **bo**ld", 8),
             ["xxxxx", "  bold"],
             "the styled and plain halves wrap together"
+        );
+    }
+
+    #[test]
+    fn display_math_reads_as_plain_text_in_a_code_block() {
+        assert_eq!(
+            text(r"\[ x_{b,t} = E[\text{token}_{b,t}] + P[t] \]", 60),
+            ["    x[b,t] = E[token[b,t]] + P[t]"]
+        );
+        assert_eq!(
+            styles(r"\[ x_{b,t} + P[t] \]", 60)[0].1,
+            theme::CODE,
+            "terminal fallback, styled like code"
+        );
+        assert_eq!(
+            text("$$\nx_{b,t} = E[\\text{token}_{b,t}]\n+ P[t]\n$$", 60),
+            ["    x[b,t] = E[token[b,t]]", "    + P[t]"]
+        );
+    }
+
+    #[test]
+    fn inline_math_drops_its_delimiters_but_keeps_code_literal() {
+        assert_eq!(
+            lines(r"the value \(a_i\) counts", 40),
+            "the value a_i counts"
+        );
+        assert_eq!(
+            lines(r"the value \(a_{i}\) counts", 40),
+            "the value a[i] counts"
+        );
+        assert_eq!(
+            lines("the value $a_{i}$ counts", 40),
+            "the value a[i] counts"
+        );
+        expect!["$a_i$ counts"].assert_eq(&lines("`$a_i$` counts", 40));
+        expect!["    $$ a_i $$"].assert_eq(&lines("```\n$$ a_i $$\n```", 40));
+    }
+
+    #[test]
+    fn display_math_keeps_the_prose_that_follows_its_closer() {
+        expect!["x = 1 trailing"].assert_eq(&lines(r"\[ x = 1 \] trailing", 60));
+        expect!["x = 1 tail"].assert_eq(&lines("$$x = 1$$ tail", 60));
+        expect!["    x = 1"].assert_eq(&lines("\\[\nx = 1\n\\]", 60));
+    }
+
+    #[test]
+    fn currency_and_escaped_dollars_stay_literal() {
+        expect!["it costs $5 and $10 today"].assert_eq(&lines("it costs $5 and $10 today", 60));
+        expect!["a dollar sign $5"].assert_eq(&lines(r"a dollar sign \$5", 60));
+    }
+
+    #[test]
+    fn an_unknown_macro_survives_rather_than_being_guessed() {
+        expect!["    \\mathbb{R} over x[i]"].assert_eq(&lines(r"\[ \mathbb{R} over x_{i} \]", 60));
+        expect!["    \\frac{a}{b} and sqrt(2)"]
+            .assert_eq(&lines(r"\[ \frac{a}{b} and \sqrt{2} \]", 60));
+    }
+
+    fn citations(refs: &[(&str, usize)], spans: &[(usize, usize, usize)]) -> Citations {
+        Citations {
+            refs: refs
+                .iter()
+                .map(|(id, number)| ((*id).to_owned(), *number))
+                .collect(),
+            spans: spans.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_marker_inside_a_cited_span_becomes_its_number() {
+        let source = "the answer\u{e200}cite\u{e202}turn0search0\u{e201} holds";
+        assert_eq!(
+            cite(source, &citations(&[], &[(0, source.len(), 1)])),
+            "the answer[1] holds"
+        );
+    }
+
+    #[test]
+    fn a_named_reference_resolves_without_a_span() {
+        let source = "claim\u{e200}cite\u{e202}turn1news0\u{e201}.";
+        assert_eq!(
+            cite(source, &citations(&[("turn1news0", 2)], &[])),
+            "claim[2]."
+        );
+        let pair = "a\u{e200}cite\u{e202}turn0search0\u{e202}turn1news0\u{e201}";
+        assert_eq!(
+            cite(
+                pair,
+                &citations(&[("turn0search0", 1), ("turn1news0", 2)], &[])
+            ),
+            "a[1,2]"
+        );
+    }
+
+    #[test]
+    fn an_unknown_marker_says_so_and_other_marker_kinds_stay_put() {
+        assert_eq!(
+            cite(
+                "claim\u{e200}cite\u{e202}turn9search3\u{e201}.",
+                &Citations::default()
+            ),
+            "claim[source unavailable]."
+        );
+        let location = "chart\u{e200}i\u{e202}turn0image1\u{e201} here";
+        assert_eq!(
+            cite(location, &Citations::default()),
+            location,
+            "not hidden"
+        );
+        assert_eq!(
+            cite("empty\u{e200}cite\u{e201}", &Citations::default()),
+            "empty[source unavailable]"
+        );
+    }
+
+    #[test]
+    fn markers_inside_code_are_left_alone() {
+        let marker = "\u{e200}cite\u{e202}turn0search0\u{e201}";
+        let source = format!("```\n{marker}\n```\nand `{marker}` outside{marker}");
+        let cited = cite(&source, &Citations::default());
+        assert_eq!(cited.matches("turn0search0").count(), 2, "{cited}");
+        assert!(cited.ends_with("[source unavailable]"), "{cited}");
+    }
+
+    #[test]
+    fn a_cited_span_without_a_marker_gets_its_number_at_the_end() {
+        assert_eq!(
+            cite("alpha beta gamma", &citations(&[], &[(6, 10, 3)])),
+            "alpha beta[3] gamma"
+        );
+        assert_eq!(
+            cite_from(
+                "see\u{e200}cite\u{e202}turn0search0\u{e201}",
+                &citations(&[], &[(100, 200, 5)]),
+                100
+            ),
+            "see[5]",
+            "spans cover the whole reply, not just this block"
         );
     }
 }

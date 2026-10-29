@@ -283,8 +283,7 @@ export type MessageAppended = Message<"arc.v1.MessageAppended"> & {
   elapsedMs: number;
 
   /**
-   * the provider's grounding metadata, verbatim; empty means ungrounded.
-   * Citations render from here; keeping the blob is what keeps replay honest.
+   * Provider grounding; citation offsets address this message's text.
    *
    * @generated from field: string grounding_json = 9;
    */

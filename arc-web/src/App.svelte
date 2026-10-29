@@ -3,6 +3,8 @@
   import { Workspace } from './lib/workspace.svelte';
   import SessionFilters from './lib/SessionFilters.svelte';
   import Markdown from './lib/Markdown.svelte';
+  import { groundingSources } from './lib/grounding';
+  import { toolSummary } from './lib/arc/tool-summary';
   import type { HostProfile } from './lib/arc/types';
   import { pwa } from './pwa.svelte';
   import { allowanceIsStale, observedAt, resetAt, windowLabel, statusWarning } from './lib/status';
@@ -307,16 +309,30 @@
             {:else if message.content || message.streaming}
               <div class="role">{message.role === 'you' ? 'YOU' : 'ARC'}{#if message.streaming}<span class="meta"> · responding</span>{/if}{#if message.delivery}<span class="meta"> · {message.delivery}</span>{/if}{#if message.partial}<span class="meta"> · partial</span>{/if}{#if message.inherited}<span class="meta"> · inherited</span>{/if}</div>
               {#if message.role === 'arc'}
-                <Markdown content={message.content} streaming={message.streaming} onrender={markdownRendered} />
+                <Markdown content={message.content} grounding={message.groundingJson ?? ''} groundingOffset={message.groundingOffset ?? 0} groundingByteOffset={message.groundingByteOffset ?? 0} streaming={message.streaming} onrender={markdownRendered} />
+                {#if message.groundingJson && message.groundingEnd}
+                  {@const sources = groundingSources(message.groundingJson)}
+                  {#if sources.length}
+                    <ol class="sources" aria-label="Sources">
+                      {#each sources as source (source.url)}
+                        <li>
+                          <a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a>
+                          {#if source.title !== source.url}<span class="source-url">{source.url}</span>{/if}
+                        </li>
+                      {/each}
+                    </ol>
+                  {/if}
+                {/if}
               {:else}
                 <p>{message.content}</p>
               {/if}
             {/if}
             {#each message.tools ?? [] as tool (tool.id)}
+              {@const detail = toolSummary(tool)}
               <details class="tool tool-call">
-                <summary aria-label={`Tool activity: ${tool.name}`}>
+                <summary aria-label={`Tool activity: ${tool.name}${detail ? `, ${detail}` : ''}`}>
                   <svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 6 5 5-5 5m8 0h6"/></svg>
-                  <span class="tool-name" title={tool.name}>{tool.name}</span>
+                  <span class="tool-name" title={detail ? `${tool.name}: ${detail}` : tool.name}>{tool.name}{#if detail}<span class="tool-detail"> {detail}</span>{/if}</span>
                   <span class="tool-label">{tool.state === 'running' ? 'running' : tool.state === 'failed' ? 'failed' : 'output'}</span>
                   <svg class="tool-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
                 </summary>

@@ -57,7 +57,12 @@ export function historyMessages(history: SessionHistory): Message[] {
           const handback = handbackParts(value.content);
           if (handback) messages.push({ id, role: 'handoff', subject: handback.subject, content: handback.body, inherited });
         } else if (value.role === Role.USER || (value.role === Role.ASSISTANT && value.content)) {
-          messages.push({ id, role: value.role === Role.USER ? 'you' : 'arc', content: value.content, partial: value.partial, inherited });
+          messages.push({
+            id, role: value.role === Role.USER ? 'you' : 'arc', content: value.content,
+            groundingJson: value.role === Role.ASSISTANT && value.groundingJson ? value.groundingJson : undefined,
+            groundingEnd: value.role === Role.ASSISTANT && !!value.groundingJson,
+            partial: value.partial, inherited,
+          });
         }
         break;
       }

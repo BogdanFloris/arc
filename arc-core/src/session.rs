@@ -26,6 +26,8 @@ use crate::store::{self, Store, now_ts};
 use crate::tool::workspace::{Grant, Grants, Mode};
 use crate::tool::{ContinueRequest, DispatchOutcome, Intent, Registry, ToolSource, TurnContext};
 
+mod grounding;
+
 const MAX_EXECUTOR_TOOL_STEPS: usize = 256;
 
 const RETRIEVAL_RULES: &str = "[Retrieval rules]\n\
@@ -1511,7 +1513,7 @@ impl Engine {
         let mut continues: Vec<ContinuedJob> = Vec::new();
         let mut cancel_requests: Vec<String> = Vec::new();
         let mut server_calls = ServerCalls::default();
-        let mut grounding: Option<String> = None;
+        let mut live_grounding = grounding::TurnGrounding::default();
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Inbound>();
@@ -1543,6 +1545,7 @@ impl Engine {
                 sources,
             )?;
 
+            let mut grounding = None;
             let (ending, text, reasoning, calls, step_usage) = self
                 .run_completion(
                     runner,
@@ -1553,6 +1556,7 @@ impl Engine {
                     &mut total_usage,
                     &mut server_calls,
                     &mut grounding,
+                    &mut live_grounding,
                     &mut cancel_rx,
                 )
                 .await?;
@@ -1581,6 +1585,7 @@ impl Engine {
                             session_id,
                             turn_id,
                             text,
+                            grounding.clone().unwrap_or_default(),
                             reasoning,
                             calls,
                             sources,
@@ -1605,7 +1610,7 @@ impl Engine {
                             usage: total_usage,
                             partial: true,
                             step_capped: false,
-                            grounding_json: grounding.clone().unwrap_or_default(),
+                            grounding_json: live_grounding.json(),
                             jobs,
                             continues,
                             cancels: cancel_requests,
@@ -1673,7 +1678,7 @@ impl Engine {
                         usage: None,
                         partial: true,
                         step_capped: last_step,
-                        grounding_json: grounding.clone().unwrap_or_default(),
+                        grounding_json: live_grounding.json(),
                         jobs,
                         continues,
                         cancels: cancel_requests,
@@ -1718,7 +1723,7 @@ impl Engine {
                     usage: total_usage,
                     partial,
                     step_capped: last_step,
-                    grounding_json: grounding.clone().unwrap_or_default(),
+                    grounding_json: live_grounding.json(),
                     jobs,
                     continues,
                     cancels: cancel_requests,
@@ -1741,7 +1746,7 @@ impl Engine {
             server_calls.recorded += 1;
         }
         span.record("server_calls", server_calls.recorded);
-        span.record("grounded", grounding.is_some());
+        span.record("grounded", live_grounding.is_grounded());
         memory.record_on(&span);
         reply
     }
@@ -1757,6 +1762,7 @@ impl Engine {
         total_usage: &mut Option<Usage>,
         server_calls: &mut ServerCalls,
         grounding: &mut Option<String>,
+        live_grounding: &mut grounding::TurnGrounding,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(Ending, String, String, Vec<ToolCall>, Option<Usage>), Error> {
         let mut stream = runner.provider.complete(request).await?;
@@ -1849,6 +1855,10 @@ impl Engine {
                 None => break Ending::Cut { cancelled: false },
             }
         };
+        if text.contains("</think>") {
+            *grounding = None;
+        }
+        live_grounding.append(&text, grounding.as_deref());
         let (text, reasoning) = split_leaked_thinking(text, reasoning);
         Ok((ending, text, reasoning, calls, step_usage))
     }
@@ -1860,6 +1870,7 @@ impl Engine {
         session_id: &str,
         turn_id: &str,
         text: String,
+        grounding_json: String,
         reasoning: String,
         mut calls: Vec<ToolCall>,
         sources: &[ToolSource],
@@ -1880,6 +1891,7 @@ impl Engine {
                     session_id: session_id.to_owned(),
                     role: Role::Assistant as i32,
                     content: text.clone(),
+                    grounding_json,
                     partial: false,
                     turn_id: turn_id.to_owned(),
                     ..Default::default()
@@ -4497,6 +4509,125 @@ mod tests {
                 EngineEvent::Delta("arc shipped 3.5".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn grounding_survives_tool_steps_and_replay_without_stale_message_offsets() {
+        for final_grounded in [false, true] {
+            let metadata = |url: &str, start, end| {
+                serde_json::json!({"annotations": [{
+                    "type": "url_citation", "url": url,
+                    "start_index": start, "end_index": end
+                }]})
+                .to_string()
+            };
+            let first_grounding = metadata("https://first.example/", 2, 7);
+            let final_grounding = metadata("https://final.example/", 0, 6);
+            let mut final_step = done_reply("second");
+            if final_grounded {
+                final_step.insert(1, Ok(CompletionDelta::Grounding(final_grounding.clone())));
+            }
+            let provider = ScriptedProvider::scripted(vec![
+                vec![
+                    Ok(CompletionDelta::Text("α first".to_owned())),
+                    Ok(CompletionDelta::Grounding(first_grounding.clone())),
+                    Ok(call("lookup-1", 0, "lookup", "{}")),
+                    Ok(tool_stop()),
+                ],
+                final_step,
+            ]);
+            let dir = TempDir::new().unwrap();
+            let (engine, run) =
+                engine_with_tools(&provider, &dir, tools(&[("lookup", "found", true)]));
+            let (tx, _rx) = channel();
+            let reply = engine.send_message(&run, None, "search", tx).await.unwrap();
+            let live: serde_json::Value = serde_json::from_str(&reply.grounding_json).unwrap();
+            let annotations = live["annotations"].as_array().unwrap();
+            assert_eq!(annotations.len(), if final_grounded { 2 } else { 1 });
+            assert_eq!(annotations[0]["start_index"], 2);
+            if final_grounded {
+                assert_eq!(annotations[1]["start_index"], 7);
+                assert_eq!(annotations[1]["end_index"], 13);
+            }
+
+            let history = engine.transcript(&reply.session_id).unwrap();
+            let messages: Vec<_> = history
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    Some(history_entry::Entry::Message(message))
+                        if message.role == Role::Assistant as i32 =>
+                    {
+                        Some(message)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].content, "α first");
+            assert_eq!(messages[0].grounding_json, first_grounding);
+            assert_eq!(messages[1].content, "second");
+            assert_eq!(
+                messages[1].grounding_json,
+                if final_grounded {
+                    final_grounding
+                } else {
+                    String::new()
+                }
+            );
+            drop(engine);
+            let (reopened, _) = reopened_engine(&provider, &dir, Registry::new(512));
+            assert_eq!(reopened.transcript(&reply.session_id).unwrap(), history);
+        }
+    }
+
+    #[tokio::test]
+    async fn rewritten_text_drops_its_spans_but_still_counts_in_the_live_prefix() {
+        let prefix = "thinking</think> α";
+        let metadata = serde_json::json!({"annotations": [{
+            "type": "url_citation", "url": "https://example.test/",
+            "start_index": 0, "end_index": 6
+        }]})
+        .to_string();
+        let provider = ScriptedProvider::scripted(vec![
+            vec![
+                Ok(CompletionDelta::Text(prefix.to_owned())),
+                Ok(CompletionDelta::Grounding(metadata.clone())),
+                Ok(call("lookup-1", 0, "lookup", "{}")),
+                Ok(tool_stop()),
+            ],
+            vec![
+                Ok(CompletionDelta::Text("answer".to_owned())),
+                Ok(CompletionDelta::Grounding(metadata)),
+                Ok(CompletionDelta::Done {
+                    usage: usage(),
+                    stop: Stop::EndTurn,
+                }),
+            ],
+        ]);
+        let dir = TempDir::new().unwrap();
+        let (engine, run) = engine_with_tools(&provider, &dir, tools(&[("lookup", "found", true)]));
+        let (tx, _rx) = channel();
+        let reply = engine.send_message(&run, None, "search", tx).await.unwrap();
+        let live: serde_json::Value = serde_json::from_str(&reply.grounding_json).unwrap();
+        assert_eq!(live["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            live["annotations"][0]["start_index"],
+            prefix.chars().count()
+        );
+        let history = engine.transcript(&reply.session_id).unwrap();
+        let first = history
+            .iter()
+            .find_map(|entry| match &entry.entry {
+                Some(history_entry::Entry::Message(message))
+                    if message.role == Role::Assistant as i32 =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(first.content, "α");
+        assert!(first.grounding_json.is_empty());
     }
 
     #[tokio::test]
