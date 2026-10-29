@@ -233,6 +233,9 @@ pub struct SessionSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageRow {
+    Checkpoint {
+        content: String,
+    },
     Message {
         role: i32,
         content: String,
@@ -769,6 +772,42 @@ impl Projection {
         session_id: &str,
     ) -> Result<Vec<(u64, MessageRow)>, Error> {
         collect_lineage_rows(&self.conn, session_id, false)
+    }
+
+    pub(crate) fn compaction_rows(
+        &self,
+        session_id: &str,
+        through_seq: u64,
+    ) -> Result<Vec<crate::compaction::SourceRow>, Error> {
+        let mut sources = std::collections::HashMap::new();
+        let mut out = Vec::new();
+        for (seq, row) in lineage_rows(&self.conn, session_id)? {
+            if seq > through_seq {
+                continue;
+            }
+            let (owner, source) = if matches!(row, MessageRow::Checkpoint { .. }) {
+                (session_id.to_owned(), Source::Model as i32)
+            } else {
+                let (owner, _) = self
+                    .message_owner(seq)?
+                    .expect("a lineage message has a stored owner");
+                let source = if let Some(source) = sources.get(&owner) {
+                    *source
+                } else {
+                    let source = self.session_source(&owner)?.unwrap_or_default();
+                    sources.insert(owner.clone(), source);
+                    source
+                };
+                (owner, source)
+            };
+            out.push(crate::compaction::SourceRow {
+                seq,
+                session_id: owner,
+                session_source: source,
+                row,
+            });
+        }
+        Ok(out)
     }
 
     /// Seqs of this session's own user-authored messages (`Role::User`,
@@ -1488,11 +1527,7 @@ fn collect_lineage_rows(
     Ok(rows)
 }
 
-/// Replaces every row through a session's latest applicable compaction with
-/// one synthetic user-role message holding the summary; rows after it are
-/// untouched. `bound`, when set, is the fork point the caller inherited this
-/// session's rows through — a compaction recorded after that point happened
-/// on a branch the fork never saw, so it does not apply.
+// A fork ignores compactions recorded after its fork point.
 fn apply_compaction(
     conn: &Connection,
     session_id: &str,
@@ -1509,18 +1544,7 @@ fn apply_compaction(
 }
 
 fn summary_row(summary: String) -> MessageRow {
-    MessageRow::Message {
-        role: Role::User as i32,
-        content: summary,
-        partial: false,
-        turn_id: String::new(),
-        source: Source::Model as i32,
-        input_tokens: 0,
-        output_tokens: 0,
-        elapsed_ms: 0,
-        grounding_json: String::new(),
-        attachments: Vec::new(),
-    }
+    MessageRow::Checkpoint { content: summary }
 }
 
 fn latest_compaction(
@@ -1697,6 +1721,12 @@ fn memory_active_at(conn: &Connection, at_micros: i64) -> Result<Vec<MemoryRecor
 
 pub(crate) fn history_entry(row: MessageRow) -> HistoryEntry {
     let entry = match row {
+        MessageRow::Checkpoint { content } => history_entry::Entry::Message(HistoryMessage {
+            role: Role::User as i32,
+            content,
+            source: Source::Model as i32,
+            ..HistoryMessage::default()
+        }),
         MessageRow::Message {
             role,
             content,
@@ -3058,17 +3088,8 @@ mod tests {
     }
 
     fn summary_row(summary: &str) -> MessageRow {
-        MessageRow::Message {
-            role: Role::User as i32,
+        MessageRow::Checkpoint {
             content: summary.to_owned(),
-            partial: false,
-            turn_id: String::new(),
-            source: Source::Model as i32,
-            input_tokens: 0,
-            output_tokens: 0,
-            elapsed_ms: 0,
-            grounding_json: String::new(),
-            attachments: Vec::new(),
         }
     }
 
@@ -3200,6 +3221,17 @@ mod tests {
                     message_row("child tail"),
                 ]
             );
+            let before_rows = projection.compaction_rows("s-before", 5).unwrap();
+            assert_eq!(before_rows.len(), 2);
+            assert_eq!(before_rows[0].seq, 2);
+            assert_eq!(before_rows[0].row, summary_row("Goal\nfirst child summary"));
+            assert_eq!(before_rows[1].seq, 5);
+            assert_eq!(before_rows[1].session_id, "s-fork");
+            assert_eq!(before_rows[1].row, message_row("child instruction"));
+            let after_rows = projection.compaction_rows("s-after", 5).unwrap();
+            assert_eq!(after_rows.len(), 1);
+            assert_eq!(after_rows[0].seq, 5);
+            assert_eq!(after_rows[0].row, summary_row("Goal\nsecond child summary"));
             let originals: Vec<_> = projection
                 .original_lineage_rows("s-after")
                 .expect("originals")

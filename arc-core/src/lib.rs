@@ -11,6 +11,9 @@
 pub mod archive;
 pub mod attachment;
 pub mod client;
+pub mod compaction;
+#[cfg(any(test, feature = "testkit"))]
+pub mod compaction_corpus;
 pub mod consolidation;
 pub mod footprint;
 pub mod herdr;

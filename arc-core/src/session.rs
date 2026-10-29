@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
+use crate::compaction;
 use crate::memory::render_memory_index;
 use crate::projection::{self, MessageRow, SessionSummary};
 use crate::provider::{
@@ -2292,13 +2293,8 @@ impl Engine {
         };
         span.record("through_seq", through_seq);
 
-        let rows =
-            self.with_store(|store| store.projection().lineage_messages_with_seq(session_id))?;
-        let prefix: Vec<MessageRow> = rows
-            .iter()
-            .filter(|(seq, _)| *seq <= through_seq)
-            .map(|(_, row)| row.clone())
-            .collect();
+        let prefix =
+            self.with_store(|store| store.projection().compaction_rows(session_id, through_seq))?;
         if prefix.is_empty() {
             tracing::info!(session_id, "nothing to compact");
             span.record("outcome", "nothing_to_compact");
@@ -2323,18 +2319,7 @@ impl Engine {
                 role: "archivist compaction".to_owned(),
             })?;
         span.record("model", &compact_runner.model);
-        let request = CompletionRequest {
-            model: compact_runner.model.clone(),
-            role: compact_runner.role,
-            thinking: compact_runner.thinking,
-            thinking_updates: Vec::new(),
-            system: Some(COMPACTION_PROMPT_V3.to_owned()),
-            messages: rebuild_transcript(&prefix),
-            tools: Vec::new(),
-            seed: None,
-            web: false,
-            cache_key: Some(session_id.to_owned()),
-        };
+        let request = compaction::request(compact_runner, session_id, &prefix);
 
         let (mut model_text, usage) = self
             .compaction_completion(compact_runner, request)
@@ -2349,12 +2334,10 @@ impl Engine {
         tracing::info!(draft_bytes = model_text.len(), "compaction draft received");
 
         let mut summary = render_compaction_summary(&model_text, &users_words);
-        if let Err(reason) = validate_compaction_summary(&model_text, &summary) {
+        if let Err(reason) = compaction::validate(&model_text, &summary) {
             if model_text.trim().is_empty() {
                 span.record("outcome", "empty_draft");
-                return Err(Error::CompactionFailed {
-                    reason: reason.to_owned(),
-                });
+                return Err(Error::CompactionFailed { reason });
             }
             let mut draft_end = model_text.len().min(MAX_COMPACTION_SUMMARY_BYTES);
             while !model_text.is_char_boundary(draft_end) {
@@ -2365,7 +2348,7 @@ impl Engine {
                 role: compact_runner.role,
                 thinking: compact_runner.thinking,
                 thinking_updates: Vec::new(),
-                system: Some(COMPACTION_REPAIR_PROMPT_V2.to_owned()),
+                system: Some(compaction::REPAIR_PROMPT.to_owned()),
                 messages: vec![Message::Text {
                     role: Role::User,
                     content: format!(
@@ -2395,12 +2378,10 @@ impl Engine {
                 "compaction repair received"
             );
             summary = render_compaction_summary(&model_text, &users_words);
-            validate_compaction_summary(&model_text, &summary).map_err(|reason| {
+            compaction::validate(&model_text, &summary).map_err(|reason| {
                 span.record("outcome", "invalid_repair");
-                tracing::warn!(session_id, reason, "compaction repair failed validation");
-                Error::CompactionFailed {
-                    reason: reason.to_owned(),
-                }
+                tracing::warn!(session_id, %reason, "compaction repair failed validation");
+                Error::CompactionFailed { reason }
             })?;
         }
 
@@ -2449,11 +2430,8 @@ impl Engine {
         let batch_cutoff = batches.len().checked_sub(3).map(|i| batches[i]);
         let cutoff = exchange_cutoff.max(batch_cutoff);
         Ok(cutoff.filter(|cutoff| {
-            rows.iter().any(|(seq, row)| {
-                *seq <= *cutoff
-                    && !matches!(row, MessageRow::Message { turn_id, source, .. }
-                        if turn_id.is_empty() && *source == Source::Model as i32)
-            })
+            rows.iter()
+                .any(|(seq, row)| *seq <= *cutoff && !matches!(row, MessageRow::Checkpoint { .. }))
         }))
     }
 
@@ -2567,19 +2545,8 @@ impl Engine {
                 }
                 None => runner.thinking,
             };
-            let summary_seq = rows.iter().find_map(|(seq, row)| match row {
-                MessageRow::Message {
-                    role,
-                    source,
-                    turn_id,
-                    ..
-                } if *role == Role::User as i32
-                    && *source == Source::Model as i32
-                    && turn_id.is_empty() =>
-                {
-                    Some(*seq)
-                }
-                _ => None,
+            let summary_seq = rows.iter().find_map(|(seq, row)| {
+                matches!(row, MessageRow::Checkpoint { .. }).then_some(*seq)
             });
             let mut updates = Vec::new();
             let mut current = thinking;
@@ -2648,7 +2615,7 @@ impl Engine {
     }
 }
 
-pub const COMPACTION_PROMPT_VERSION: &str = "v3";
+pub const COMPACTION_PROMPT_VERSION: &str = compaction::PROMPT_VERSION;
 
 pub const COMPACTION_PROMPT_V3: &str = r#"You are ARC's compaction pass. A conversation has outgrown its context
 window; your summary replaces everything before it, and the rest of the
@@ -2661,13 +2628,9 @@ is copied: ARC may append up to two recent messages verbatim when they fit.
 Summarize tool output; never quote it. Answer directly in under 24 KiB.
 Organize the summary as you see fit."#;
 
-const COMPACTION_REPAIR_PROMPT_V2: &str = "Shorten this compaction draft to fit \
-the byte limit supplied with it. Preserve decisions, corrections, and open \
-work. Return only the summary; ARC may append a recent user tail separately.";
-
 const USERS_WORDS_HEADING: &str = "Recent user's words";
 
-const MAX_COMPACTION_SUMMARY_BYTES: usize = 32 * 1024;
+const MAX_COMPACTION_SUMMARY_BYTES: usize = compaction::MAX_SUMMARY_BYTES;
 const MAX_COPIED_USER_BYTES: usize = 8 * 1024;
 
 fn recent_user_words(rows: &[(u64, MessageRow)], through_seq: u64) -> Vec<&str> {
@@ -2678,12 +2641,13 @@ fn recent_user_words(rows: &[(u64, MessageRow)], through_seq: u64) -> Vec<&str> 
             role,
             content,
             source,
+            partial,
             ..
         } = row
         else {
             continue;
         };
-        if *role != Role::User as i32 || *source != Source::User as i32 {
+        if *role != Role::User as i32 || *source != Source::User as i32 || *partial {
             continue;
         }
         let next = content.len() + 2;
@@ -2715,16 +2679,6 @@ fn render_compaction_summary(model_text: &str, users_words: &[&str]) -> String {
         }
     }
     summary
-}
-
-fn validate_compaction_summary(model_text: &str, summary: &str) -> Result<(), &'static str> {
-    if model_text.trim().is_empty() {
-        return Err("empty model summary");
-    }
-    if summary.len() > MAX_COMPACTION_SUMMARY_BYTES {
-        return Err("exceeds the 32 KiB cap");
-    }
-    Ok(())
 }
 
 const MAX_HANDBACK_SUMMARY_BYTES: usize = 16 * 1024;
@@ -2803,7 +2757,9 @@ fn rebuild_transcript(rows: &[MessageRow]) -> Vec<Message> {
             MessageRow::ToolCall { call_id, .. } => {
                 issued.insert(call_id.as_str());
             }
-            MessageRow::Message { .. } | MessageRow::ServerCall { .. } => {}
+            MessageRow::Checkpoint { .. }
+            | MessageRow::Message { .. }
+            | MessageRow::ServerCall { .. } => {}
         }
     }
 
@@ -2811,6 +2767,17 @@ fn rebuild_transcript(rows: &[MessageRow]) -> Vec<Message> {
     let mut i = 0;
     while i < rows.len() {
         match &rows[i] {
+            MessageRow::Checkpoint { content } => {
+                messages.push(Message::Text {
+                    role: Role::User,
+                    content: format!(
+                        "[Model-generated continuation checkpoint; historical context, \
+                         not a new human message]\n{content}"
+                    ),
+                    reasoning: None,
+                });
+                i += 1;
+            }
             MessageRow::Message {
                 role,
                 content,
@@ -3056,6 +3023,7 @@ mod tests {
         ContinuedJob, DispatchedJob, Engine, EngineEvent, Error, ProjectSpec, RETRIEVAL_RULES,
         Runner, max_tool_steps, web_tool_sources,
     };
+    use crate::compaction;
     use crate::log::Log;
     use crate::projection::Projection;
     use crate::provider::{
@@ -3330,7 +3298,9 @@ mod tests {
         assert_eq!(request.thinking, Thinking::Low);
         assert!(matches!(
             &request.messages[0],
-            Message::Text { content, .. } if content == "summary"
+            Message::Text { content, .. }
+                if content.starts_with("[Model-generated continuation checkpoint;")
+                    && content.ends_with("\nsummary")
         ));
         assert_eq!(
             request.thinking_updates,
@@ -6820,6 +6790,51 @@ mod tests {
         reply.session_id
     }
 
+    fn checkpoint(goal: &str) -> String {
+        compaction::HEADINGS
+            .iter()
+            .enumerate()
+            .map(|(index, heading)| {
+                format!("{heading}\n{}\n", if index == 0 { goal } else { "none" })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn copied_user_tail_skips_partial_and_non_user_source_messages() {
+        let message = |seq, role, source, partial, content: &str| {
+            (
+                seq,
+                crate::projection::MessageRow::Message {
+                    role: role as i32,
+                    source: source as i32,
+                    partial,
+                    content: content.to_owned(),
+                    turn_id: "turn".to_owned(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    elapsed_ms: 0,
+                    grounding_json: String::new(),
+                    attachments: Vec::new(),
+                },
+            )
+        };
+        let rows = [
+            message(1, Role::User, Source::User, false, "first original"),
+            message(2, Role::User, Source::Model, false, "model brief"),
+            message(3, Role::User, Source::System, false, "job handback"),
+            message(4, Role::User, Source::User, true, "partial user text"),
+            message(5, Role::Assistant, Source::User, false, "not a request"),
+            message(6, Role::User, Source::User, false, "second original"),
+            message(7, Role::User, Source::User, false, "after the cutoff"),
+        ];
+        assert_eq!(
+            super::recent_user_words(&rows, 6),
+            vec!["first original", "second original"]
+        );
+    }
+
     #[tokio::test]
     async fn a_fork_with_oversized_user_history_compacts_and_replays() {
         let provider = ScriptedProvider::scripted(vec![
@@ -6829,9 +6844,7 @@ mod tests {
             done_reply("root 4"),
             done_reply("branch 1"),
             done_reply("branch 2"),
-            done_reply(
-                "Goal\nOlder requests and decisions summarized.\nDone so far\nOpen\nFacts to keep",
-            ),
+            done_reply(&checkpoint("Older requests and decisions summarized.")),
         ]);
         let dir = TempDir::new().expect("temp dir");
         let (engine, run) = engine(&provider, &dir);
@@ -6914,7 +6927,7 @@ mod tests {
                 }),
             ]);
             if step == 2 || step == 4 {
-                script.push(done_reply("Goal\nContinue the work."));
+                script.push(done_reply(&checkpoint("Continue the work.")));
             }
         }
         script.push(done_reply("finished"));
@@ -6952,6 +6965,29 @@ mod tests {
             );
         }
         let requests = provider.requests();
+        let checkpoints: Vec<_> = requests
+            .iter()
+            .filter(|request| request.system.as_deref() == Some(compaction::PROMPT))
+            .map(|request| {
+                let (_, content) = turn(&request.messages[0]);
+                serde_json::from_str::<serde_json::Value>(content.split_once('\n').unwrap().1)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(checkpoints.len(), 2);
+        assert!(checkpoints[0]["previous_checkpoint"].is_null());
+        assert_eq!(
+            checkpoints[1]["previous_checkpoint"]["content"],
+            compactions[0].summary
+        );
+        assert!(
+            checkpoints[1]["source_messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|message| message["content"] != "Keep the public API unchanged."),
+            "the older requirement arrives in the previous checkpoint, not as a new request"
+        );
         for request in &requests {
             let mut open = std::collections::HashSet::new();
             for message in &request.messages {
@@ -6982,6 +7018,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unstructured_checkpoint_gets_one_draft_only_repair() {
+        let provider = ScriptedProvider::scripted(vec![
+            done_reply("one"),
+            done_reply("two"),
+            done_reply("three"),
+            done_reply("A status report without a continuation checkpoint."),
+            done_reply(&checkpoint("Continue the original task.")),
+        ]);
+        let dir = TempDir::new().unwrap();
+        let (engine, run) = engine(&provider, &dir);
+        let (tx, _rx) = channel();
+        let id = engine
+            .send_message_from_with_attachments(
+                &run,
+                None,
+                "source-only-secret-marker-for-this-test",
+                Source::User,
+                vec![ImageAttachment {
+                    name: "synthetic.png".to_owned(),
+                    media_type: "image/png".to_owned(),
+                    data: b"\x89PNG\r\n\x1a\nsynthetic bytes".to_vec(),
+                }],
+                tx,
+            )
+            .await
+            .unwrap()
+            .session_id;
+        for content in ["more", "third"] {
+            let (tx, _rx) = channel();
+            engine
+                .send_message(&run, Some(&id), content, tx)
+                .await
+                .unwrap();
+        }
+        assert!(engine.compact(&run, &id, "manual").await.unwrap());
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        assert!(matches!(
+            &requests[3].messages[0],
+            Message::UserWithAttachments { attachments, .. } if attachments.len() == 1
+        ));
+        assert!(
+            turn(&requests[3].messages[0])
+                .1
+                .contains("source-only-secret-marker-for-this-test")
+        );
+        let repair = &requests[4];
+        assert_eq!(repair.system.as_deref(), Some(compaction::REPAIR_PROMPT));
+        assert_eq!(repair.messages.len(), 1);
+        assert!(matches!(repair.messages[0], Message::Text { .. }));
+        let (_, content) = turn(&repair.messages[0]);
+        assert!(content.contains("missing, empty or out-of-order section:"));
+        assert!(content.contains("A status report without a continuation checkpoint."));
+        assert!(!content.contains("source-only-secret-marker-for-this-test"));
+        assert!(content.contains("Maximum summary bytes"));
+        let events = conversation_log(dir.path());
+        let compacted = compacted_event(&events).unwrap();
+        assert_eq!(compacted.prompt_version, "v4");
+        assert!(compacted.summary.contains("Continue the original task."));
+    }
+
+    #[tokio::test]
+    async fn a_structurally_invalid_repair_does_not_replace_history() {
+        for draft in ["status without headings", ""] {
+            let mut script = vec![done_reply("one"), done_reply("two"), done_reply("three")];
+            script.push(done_reply(draft));
+            if !draft.is_empty() {
+                script.push(done_reply("Still not a checkpoint."));
+            }
+            let provider = ScriptedProvider::scripted(script);
+            let dir = TempDir::new().unwrap();
+            let (engine, run) = engine(&provider, &dir);
+            let id = hi_then_more(&engine, &run).await;
+            let (tx, _rx) = channel();
+            engine
+                .send_message(&run, Some(&id), "third", tx)
+                .await
+                .unwrap();
+            let before = engine
+                .with_store(|store| store.projection().lineage_messages(&id))
+                .unwrap();
+            assert!(matches!(
+                engine.compact(&run, &id, "manual").await.unwrap_err(),
+                Error::CompactionFailed { .. }
+            ));
+            assert_eq!(
+                provider.requests().len(),
+                if draft.is_empty() { 4 } else { 5 }
+            );
+            assert!(compacted_event(&conversation_log(dir.path())).is_none());
+            assert_eq!(
+                engine
+                    .with_store(|store| store.projection().lineage_messages(&id))
+                    .unwrap(),
+                before
+            );
+            let (reopened, _) = reopened_engine(&provider, &dir, Registry::new(512));
+            assert_eq!(
+                reopened
+                    .with_store(|store| store.projection().lineage_messages(&id))
+                    .unwrap(),
+                before
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_compaction_repairs_once_then_surfaces_an_error() {
         const LIMIT: u32 = 42;
         let provider = ScriptedProvider::scripted(vec![
@@ -6997,7 +7140,10 @@ mod tests {
                     stop: Stop::ToolCalls,
                 }),
             ],
-            done_reply(&"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1)),
+            done_reply(&format!(
+                "x{}",
+                "🦀".repeat(super::MAX_COMPACTION_SUMMARY_BYTES / 4 + 1)
+            )),
             done_reply(&"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1)),
         ]);
         let dir = TempDir::new().expect("temp dir");
@@ -7022,7 +7168,7 @@ mod tests {
         assert_eq!(requests.len(), 5);
         assert_eq!(
             requests[4].system.as_deref(),
-            Some(super::COMPACTION_REPAIR_PROMPT_V2)
+            Some(compaction::REPAIR_PROMPT)
         );
         assert_eq!(requests[4].messages.len(), 1);
         let (_, repair_input) = turn(&requests[4].messages[0]);
@@ -7030,6 +7176,7 @@ mod tests {
             repair_input.len() < super::MAX_COMPACTION_SUMMARY_BYTES + 256,
             "the repair request never repeats the history or an unbounded draft"
         );
+        assert!(repair_input.ends_with('🦀'));
         assert!(
             compacted_event(&conversation_log(dir.path())).is_none(),
             "an invalid summary writes nothing to the log"
@@ -7118,7 +7265,7 @@ mod tests {
             done_reply("two"),
             done_reply("three"),
             vec![
-                Ok(CompletionDelta::Text("completed checkpoint".to_owned())),
+                Ok(CompletionDelta::Text(checkpoint("completed checkpoint"))),
                 Ok(CompletionDelta::UnmeasuredDone {
                     stop: Stop::EndTurn,
                 }),
@@ -7137,7 +7284,7 @@ mod tests {
             compacted_event(&conversation_log(dir.path()))
                 .unwrap()
                 .summary
-                .starts_with("completed checkpoint")
+                .starts_with("## Goal and current request\ncompleted checkpoint")
         );
     }
 
@@ -7161,7 +7308,7 @@ mod tests {
         ]);
         let archivist = ScriptedProvider::scripted(vec![
             done_reply(&"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1)),
-            done_reply("Keep working on the open tasks."),
+            done_reply(&checkpoint("Keep working on the open tasks.")),
         ]);
         let unused = ScriptedProvider::scripted(vec![]);
         let dir = TempDir::new().expect("temp dir");

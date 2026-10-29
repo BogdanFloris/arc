@@ -379,6 +379,9 @@ fn relevant_index(session: &SessionSnapshot) -> String {
 
 fn render_row(row: &MessageRow, calls: &HashMap<&str, &str>) -> String {
     match row {
+        MessageRow::Checkpoint { .. } => {
+            "[model-generated checkpoint — not extraction input]".to_owned()
+        }
         MessageRow::Message { role, content, .. } => {
             format!("{}: {content}", role_name(*role))
         }
