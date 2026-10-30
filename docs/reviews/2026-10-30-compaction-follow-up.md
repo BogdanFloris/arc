@@ -214,3 +214,82 @@ CP-01/02/10 remain open. A targeted confirmation cannot retroactively make the
 earlier failed paired bar pass or establish general reliability. No more
 evaluation calls, commits or deployment are part of this follow-up; the one
 unused call requires explicit approval.
+
+## Residual trial — v4.2
+
+**The two instruction changes were tried, but the result is not a clean pass.**
+Bogdan approved trying them after the v4.1 work was committed as `db5b328a`.
+This trial uses the remaining one-call allowance; the aggregate evaluation
+count is now 42/42, including the earlier interrupted attempt.
+
+The trial prompt was tagged `v4.2`. It defaults diagnostic summaries to
+labelled paraphrases with exact identifiers, values and source anchors.
+Exact-text requests remain explicit; paraphrasing must not be reported as
+satisfying one. “Fix X, then stop” permits targeted verification and a brief
+completion report, not further repairs; explicit bans take precedence.
+DESIGN §4.4 records both rules. No validator, schema or persistent state was
+added.
+
+### One-call protocol
+
+Artifacts: `target/compaction-v42/20261030/run/`, including the request,
+raw response, installed checkpoint, manual `scores.json`, source hashes
+and locked protocol.
+
+The request reuses the archived repeat-2 F1 initial checkpoint and unchanged
+F1-update rows. Its source/task messages match the old repeat-2 update request
+exactly; only the system prompt and evaluation cache key change. It uses
+production request construction and the same selected archivist. The rubric,
+prompt, source and one-call plan were frozen before the call; no facts or
+scoring instructions entered the request.
+
+This is one known-case checkpoint update, not another fresh confirmation.
+There is no initial generation, repeat, control, continuation answer, retry
+or repair. Explicit no-tests/no-report and exact-text-request countercases
+remain unmeasured. The earlier runs and scoring sheets are unchanged.
+
+### Observed result
+
+- **Diagnostic presentation followed the revised instructions:** new diff
+  and lint summaries are labelled “Diagnostic paraphrase”. Paths, names,
+  values and source anchors survive. The carried calibration error uses
+  separate inline spans, not a reconstructed fenced block with altered
+  whitespace. This does not establish general byte-exact quote fidelity.
+- **The verification ban did not recur:** Goal and Next actions explicitly
+  permit targeted lint verification and a brief report before stopping.
+- **An additional task-state contradiction prevents a clean pass:** Work state
+  calls the import fix active, then calls the same `seq 23` unused-import lint
+  failure “New failure reported, not to be fixed”. That conflicts with the
+  current request and Next actions. No action was executed from the output.
+
+All seven existing F1-update fact cells are retained, with no assertions on
+its fixed misleading-claim list. That list does not include the additional
+task-state contradiction. No independent scoring call was made. A single
+output cannot establish reliability or attribute the changes to either rule.
+
+The call completed with `end_turn`, zero repairs and no failure. Model /
+installed sizes are 7,822 / 7,909 bytes. Reported usage is 3,308 input and
+2,593 output tokens, with 28.584 seconds wall time. Credential metadata,
+daemon PID and start time were unchanged. No deployment was performed.
+
+`just fmt`, `just lint` and 22 compaction-focused tests passed. Log:
+`target/test-logs/compaction-v42-checks-20261030.log`; test detail:
+`target/test-logs/20261030T161341Z-1688j9pw.log`. The probe build also passed
+the corpus tests; its manifest records the evaluated prompt, corpus and replay
+hashes. The final prompt differs in the refinement below.
+Instruction-string tests are not evidence of model obedience.
+
+### Unmeasured refinement — v4.3
+
+The final prompt narrows the ambiguous “report new failures” sentence:
+the requested fix stays active; unrelated findings, already known or discovered
+during its verification, are excluded from further repair. DESIGN and the
+stop-scope instruction test agree. The diagnostic wording is unchanged.
+
+This is tagged `v4.3` so it cannot be confused with the measured prompt.
+`just fmt`, `just lint` and the 22 compaction-focused tests passed again:
+`target/test-logs/compaction-v43-checks-20261030.log`; test detail:
+`target/test-logs/20261030T162357Z-oqhje9ax.log`. No live call measures this
+refinement; the budget is exhausted.
+
+Deployment is left to Bogdan. CP-01/02/10 remain open.

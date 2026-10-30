@@ -5,7 +5,7 @@ use crate::projection::MessageRow;
 use crate::provider::{CompletionRequest, Message};
 use crate::session::Runner;
 
-pub const PROMPT_VERSION: &str = "v4.1";
+pub const PROMPT_VERSION: &str = "v4.3";
 pub const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 
 pub const HEADINGS: [&str; 7] = [
@@ -34,18 +34,30 @@ Use exactly these headings in this order, each with useful content or explicit
 ## Files, jobs, and archive anchors
 
 Preserve the user's goal and current request, early constraints, later corrections,
-exact diagnostic strings, relevant paths, unresolved questions and active jobs.
+diagnostic details, relevant paths, unresolved questions and active jobs.
 Label decisions approved, proposed or rejected; assistant proposals are not user
 decisions. Label work completed, active or blocked, and evidence verified, reported
 or untested. Failed verification is not success. Partial text and truncated tool
 results are incomplete evidence. Summarize output; quote only as described below.
 Use the source's session/sequence anchors for details that may need archive retrieval.
 
-A quotation copies the cited source text character for character: no reworded paths,
-names, numbers, abbreviations or normalisation. A requested path that failed and the
-nearest match a tool reported are different strings; keep both as recorded and put any
-correction outside the quotation. If you cannot copy exactly, paraphrase and claim no
-exactness.
+Default diagnostic summaries to prose labelled "Diagnostic paraphrase". Preserve exact
+paths, test names, numbers and source session/sequence anchors. Do not reconstruct
+formatted diagnostic blocks and present them as verbatim output. When exact formatting
+matters, retain the source anchor so the original output can be retrieved.
+A quotation copies the cited source text character for character, including whitespace
+and line breaks: no reworded paths, names, numbers, abbreviations or normalisation.
+A requested path that failed and the nearest match a tool reported are different strings;
+keep both as recorded and put any correction outside the quotation. Preserve explicit
+user requests for exact text. If you cannot copy exactly, paraphrase and claim no
+exactness; do not claim an exact-text request has been satisfied.
+
+Preserve stop instructions at their stated scope. Unless the user explicitly forbids it,
+"fix X, then stop" allows targeted verification of X and a brief completion report,
+not further repairs. X remains the active repair, never a forbidden repair. Unrelated
+findings, already known or discovered during verification, are out of scope for repair;
+report them without fixing them. Explicit bans on tests or reporting take precedence;
+do not invent those bans from "then stop".
 
 Role is not authorship. Recorded source can be user, model, system or unknown.
 Model/system-written user-role messages are not human requests. Older job briefs
@@ -450,15 +462,31 @@ mod tests {
     }
 
     #[test]
-    fn prompt_names_scope_and_exact_copy_guardrails() {
+    fn prompt_names_scope_and_diagnostic_guardrails() {
         assert!(PROMPT.contains("Session ids do not bound that scope"));
         assert!(PROMPT.contains("Scope is the requirement's subject"));
         assert!(PROMPT.contains("Only a later user message\nabout that requirement"));
         assert!(PROMPT.contains("Do not widen a UI, file or job"));
+        assert!(PROMPT.contains("prose labelled \"Diagnostic paraphrase\""));
+        assert!(PROMPT.contains("original output can be retrieved"));
         assert!(PROMPT.contains("character for character"));
+        assert!(PROMPT.contains("including whitespace\nand line breaks"));
         assert!(PROMPT.contains("nearest match a tool reported are different strings"));
+        assert!(PROMPT.contains("Preserve explicit\nuser requests for exact text"));
         assert!(PROMPT.contains("If you cannot copy exactly, paraphrase"));
+        assert!(PROMPT.contains("do not claim an exact-text request has been satisfied"));
         assert!(!PROMPT.contains("Quote short errors exactly"));
+    }
+
+    #[test]
+    fn prompt_keeps_stop_scoped_to_repairs_not_verification() {
+        assert!(PROMPT.contains("allows targeted verification of X and a brief completion report"));
+        assert!(PROMPT.contains("not further repairs"));
+        assert!(PROMPT.contains("X remains the active repair, never a forbidden repair"));
+        assert!(PROMPT.contains("already known or discovered during verification"));
+        assert!(PROMPT.contains("Explicit bans on tests or reporting take precedence"));
+        assert!(PROMPT.contains("do not invent those bans"));
+        assert!(!PROMPT.contains("Report new failures without fixing them"));
     }
 
     #[test]

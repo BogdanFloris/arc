@@ -72,6 +72,15 @@ diagnostic quote and an over-interpreted stop instruction remain recorded
 outside that rubric. The frozen protocol is unchanged. These fresh post-fix
 cases do not establish causality or close CP-01/02/10.
 
+The subsequent [v4.2 residual trial](reviews/2026-10-30-compaction-follow-up.md#residual-trial--v42)
+used the remaining one call on the known F1 update. Labelled diagnostic
+paraphrases and verification permission appeared, but a contradictory
+“not to be fixed” work-state entry prevents a clean pass. The aggregate
+evaluation count is now 42/42; no further calls are authorized. There is
+no continuation-answer or explicit-ban countercase measurement. The final
+`v4.3` prompt narrows that scope wording, but has unit-test evidence only,
+not a live model result.
+
 ## What this measures
 
 Whether a checkpoint, read alone, still supports the next turn: constraints,
