@@ -117,7 +117,7 @@ Revisit when the reason changes, not because the old price table looks attractiv
 | Kimi as the old Go default | Measured/planned token consumption exceeded that budget; escalation only. |
 | Reproducing the old Claude subscription at API rates | Subscription subsidy made the price comparison unrealistic. |
 
-The former blanket rejection of speech-to-speech is superseded by DESIGN §7.1's bounded Phase 4 prototype. No voice integration is implied here.
+The former blanket rejection of speech-to-speech was superseded by the design notes in DESIGN §7.1. Voice was deferred indefinitely on October 30, 2026; no prototype or provider selection is active.
 
 ## 7. Review triggers
 

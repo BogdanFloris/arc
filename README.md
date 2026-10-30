@@ -4,7 +4,7 @@ A personal assistant built around an always-on Rust daemon, terminal and web cli
 
 ![The arc TUI](docs/arc-tui.png)
 
-One person's daily driver, built in the open. **Current phase: [4, voice + remote](docs/DESIGN.md#11-phases).** Web/mobile is deployed; voice and backup/restore remain unfinished. No releases, stability promises, or multi-user plan.
+One person's daily driver, built in the open. **Current phase: [4, remote + recovery](docs/DESIGN.md#11-phases).** Web/mobile is deployed; backup/restore and installed-phone acceptance remain unfinished. Voice is deferred indefinitely. No releases, stability promises, or multi-user plan.
 
 - [Design](docs/DESIGN.md) — architectural authority and crate layout.
 - [Web client](arc-web/docs/DEVELOPMENT.md) — implemented interactions, deployment, and acceptance checks.

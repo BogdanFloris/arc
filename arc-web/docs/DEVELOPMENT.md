@@ -86,4 +86,4 @@ Daemon changes need a separate build/install and restart. Wait for active turns 
 - Web Push notifications.
 - Real-phone checks: keyboard/IME, safe areas and rotation, scrolling, suspension/network recovery, installed-app updates, and long-session performance.
 
-Voice and backup/restore are tracked in [DESIGN.md §11](../../docs/DESIGN.md#11-phases).
+Backup/restore is tracked in [DESIGN.md §11](../../docs/DESIGN.md#11-phases). Voice is deferred indefinitely.

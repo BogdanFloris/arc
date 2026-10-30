@@ -11,7 +11,7 @@ ARC is a personal assistant: an always-on Rust daemon, thin clients, durable mem
 - A matched project supplies context and a working directory, never permissions.
 - A session can delegate independent or away-from-keyboard work to jobs.
 
-Priorities: durability, observability, speed, provider independence. v1 excludes multi-user hosting, plugin sandboxing, and robotics code. Voice and devices are later phases.
+Priorities: durability, observability, speed, provider independence. v1 excludes multi-user hosting, plugin sandboxing, and robotics code. Voice is deferred indefinitely; devices belong to a later phase.
 
 ## 2. Repository layout
 
@@ -21,7 +21,7 @@ Priorities: durability, observability, speed, provider independence. v1 excludes
 | `arc-core` | Logic: log, projections, providers, sessions, tools, memory, tracing. Testable without a daemon. |
 | `arcd` | Composition: log ownership, WebSocket, supervised turns, credentials, sidecar, background work. |
 | `arc` | TUI client. |
-| `arc-voice` | Phase 4 audio client. |
+| `arc-voice` | Audio-client placeholder; deferred indefinitely. |
 | `arc-web` | Svelte/TypeScript desktop and mobile PWA. Static assets, browser-local drafts, and a binary protobuf client. |
 
 The web client lives in this repository as `arc-web`. It uses ARC's protocol from `arc-proto`, not `arc-core` or the projection database. The daemon and TUI remain independently operable. The broader app-suite and Writing plans are paused; no suite shell or document engine belongs in this move.
@@ -302,7 +302,7 @@ Acceptance: verify append-and-replay of effort overrides, legacy fallback, initi
 
 **Titles.** Background titling follows completed exchanges independently of memory's idle gate. Use bounded opening/recent conversation, excluding system handbacks, to name the concrete task. Retain saved titles; retry greetings after conversation advances. Deduplicate unchanged input, reject stale results, and notify clients on `SessionTitled`. Never change pins or memory eligibility.
 
-`arc` exercises the protocol first; local UDS remains a desired transport. `arc-voice` owns audio devices and wake/mute controls, not reasoning or durable state. Backend adapters live in arc-core, credentials in arcd. Phase 4 defines audio/control schemas; the text wire is not assumed to support full-duplex audio unchanged.
+`arc` exercises the protocol first; local UDS remains a desired transport. If voice resumes, `arc-voice` owns audio devices and wake/mute controls, not reasoning or durable state. Backend adapters belong in arc-core, credentials in arcd. Audio/control schemas would need their own design; the text wire is not assumed to support full-duplex audio unchanged.
 
 **Web and mobile.** `arc-web` owns the desktop browser and touch-native PWA interface. Text conversations and jobs are implemented: browse/resume sessions, stream replies and tool activity, inspect job results, and recover after disconnection or app suspension. Show connection state; when the selected daemon is unreachable, ARC is unavailable. One host is active at a time; local interactions do not wait for the network. No second assistant, offline conversation store, replication, or automatic failover. Voice is not a prerequisite. Installed-iPhone keyboard, lifecycle, long-session performance, and app-update acceptance remain incomplete; desktop Chromium checks do not close them.
 
@@ -316,7 +316,9 @@ The daemon reports session activity through status snapshots and start/stop noti
 
 ### 7.1 Replaceable voice backends
 
-Phase 4 intent only: prefer natural full-duplex speech without giving the voice backend authority over ARC.
+**Deferred indefinitely by Bogdan on October 30, 2026.** Voice is not active work or a Phase 4 exit requirement. No prototype, backend selection, or voice-schema work is scheduled. The notes below preserve the earlier design direction, not a current implementation plan.
+
+Earlier intent: prefer natural full-duplex speech without giving the voice backend authority over ARC.
 
 - `arc-voice` ↔ arcd voice adapter ↔ cloud/local speech backend. ARC sessions own reasoning, memory, tools, and dispatch.
 - Backends handle listening, speaking, timing, and interruptions. They may acknowledge/pass requests, not execute tools, write memory, or promise unaccepted actions.
@@ -325,9 +327,9 @@ Phase 4 intent only: prefer natural full-duplex speech without giving the voice 
 - Reconnect restores ARC history. Replacing voice backends never replaces the pinned reasoning model.
 - Waiting runs local wake detection only. Wake/button opens audio with a cue; active follow-ups need no wake word. Stop/button/timeout closes audio; mute disables capture. Closing audio leaves sessions/jobs running; handbacks never reopen the mic. Timeout and extended-conversation mode remain prototype choices.
 
-GPT-Live-1 is the first cloud candidate, not a dependency or verified integration. Prototype: start a job, interrupt/correct it, close/reopen audio, compare job state, speech, and history. Measure delegation, playback accounting, reconnects, latency, billing, and local resource contention against a local full-duplex candidate.
+The earlier proposal named GPT-Live-1 as a cloud candidate, not a dependency or verified integration. Its proposed prototype would start a job, interrupt/correct it, close/reopen audio, and compare job state, speech, and history. Backend candidates and measurements would need fresh verification if voice resumes.
 
-Keep local ASR → ARC → local TTS as the simpler fallback if full-duplex cannot preserve contracts. Starting candidates are whisper.cpp/Silero VAD and Kokoro behind replaceable interfaces. Offline operation must visibly degrade to a local path without silently swapping an existing pin. This remains an exit requirement, not implemented policy.
+The earlier fallback was local ASR → ARC → local TTS if full-duplex could not preserve contracts, with whisper.cpp/Silero VAD and Kokoro as unverified starting candidates. Any future offline voice path must preserve session pins. This is deferred design, not implemented policy or a current exit requirement.
 
 Choose the speaking voice through use, separately from writing voice. Record backend, voice ID/version/settings; local assets live under `data/`.
 
@@ -352,7 +354,7 @@ Design confirmation against the real actuator. UNKNOWN outcomes cannot be retrie
 
 ## 11. Phases
 
-ARC is in Phase 4. Text web/mobile access is deployed; voice and backup/restore remain unfinished.
+ARC is in Phase 4. Text web/mobile access is deployed; backup/restore and installed-phone acceptance remain unfinished. Voice is deferred indefinitely.
 
 | Phase | Scope and exit |
 | --- | --- |
@@ -363,7 +365,7 @@ ARC is in Phase 4. Text web/mobile access is deployed; voice and backup/restore 
 | 3.5 — Tree | Fork, rewind, navigation. Exit: branching used naturally. |
 | 3.6 — Quiet week | Done 2026-09-03. Relay failures motivated the direct door. |
 | 3.7 — Direct sessions | Implemented: one runner, mid-turn messages, visible tools, event compaction, directory-selected project context, presence-gated memory. Acceptance: a week in unified sessions, real compaction without visible context loss. |
-| **4 — Voice + remote** | **Current.** Desktop web and phone PWA are built and deployed. Remaining: §7.1 voice prototype/local fallback, automated backup, and installed-phone checks. Exit: phone session/job access and reconnect, voice correction/reconnect, restore drill, provider-pinned offline degradation. |
+| **4 — Remote + recovery** | **Current.** Desktop web and phone PWA are built and deployed. Remaining: automated backup, restore drill, and installed-phone checks. Exit: phone session/job access and reconnect, verified restore. Voice (§7.1) is deferred indefinitely and does not gate this phase. |
 | 5 — Devices | First MCP actuator and safety policy, then arm. Room satellites are clients, not device tools. Embeddings only when FTS falls short. |
 
 ## 12. Open questions
@@ -375,7 +377,7 @@ The [Pi Durable notes](prior-art-pi.md) rank candidate improvements; they do not
 - Consolidation timing: keep configurable idle timeout until traces justify close-triggered or continuous extraction.
 - Role-specific timeouts/concurrency, especially titling vs extraction; dispatch model quality.
 - Compaction threshold and summary quality on real work.
-- Voice playback accounting, retention, delegation, activation timeout, pinned offline fallback, resource use (§7.1).
+- Voice playback accounting, retention, delegation, activation timeout, pinned offline fallback, resource use (§7.1), only if voice is explicitly resumed.
 - Logged identity edits only if human edits become a bottleneck.
 - Embedding model if FTS proves insufficient.
 - Multi-machine log sync after v1.
