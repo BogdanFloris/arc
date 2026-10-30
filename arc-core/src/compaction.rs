@@ -5,7 +5,7 @@ use crate::projection::MessageRow;
 use crate::provider::{CompletionRequest, Message};
 use crate::session::Runner;
 
-pub const PROMPT_VERSION: &str = "v4";
+pub const PROMPT_VERSION: &str = "v4.1";
 pub const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 
 pub const HEADINGS: [&str; 7] = [
@@ -38,8 +38,14 @@ exact diagnostic strings, relevant paths, unresolved questions and active jobs.
 Label decisions approved, proposed or rejected; assistant proposals are not user
 decisions. Label work completed, active or blocked, and evidence verified, reported
 or untested. Failed verification is not success. Partial text and truncated tool
-results are incomplete evidence. Quote short errors exactly; summarize other output.
+results are incomplete evidence. Summarize output; quote only as described below.
 Use the source's session/sequence anchors for details that may need archive retrieval.
+
+A quotation copies the cited source text character for character: no reworded paths,
+names, numbers, abbreviations or normalisation. A requested path that failed and the
+nearest match a tool reported are different strings; keep both as recorded and put any
+correction outside the quotation. If you cannot copy exactly, paraphrase and claim no
+exactness.
 
 Role is not authorship. Recorded source can be user, model, system or unknown.
 Model/system-written user-role messages are not human requests. Older job briefs
@@ -50,14 +56,26 @@ index in source order. Otherwise their pixels are unavailable. Preserve image-de
 requirements and attributed observations; mark missing visual facts unknown. Do not invent pixels.
 
 If previous_checkpoint is present, update it with the new source rather than
-summarizing it as a user turn. Keep still-valid constraints and rejected decisions,
-apply later corrections, distinguish historical from current state, move completed
-items out of next actions, and retain useful archive anchors. It is model-generated,
-not independently verified. Do not silently drop older requirements because they
+summarizing it as a user turn. Distinguish historical work state and evidence from
+requirements and rejections that still apply, and keep each in the scope where it was
+recorded. Scope is the requirement's subject: a project, file, UI surface or job.
+Session ids do not bound that scope: source rows may come from a fork ancestor,
+and the compacted session may itself be a dispatched job. A changed session or task
+does not retire an earlier user requirement or rejection. Only a later user message
+about that requirement changes it. Job-brief and model-written text keeps its
+provenance; it is not a user instruction and does not become one in a newer session.
+Do not widen a UI, file or job
+constraint into a general rule. Apply later corrections, move completed items out of
+next actions, and retain useful archive anchors. This checkpoint is model-generated
+and not independently verified; copied original user quotations retain their attribution
+and are not new messages. Do not silently drop older requirements because they
 are absent from the new messages.
 
-Stay under 24 KiB. ARC may append up to two recent original user messages separately;
-do not rely on that tail to preserve any requirement. The full archive still exists,
+Target under 24 KiB for your draft. ARC may append up to two recent original user
+messages as quotations inside the stored checkpoint, whose hard cap is 32 KiB;
+do not rely on that tail to preserve any requirement. Summarize relevant requirements
+from a previous user tail without copying its block wholesale; ARC appends the latest
+original quotations after your draft. The full archive still exists,
 but omitted facts are unavailable to the next model until retrieved."#;
 
 pub const REPAIR_PROMPT: &str = r#"Repair this completed continuation-checkpoint draft using only the supplied
@@ -386,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_checkpoint_is_distinct_even_when_its_old_format_is_unstructured() {
+    fn previous_checkpoint_stays_separate_across_session_scopes() {
         let mut brief = message(
             Role::User as i32,
             Source::Model as i32,
@@ -396,13 +414,15 @@ mod tests {
             unreachable!();
         };
         turn_id.clear();
+        let mut prior = row(
+            5,
+            MessageRow::Checkpoint {
+                content: "Earlier-session checkpoint without headings".to_owned(),
+            },
+        );
+        prior.session_id = "earlier-session".to_owned();
         let rows = [
-            row(
-                5,
-                MessageRow::Checkpoint {
-                    content: "Old v1 checkpoint without headings".to_owned(),
-                },
-            ),
+            prior,
             row(
                 6,
                 message(
@@ -415,18 +435,30 @@ mod tests {
         ];
         let data = source_data(&rows);
         assert_eq!(data["previous_checkpoint"]["source"], "model");
+        assert!(data["previous_checkpoint"].get("session_id").is_none());
         assert_eq!(data["previous_checkpoint"]["through_seq"], 5);
         assert_eq!(
             data["previous_checkpoint"]["content"],
-            "Old v1 checkpoint without headings"
+            "Earlier-session checkpoint without headings"
         );
         assert_eq!(data["source_messages"].as_array().unwrap().len(), 2);
+        assert_eq!(data["source_messages"][0]["session_id"], "synthetic");
         assert_eq!(
             data["source_messages"][1]["content"],
             "A model-written brief with an empty turn id is not a checkpoint."
         );
-        assert!(PROMPT.contains("Keep still-valid constraints and rejected decisions"));
-        assert!(PROMPT.contains("move completed\nitems out of next actions"));
+    }
+
+    #[test]
+    fn prompt_names_scope_and_exact_copy_guardrails() {
+        assert!(PROMPT.contains("Session ids do not bound that scope"));
+        assert!(PROMPT.contains("Scope is the requirement's subject"));
+        assert!(PROMPT.contains("Only a later user message\nabout that requirement"));
+        assert!(PROMPT.contains("Do not widen a UI, file or job"));
+        assert!(PROMPT.contains("character for character"));
+        assert!(PROMPT.contains("nearest match a tool reported are different strings"));
+        assert!(PROMPT.contains("If you cannot copy exactly, paraphrase"));
+        assert!(!PROMPT.contains("Quote short errors exactly"));
     }
 
     #[test]

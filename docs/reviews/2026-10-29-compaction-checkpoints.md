@@ -11,20 +11,22 @@
 | Parent review | [Compaction continuation-quality review](2026-10-27-compaction-review.md) |
 | Authority | `docs/DESIGN.md` §4.4 |
 | Scope | Request framing, checkpoint structure and updating, synthetic evaluation corpus |
-| Status | Live smoke passed; history fix tested but not deployed; paired quality comparison pending |
+| Status | Live smoke passed; October 30 paired comparison completed, quality bar failed; slice remains open |
 | Format | NASA-inspired technical closeout, not an official NASA assessment |
 
-**The new contract is implemented, but improvement over v3 is not yet measured.**
-The tests establish request shape, validation, bounded repair and deterministic
-replay. They do not show that a real archivist preserves the source facts.
+**The contract is implemented; the paired comparison now shows better
+retention but unresolved continuation loss.** See the
+[October 30 evaluation](2026-10-30-compaction-evaluation.md) for results.
+The implementation checks below establish request shape, validation, bounded
+repair and deterministic replay, not semantic preservation.
 
 ## Disposition register
 
 | Item | Implemented | Still open |
 | --- | --- | --- |
-| CP-01 | Serialized source, explicit final checkpoint task, role/source/origin labels, checkpoint replay labelled as model-generated context | Paired real-model continuation results |
-| CP-02 | Seven ordered sections, explicit prior-checkpoint update instructions, structural validation and one bounded repair | Semantic preservation across successive checkpoints |
-| CP-10 | Three synthetic cases with evidence provenance and a manual scoring protocol | Executable paired-run driver, safe credential route, real outputs and scored continuations |
+| CP-01 | Serialized source, explicit final checkpoint task, provenance labels, paired continuation results | Answer-side selection and exact-diagnostic accuracy |
+| CP-02 | Seven sections, prior-checkpoint update instructions, validation, bounded repair, real chained outputs | Older constraints and rejections lost in the October 30 second chain |
+| CP-10 | Three synthetic cases, scoring protocol, executed paired driver, safe credential route and scored outputs | Measurement performed; parent slice stays open because its quality bar failed |
 | CP-03 | Existing complete-stop requirement retained for draft and repair | No new closeout claimed; covered by the first batch |
 
 The archivist choice, thinking effort, source cutoff, recent-context retention,

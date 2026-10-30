@@ -2780,14 +2780,7 @@ fn rebuild_transcript(rows: &[MessageRow]) -> Vec<Message> {
     while i < rows.len() {
         match &rows[i] {
             MessageRow::Checkpoint { content } => {
-                messages.push(Message::Text {
-                    role: Role::User,
-                    content: format!(
-                        "[Model-generated continuation checkpoint; historical context, \
-                         not a new human message]\n{content}"
-                    ),
-                    reasoning: None,
-                });
+                messages.push(checkpoint_replay_message(content));
                 i += 1;
             }
             MessageRow::Message {
@@ -2880,6 +2873,24 @@ fn rebuild_transcript(rows: &[MessageRow]) -> Vec<Message> {
         }
     }
     messages
+}
+
+fn checkpoint_replay_message(content: &str) -> Message {
+    Message::Text {
+        role: Role::User,
+        content: format!(
+            "[Model-generated continuation checkpoint; may include copied prior user \
+             quotations, not a new human message. Keep \
+             standing requirements and rejections in their recorded scope unless a later \
+             user message changes them; work state and evidence may be historical.]\n{content}"
+        ),
+        reasoning: None,
+    }
+}
+
+#[cfg(feature = "testkit")]
+pub fn replay_for_test(rows: &[MessageRow]) -> Vec<Message> {
+    rebuild_transcript(rows)
 }
 
 // server-side calls a provider resolves inside its own turn (Gemini's
@@ -3310,9 +3321,13 @@ mod tests {
         assert_eq!(request.thinking, Thinking::Low);
         assert!(matches!(
             &request.messages[0],
-            Message::Text { content, .. }
+            Message::Text { role: Role::User, content, .. }
                 if content.starts_with("[Model-generated continuation checkpoint;")
                     && content.ends_with("\nsummary")
+                    && content.contains(
+                        "Keep standing requirements and rejections in their recorded scope"
+                    )
+                    && !content.contains("historical context")
         ));
         assert_eq!(
             request.thinking_updates,
@@ -7206,7 +7221,7 @@ mod tests {
         assert!(content.contains("Maximum summary bytes"));
         let events = conversation_log(dir.path());
         let compacted = compacted_event(&events).unwrap();
-        assert_eq!(compacted.prompt_version, "v4");
+        assert_eq!(compacted.prompt_version, compaction::PROMPT_VERSION);
         assert!(compacted.summary.contains("Continue the original task."));
     }
 
