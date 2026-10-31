@@ -305,6 +305,13 @@ async fn request(
         Some(client_frame::Msg::MemoryReviewDelete(delete)) => engine
             .review_delete(&delete.record_id)
             .map(|()| accepted(String::new())),
+        Some(client_frame::Msg::MemoryReviewRestore(restore)) => engine
+            .review_restore(&restore.record_id, restore.deleted_seq)
+            .map(|()| accepted(String::new())),
+        Some(client_frame::Msg::ListMemoryChanges(_)) => reads
+            .memory_changes()
+            .map(server_frame::Msg::MemoryChanges)
+            .map_err(SessionError::from),
         Some(client_frame::Msg::ListJobs(_)) => Ok(server_frame::Msg::JobList(JobList {
             jobs: supervisor.list(),
         })),
@@ -750,6 +757,19 @@ fn error_code(error: &SessionError) -> &'static str {
         SessionError::InvalidForkPoint { .. } => "invalid_fork_point",
         SessionError::NotABranch { .. } => "not_a_branch",
         SessionError::Store(StoreError::UnknownRecord { .. }) => "unknown_record",
+        // Definite refusals must not look like uncertain delivery.
+        SessionError::Store(
+            StoreError::RecordActive { .. }
+            | StoreError::RecordExists { .. }
+            | StoreError::RecordNotActive { .. }
+            | StoreError::RecordStatus { .. }
+            | StoreError::MemoryConflict { .. },
+        ) => "memory_conflict",
+        SessionError::Store(
+            StoreError::StaleDeletion { .. }
+            | StoreError::IneligibleRestore { .. }
+            | StoreError::UnrecoverableRecord { .. },
+        ) => "unknown_deletion",
         SessionError::Store(_) | SessionError::Projection(_) | SessionError::Grants { .. } => {
             "internal"
         }
@@ -767,6 +787,8 @@ fn kind(frame: &ClientFrame) -> &'static str {
         Some(client_frame::Msg::ListMemoryRecords(_)) => "list_memory_records",
         Some(client_frame::Msg::MemoryReviewAccept(_)) => "memory_review_accept",
         Some(client_frame::Msg::MemoryReviewDelete(_)) => "memory_review_delete",
+        Some(client_frame::Msg::MemoryReviewRestore(_)) => "memory_review_restore",
+        Some(client_frame::Msg::ListMemoryChanges(_)) => "list_memory_changes",
         Some(client_frame::Msg::ListJobs(_)) => "list_jobs",
         Some(client_frame::Msg::ListProjects(_)) => "list_projects",
         Some(client_frame::Msg::ListModels(_)) => "list_models",
@@ -832,10 +854,11 @@ mod tests {
     use arc_proto::v1::{
         CancelJob, CancelTurn, CompactSession, DropSteers, Event, FetchHistory, ForkSession,
         HistoryEntry, HistoryMessage, HistoryToolCall, HistoryToolResult, ImageAttachment,
-        ListMemoryRecords, ListModels, ListSessions, MarkBranch, MemoryEvent, MemoryRecord,
-        MemoryRecordCreated, MemoryReviewAccept, MemoryReviewDelete, MemoryReviewList,
-        Notification, ProjectInfo, Role, SelectModel, SessionActivity, SessionRole, Subscribe,
-        ToolOutcome, event, job_info, memory_event, memory_record, notification, session_event,
+        ListMemoryChanges, ListMemoryRecords, ListModels, ListSessions, MarkBranch, MemoryChange,
+        MemoryEvent, MemoryRecord, MemoryRecordCreated, MemoryReviewAccept, MemoryReviewDelete,
+        MemoryReviewList, MemoryReviewRestore, Notification, ProjectInfo, Role, SelectModel,
+        SessionActivity, SessionRole, Subscribe, ToolOutcome, event, job_info, memory_change,
+        memory_event, memory_record, notification, session_event,
     };
     use futures::stream;
     use tempfile::TempDir;
@@ -2061,6 +2084,126 @@ mod tests {
         assert_eq!(error.code, "unknown_record");
         assert!(!error.msg.is_empty(), "the code comes with an explanation");
         assert_eq!(review_list(&mut ws, 4, 0).await, []);
+
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn memory_changes_list_the_writes_and_a_restore_undoes_a_removal() {
+        let mut harness = Harness::with_seed(
+            Script::Echo,
+            Registry::new(512),
+            vec![seeded_record("m-a", "alpha")],
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .await;
+        let mut ws = harness.connect().await;
+
+        send(
+            &mut ws,
+            1,
+            client_frame::Msg::ListMemoryChanges(ListMemoryChanges {}),
+        )
+        .await;
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.request_id, 1);
+        let changes = match frame.msg {
+            Some(server_frame::Msg::MemoryChanges(changes)) => changes,
+            other => panic!("expected MemoryChanges, got {other:?}"),
+        };
+        let saved = changes.changes.first().expect("the seeded save");
+        assert_eq!(saved.record_id, "m-a");
+        assert_eq!(saved.action(), memory_change::Action::Saved);
+        assert_eq!(saved.source, Source::System as i32);
+        assert_eq!(
+            changes.revision, saved.seq,
+            "the revision names the newest memory event"
+        );
+
+        send(
+            &mut ws,
+            2,
+            client_frame::Msg::MemoryReviewDelete(MemoryReviewDelete {
+                record_id: "m-a".to_owned(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            next_frame(&mut ws).await.msg,
+            Some(server_frame::Msg::MessageAccepted(_))
+        ));
+        send(
+            &mut ws,
+            3,
+            client_frame::Msg::ListMemoryChanges(ListMemoryChanges {}),
+        )
+        .await;
+        let removed = match next_frame(&mut ws).await.msg {
+            Some(server_frame::Msg::MemoryChanges(changes)) => {
+                changes.changes.first().cloned().expect("the removal")
+            }
+            other => panic!("expected MemoryChanges, got {other:?}"),
+        };
+        assert_eq!(removed.action(), memory_change::Action::Removed);
+        assert_eq!(removed.source, Source::User as i32);
+
+        send(
+            &mut ws,
+            4,
+            client_frame::Msg::MemoryReviewRestore(MemoryReviewRestore {
+                record_id: "m-a".to_owned(),
+                deleted_seq: removed.seq,
+            }),
+        )
+        .await;
+        let frame = next_frame(&mut ws).await;
+        assert_eq!(frame.request_id, 4);
+        match frame.msg {
+            Some(server_frame::Msg::MessageAccepted(ack)) => {
+                assert_eq!(ack.session_id, "", "a restore ack names no session");
+            }
+            other => panic!("expected MessageAccepted, got {other:?}"),
+        }
+        send(
+            &mut ws,
+            5,
+            client_frame::Msg::ListMemoryChanges(ListMemoryChanges {}),
+        )
+        .await;
+        match next_frame(&mut ws).await.msg {
+            Some(server_frame::Msg::MemoryChanges(changes)) => {
+                assert_eq!(
+                    changes
+                        .changes
+                        .iter()
+                        .map(MemoryChange::action)
+                        .collect::<Vec<_>>(),
+                    [
+                        memory_change::Action::Restored,
+                        memory_change::Action::Removed,
+                        memory_change::Action::Saved,
+                    ],
+                    "newest first"
+                );
+            }
+            other => panic!("expected MemoryChanges, got {other:?}"),
+        }
+
+        send(
+            &mut ws,
+            6,
+            client_frame::Msg::MemoryReviewRestore(MemoryReviewRestore {
+                record_id: "m-a".to_owned(),
+                deleted_seq: removed.seq,
+            }),
+        )
+        .await;
+        let error = failed(next_frame(&mut ws).await.msg.expect("a message"));
+        assert_eq!(
+            error.code, "memory_conflict",
+            "a repeated restore is a definite refusal, not an internal error"
+        );
 
         harness.stop().await;
     }

@@ -8,7 +8,8 @@ use arc_proto::v1::{
 };
 use serde::Deserialize;
 
-use crate::archive::{Archive, Error, MemoryHit};
+use crate::archive::{Archive, Error, MemoryHit, MemoryRecordReply};
+use crate::memory::{WriteFeedback, kind_name};
 use crate::provider::ToolDefinition;
 use crate::store::now_ts;
 use crate::tool::{Tool, ToolReply, ToolSource, TurnContext, to_json};
@@ -164,12 +165,16 @@ impl Tool for MemorySearch {
 }
 
 pub struct MemoryWrite {
+    archive: Arc<Archive>,
     namespaces: Vec<String>,
 }
 
 impl MemoryWrite {
-    pub fn new(namespaces: Vec<String>) -> Self {
-        Self { namespaces }
+    pub fn new(archive: Arc<Archive>, namespaces: Vec<String>) -> Self {
+        Self {
+            archive,
+            namespaces,
+        }
     }
 }
 
@@ -196,6 +201,8 @@ struct RecordArgs {
     namespace: Option<String>,
     #[serde(default)]
     links: Vec<String>,
+    #[serde(default)]
+    relearn: bool,
 }
 
 #[derive(Deserialize)]
@@ -227,6 +234,11 @@ fn record_properties(namespaces: &[String]) -> serde_json::Value {
             "type": "array",
             "items": {"type": "string"},
             "description": "Related record ids."
+        },
+        "relearn": {
+            "type": "boolean",
+            "description": "Set true only when the human explicitly asked to save \
+                something that was previously removed."
         }
     })
 }
@@ -253,13 +265,18 @@ impl Tool for MemoryWrite {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "memory_write".to_owned(),
-            description: "Save a user preference or established fact that will remain useful \
-                          in future sessions. Skip temporary details, task history, unnecessary \
-                          personal information, and facts already in memory or AGENTS.md. \
-                          If an existing fact changed, use memory_supersede instead. \
-                          Write self-contained facts, not instructions, using names and \
-                          absolute dates. Keep the summary short and put detail in the body. \
-                          Preserve the user's stated scope; generalize only when confirmed."
+            description: "Save a durable preference, correction, or decision the human \
+                          stated in this conversation, without waiting to be asked. Skip \
+                          task and deployment status, transient failures, possibilities, \
+                          assistant proposals, job handbacks, recalled facts, and anything \
+                          an existing record already covers. Use memory_supersede when a \
+                          record covers the subject and its content changed. A write whose \
+                          normalized namespace, title, and summary match an active record \
+                          returns that id and saves nothing. A fingerprint that was removed \
+                          is refused unless the human explicitly asked to save it again; \
+                          then pass relearn. Write self-contained facts with names, absolute \
+                          dates, and the human's scope; keep the summary short and the detail \
+                          in the body."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -288,10 +305,22 @@ impl Tool for MemoryWrite {
                     ));
                 }
             };
+            let relearn = args.relearn;
             let record = match build_record(args, &self.namespaces, &ctx) {
                 Ok(record) => record,
                 Err(reply) => return reply,
             };
+            let feedback = match write_feedback(&self.archive, &record) {
+                Ok(feedback) => feedback,
+                Err(reply) => return reply,
+            };
+            if let WriteFeedback::Active(id) = &feedback {
+                tracing::debug!(record_id = %id, "memory write matched an active record");
+                return ToolReply::ok(format!("Already saved (id: {id})."));
+            }
+            if let Err(reply) = refuse_deleted(&feedback, &record, relearn) {
+                return reply;
+            }
             let id = record.id.clone();
             ToolReply {
                 memory_events: vec![memory_event::Event::RecordCreated(MemoryRecordCreated {
@@ -315,9 +344,12 @@ impl Tool for MemorySupersede {
         }
         ToolDefinition {
             name: "memory_supersede".to_owned(),
-            description: "Correct an existing memory by passing its id and the full replacement \
+            description: "Correct an active memory by passing its id and the full replacement \
                           record. The old record remains in history. Use instead of memory_write \
-                          for a changed fact; leave unchanged records alone."
+                          for a changed fact. An unchanged replacement saves nothing, and a \
+                          superseded id is refused: supersede the record that replaced it. A \
+                          replacement fingerprint that was removed is refused unless the human \
+                          explicitly asked to re-learn it; then pass relearn."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -346,17 +378,37 @@ impl Tool for MemorySupersede {
                     ));
                 }
             };
-            match self.archive.memory_record(&args.id) {
-                Ok(Some(_)) => {}
+            let relearn = args.record.relearn;
+            let target = match self.archive.memory_record(&args.id) {
+                Ok(Some(target)) => target,
                 Ok(None) => return unknown_record(&args.id),
                 Err(error) => {
                     return ToolReply::error(format!("ERROR: memory read failed ({error})."));
                 }
+            };
+            if target.status != ACTIVE {
+                let current = target.superseded_by.as_deref().unwrap_or("another record");
+                return ToolReply::error(format!(
+                    "ERROR: {} is no longer active — it was replaced by {current}. \
+                     Supersede the current record instead.",
+                    args.id
+                ));
             }
             let record = match build_record(args.record, &self.namespaces, &ctx) {
                 Ok(record) => record,
                 Err(reply) => return reply,
             };
+            let feedback = match write_feedback(&self.archive, &record) {
+                Ok(feedback) => feedback,
+                Err(reply) => return reply,
+            };
+            if let Err(reply) = refuse_deleted(&feedback, &record, relearn) {
+                return reply;
+            }
+            if unchanged(&target, &record) {
+                tracing::debug!(record_id = %target.id, "supersede changed nothing");
+                return ToolReply::ok(format!("Already saved (id: {}).", target.id));
+            }
             let content = format!("Superseded {} with {}.", args.id, record.id);
             ToolReply {
                 memory_events: vec![memory_event::Event::RecordSuperseded(
@@ -470,11 +522,45 @@ fn unknown_record(id: &str) -> ToolReply {
     ))
 }
 
+const ACTIVE: &str = "active";
+
+#[allow(clippy::result_large_err)]
+fn write_feedback(archive: &Archive, record: &MemoryRecord) -> Result<WriteFeedback, ToolReply> {
+    archive
+        .memory_write_feedback(&record.namespace, &record.title, &record.summary)
+        .map_err(|error| ToolReply::error(format!("ERROR: memory check failed ({error}).")))
+}
+
+#[allow(clippy::result_large_err)]
+fn refuse_deleted(
+    feedback: &WriteFeedback,
+    record: &MemoryRecord,
+    relearn: bool,
+) -> Result<(), ToolReply> {
+    if !matches!(feedback, WriteFeedback::Deleted) || relearn {
+        return Ok(());
+    }
+    Err(ToolReply::error(format!(
+        "ERROR: {}/{} — {} was removed earlier. Save it again only when the human \
+         explicitly asked; then pass relearn: true.",
+        record.namespace, record.title, record.summary
+    )))
+}
+
+fn unchanged(target: &MemoryRecordReply, record: &MemoryRecord) -> bool {
+    target.kind == kind_name(record.kind)
+        && target.namespace == record.namespace
+        && target.title == record.title
+        && target.summary == record.summary
+        && target.body == record.body
+        && target.links == record.links
+}
+
 #[cfg(test)]
 mod tests {
     use arc_proto::v1::{
-        Event, MemoryRecord, MemoryRecordCreated, Source, ToolOutcome, event, memory_event,
-        memory_record, session_event,
+        Event, MemoryRecord, MemoryRecordCreated, MemoryRecordDeleted, Source, ToolOutcome, event,
+        memory_event, memory_record, session_event,
     };
     use tempfile::TempDir;
 
@@ -487,12 +573,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_without_a_namespace_is_refused_naming_the_legal_values() {
-        let reply = MemoryWrite::new(vec!["global".to_owned(), "arc".to_owned()])
-            .execute(
-                r#"{"kind":"fact","title":"t","summary":"s","body":"b"}"#.to_owned(),
-                TurnContext::default(),
-            )
-            .await;
+        let dir = TempDir::new().expect("temp dir");
+        let reply = MemoryWrite::new(
+            archive_at(&dir),
+            vec!["global".to_owned(), "arc".to_owned()],
+        )
+        .execute(
+            r#"{"kind":"fact","title":"t","summary":"s","body":"b"}"#.to_owned(),
+            TurnContext::default(),
+        )
+        .await;
         assert!(!reply.ok);
         assert!(
             reply.content.contains("namespace is required"),
@@ -563,10 +653,10 @@ mod tests {
         let (engine, run) = engine_with_tools_at(
             &provider,
             &dir,
-            registry(vec![Box::new(MemoryWrite::new(vec![
-                "global".to_owned(),
-                "arc".to_owned(),
-            ]))]),
+            registry(vec![Box::new(MemoryWrite::new(
+                archive_at(&dir),
+                vec!["global".to_owned(), "arc".to_owned()],
+            ))]),
         );
         let (tx, _rx) = channel();
 
@@ -614,10 +704,10 @@ mod tests {
         let (engine, run) = engine_with_tools_at(
             &provider,
             &dir,
-            registry(vec![Box::new(MemoryWrite::new(vec![
-                "global".to_owned(),
-                "arc".to_owned(),
-            ]))]),
+            registry(vec![Box::new(MemoryWrite::new(
+                archive_at(&dir),
+                vec!["global".to_owned(), "arc".to_owned()],
+            ))]),
         );
         let (tx, _rx) = channel();
         let reply = engine
@@ -657,10 +747,10 @@ mod tests {
         let (engine, run) = engine_with_tools_at(
             &provider,
             &dir,
-            registry(vec![Box::new(MemoryWrite::new(vec![
-                "global".to_owned(),
-                "arc".to_owned(),
-            ]))]),
+            registry(vec![Box::new(MemoryWrite::new(
+                archive_at(&dir),
+                vec!["global".to_owned(), "arc".to_owned()],
+            ))]),
         );
         let (tx, _rx) = channel();
         let reply = engine
@@ -833,5 +923,158 @@ mod tests {
             "a bare date means that day's end, excluding the next day's record: {}",
             reply.content
         );
+    }
+
+    fn deleted(id: &str) -> memory_event::Event {
+        memory_event::Event::RecordDeleted(MemoryRecordDeleted { id: id.to_owned() })
+    }
+
+    #[tokio::test]
+    async fn an_active_fingerprint_returns_its_id_instead_of_a_second_record() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_memory_log(
+            &dir,
+            vec![seeded(
+                "mr-terse",
+                "Terse replies",
+                "User prefers short answers",
+            )],
+        );
+        let reply = MemoryWrite::new(archive_at(&dir), namespaces())
+            .execute(WRITE_ARGS.to_owned(), TurnContext::default())
+            .await;
+
+        assert!(reply.ok, "{}", reply.content);
+        assert_eq!(reply.content, "Already saved (id: mr-terse).");
+        assert!(reply.memory_events.is_empty(), "a duplicate saves nothing");
+    }
+
+    #[tokio::test]
+    async fn a_removed_fingerprint_is_refused_until_the_human_asks_to_relearn_it() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_memory_log(
+            &dir,
+            vec![
+                seeded("mr-terse", "Terse replies", "User prefers short answers"),
+                deleted("mr-terse"),
+            ],
+        );
+        let tool = MemoryWrite::new(archive_at(&dir), namespaces());
+
+        let refused = tool
+            .execute(WRITE_ARGS.to_owned(), TurnContext::default())
+            .await;
+        assert!(!refused.ok, "{}", refused.content);
+        assert!(
+            refused.content.contains("was removed earlier") && refused.content.contains("relearn"),
+            "{}",
+            refused.content
+        );
+        assert!(
+            refused.memory_events.is_empty(),
+            "a refusal appends nothing"
+        );
+
+        let relearned = tool
+            .execute(
+                WRITE_ARGS.replace('}', ",\"relearn\":true}"),
+                TurnContext::default(),
+            )
+            .await;
+        assert!(relearned.ok, "{}", relearned.content);
+        assert_eq!(
+            relearned.memory_events.len(),
+            1,
+            "an explicit relearn saves"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_only_correction_through_supersede_is_saved() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_memory_log(
+            &dir,
+            vec![seeded(
+                "mr-terse",
+                "Terse replies",
+                "User prefers short answers",
+            )],
+        );
+        let tool = MemorySupersede::new(archive_at(&dir), namespaces());
+        let args = |body: &str| {
+            format!(
+                r#"{{"id":"mr-terse","kind":"fact","namespace":"global",
+                    "title":"Terse replies","summary":"User prefers short answers",
+                    "body":"{body}"}}"#
+            )
+        };
+
+        let unchanged = tool
+            .execute(
+                args("User prefers short answers, in full"),
+                TurnContext::default(),
+            )
+            .await;
+        assert!(unchanged.ok, "{}", unchanged.content);
+        assert_eq!(unchanged.content, "Already saved (id: mr-terse).");
+        assert!(
+            unchanged.memory_events.is_empty(),
+            "unchanged saves nothing"
+        );
+
+        let corrected = tool
+            .execute(
+                args("User prefers short answers, in full, corrected"),
+                TurnContext::default(),
+            )
+            .await;
+        assert!(corrected.ok, "{}", corrected.content);
+        assert_eq!(
+            corrected.memory_events.len(),
+            1,
+            "a changed body is a real correction"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_target_is_refused_and_points_at_its_replacement() {
+        let dir = TempDir::new().expect("temp dir");
+        seed_memory_log(
+            &dir,
+            vec![
+                seeded("mr-old", "Old address", "lives at X"),
+                memory_event::Event::RecordSuperseded(arc_proto::v1::MemoryRecordSuperseded {
+                    superseded_id: "mr-old".to_owned(),
+                    record: Some(MemoryRecord {
+                        id: "mr-new".to_owned(),
+                        kind: memory_record::Kind::Fact as i32,
+                        namespace: "global".to_owned(),
+                        title: "New address".to_owned(),
+                        summary: "lives at Y".to_owned(),
+                        body: "moved to Y".to_owned(),
+                        links: Vec::new(),
+                        provenance: None,
+                        status: memory_record::Status::Active as i32,
+                    }),
+                }),
+            ],
+        );
+        let tool = MemorySupersede::new(archive_at(&dir), namespaces());
+        let reply = tool
+            .execute(
+                r#"{"id":"mr-old","kind":"fact","namespace":"global",
+                    "title":"Newer address","summary":"lives at Z","body":"moved again"}"#
+                    .to_owned(),
+                TurnContext::default(),
+            )
+            .await;
+
+        assert!(!reply.ok, "{}", reply.content);
+        assert!(reply.content.contains("mr-new"), "{}", reply.content);
+        assert!(reply.memory_events.is_empty());
+    }
+
+    fn namespaces() -> Vec<String> {
+        vec!["global".to_owned(), "arc".to_owned()]
     }
 }

@@ -282,11 +282,12 @@ metadata-only deletion feedback rebuilt from events, exact deleted-fingerprint
 suppression, and a memory-revision check before consolidation commits. The
 projection schema is now version 26; event/protobuf schemas are unchanged.
 
-This slice has not been deployed. It does not change conversational capture,
-the automatic memory index, tree namespaces, or either viewer. Replay and
-scripted-provider regressions test the plumbing; model-quality evaluation is
-still needed before increasing capture. Deletion reasons, semantic recurrence,
-and ambiguous near-match routing remain unfinished.
+The protection slice has not been deployed. It did not change conversational
+capture, the automatic memory index, tree namespaces, or either viewer. The
+[v6 baseline](memory-evaluation-results.md) subsequently covered all eight
+required synthetic claims in both repeats, with no unwanted saves and one kind
+mismatch. It did not test normal conversation capture or scheduling. Deletion
+reasons, semantic recurrence, and ambiguous near-match routing remain unfinished.
 
 Unknown-source legacy messages deliberately do not select relevant records or
 feedback: missing provenance must not become human authorship. Normal daemon
@@ -323,3 +324,40 @@ Do not add embeddings, a knowledge graph, or an external memory service without
 evidence that the revised explicit retrieval path is insufficient. Do not
 introduce automatic destructive deletion or an unbounded always-loaded core as
 an incidental part of this work.
+
+## 9. Conversational capture and visibility slice
+
+DESIGN §5/§7 specifies the implemented bounded contract:
+
+- Stable harness instructions make clear human preferences, corrections, and
+  decisions eligible for immediate conversational tool writes. No new classifier
+  or model pass, tree namespaces, or context assembly.
+- Recorded nonhuman and unknown user-role inputs get visible authorship labels
+  in live delivery and replay. Actual human text and attachments are preserved.
+- Conversational creates avoid exact active duplicates. Unchanged supersedes
+  are no-ops; body-only corrections remain possible. Deleted fingerprints
+  require an explicit human re-learning request. These are lexical protections,
+  not semantic recurrence detection.
+- The daemon checks the pre-dispatch memory revision under the append lock.
+  An intervening memory change refuses the prepared write, including when
+  another turn saves the same fingerprint or deletes it during the tool call.
+- A schema-27 projection exposes the latest 20 content changes, with recorded
+  source and optional time, but no bodies. `ReviewChanged` triggers a refetch;
+  reconnects recover history without notification replay.
+- Both clients offer quiet save/update visibility, full scrollable active-record
+  detail and provenance, confirmed removal, and explicit undo. No inferred
+  authorship, historical-body preview of deleted records, or fake message anchor.
+- Undo names an id and deletion sequence. The daemon checks current state and
+  recovers the original active record from the append-only log before appending
+  a user-origin create with the same id. It trusts no client-supplied body and
+  never retries uncertain actions. Original provenance and historical deletion
+  feedback remain.
+
+Verified October 31, 2026: 865 Rust tests, 132 web unit tests, and 82 Chromium
+browser tests passed. Workspace formatting, lint, web type checks, and the
+production web build passed. The slice is not deployed; installed-phone
+acceptance remains untested.
+
+These scripted tests do not establish that the conversational model captures
+more useful preferences in practice. That needs a separate observed comparison
+on fresh cases before tree or context-assembly changes.

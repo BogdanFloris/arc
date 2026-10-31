@@ -4,13 +4,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use arc_proto::v1::{
     BranchMarked, Event, HistoryEntry, HistoryMessage, HistoryServerCall, HistoryToolCall,
-    HistoryToolResult, ImageAttachment, MemoryEvent, MemoryRecord, MemoryRecordCreated,
-    MemoryRecordDeleted, MemoryRecordReviewed, MemoryRecordSuperseded, MemoryRecordUpdated,
-    MessageAppended, Provenance, ProvenanceEntry, Role, RoleEvent, RoleModelSelected,
-    ServerCallRecorded, SessionCompacted, SessionConsolidated, SessionCreated, SessionEvent,
-    SessionRole, SessionThinkingSelected, SessionTitled, Source, ToolCallIssued,
-    ToolResultRecorded, event, history_entry, memory_event, memory_record, role_event,
-    session_event,
+    HistoryToolResult, ImageAttachment, MemoryChange, MemoryChanges, MemoryEvent, MemoryRecord,
+    MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordReviewed, MemoryRecordSuperseded,
+    MemoryRecordUpdated, MessageAppended, Provenance, ProvenanceEntry, Role, RoleEvent,
+    RoleModelSelected, ServerCallRecorded, SessionCompacted, SessionConsolidated, SessionCreated,
+    SessionEvent, SessionRole, SessionThinkingSelected, SessionTitled, Source, ToolCallIssued,
+    ToolResultRecorded, event, history_entry, memory_change, memory_event, memory_record,
+    role_event, session_event,
 };
 use prost_types::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
@@ -29,11 +29,15 @@ use crate::log;
 // 17: compactions records SessionCompacted, applied by the transcript builder
 // 18: role_selections records RoleModelSelected, one row per role
 // 26: deleted_memory retains feedback after removal
-pub(crate) const SCHEMA_VERSION: u32 = 26;
+// 27: memory_changes records recent content changes without bodies
+pub(crate) const SCHEMA_VERSION: u32 = 27;
 
 const LAST_SEQ_KEY: &str = "last_seq";
 
 const MEMORY_REVISION_KEY: &str = "memory_revision";
+
+// Bound reads, not durable history.
+pub(crate) const MAX_MEMORY_CHANGES: usize = 20;
 
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
@@ -157,6 +161,19 @@ CREATE TABLE IF NOT EXISTS deleted_memory (
     deleted_seq INTEGER NOT NULL,
     deleted_at  INTEGER,
     PRIMARY KEY (id, deleted_seq)
+);
+
+CREATE TABLE IF NOT EXISTS memory_changes (
+    seq           INTEGER PRIMARY KEY,
+    at            INTEGER,
+    source        INTEGER NOT NULL,
+    action        INTEGER NOT NULL,
+    record_id     TEXT NOT NULL,
+    superseded_id TEXT NOT NULL,
+    namespace     TEXT NOT NULL,
+    kind          INTEGER NOT NULL,
+    title         TEXT NOT NULL,
+    summary       TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS projection_meta (
@@ -1061,6 +1078,11 @@ impl Projection {
         active_memory_records(&self.conn)
     }
 
+    #[tracing::instrument(name = "memory.changes", skip_all)]
+    pub fn memory_changes(&self) -> Result<MemoryChanges, Error> {
+        memory_changes(&self.conn)
+    }
+
     pub fn memory_active_at(&self, at_micros: i64) -> Result<Vec<MemoryRecord>, Error> {
         memory_active_at(&self.conn, at_micros)
     }
@@ -1158,6 +1180,11 @@ impl Reader {
 
     pub fn review_items(&self, since_micros: i64) -> Result<Vec<ReviewItem>, Error> {
         review_items(&self.conn(), since_micros)
+    }
+
+    #[tracing::instrument(name = "memory.changes", skip_all)]
+    pub fn memory_changes(&self) -> Result<MemoryChanges, Error> {
+        memory_changes(&self.conn())
     }
 
     pub fn active_memory_records(&self) -> Result<Vec<MemoryRecord>, Error> {
@@ -1273,6 +1300,13 @@ const REBUILD_TABLES: &[TableSpec] = &[
         key_columns: 2,
         select: "SELECT id, deleted_seq, namespace, title, summary, deleted_at \
                  FROM deleted_memory ORDER BY deleted_seq, id",
+    },
+    TableSpec {
+        table: "memory_changes",
+        key_columns: 1,
+        select: "SELECT seq, at, source, action, record_id, superseded_id, \
+                 namespace, kind, title, summary \
+                 FROM memory_changes ORDER BY seq",
     },
     TableSpec {
         table: "session_grants",
@@ -1783,6 +1817,40 @@ fn deleted_memory(conn: &Connection) -> Result<Vec<DeletedMemoryEntry>, Error> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+// Keep revision and changes in one read snapshot.
+fn memory_changes(conn: &Connection) -> Result<MemoryChanges, Error> {
+    let tx = conn.unchecked_transaction()?;
+    let changes = {
+        let mut stmt = tx.prepare(
+            "SELECT seq, at, source, action, record_id, superseded_id,
+                    namespace, kind, title, summary
+             FROM memory_changes ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![i64::try_from(MAX_MEMORY_CHANGES).unwrap_or(i64::MAX)],
+            |row| {
+                Ok(MemoryChange {
+                    seq: u64::try_from(row.get::<_, i64>(0)?)
+                        .map_err(|_| bad_column(0, "seq out of range"))?,
+                    at: row.get::<_, Option<i64>>(1)?.map(timestamp_from_micros),
+                    source: row.get(2)?,
+                    action: row.get(3)?,
+                    record_id: row.get(4)?,
+                    superseded_id: row.get(5)?,
+                    namespace: row.get(6)?,
+                    kind: row.get(7)?,
+                    title: row.get(8)?,
+                    summary: row.get(9)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let revision = meta_seq(&tx, MEMORY_REVISION_KEY)?.unwrap_or_default();
+    tx.commit()?;
+    Ok(MemoryChanges { changes, revision })
+}
+
 /// The records held at `at_micros`, each in its last-known form: a record
 /// is active on [`created_at`, `superseded_at`). Content is not reconstructed —
 /// the log holds that — and a purged record is absent from history too,
@@ -2274,7 +2342,12 @@ fn create_memory_record(
         ],
     )?;
     index_memory_record(tx, record)?;
-    Ok(())
+    let action = if ever_deleted(tx, &record.id)? {
+        memory_change::Action::Restored
+    } else {
+        memory_change::Action::Saved
+    };
+    record_memory_change(tx, event, action, &ChangeMetadata::of(record), "")
 }
 
 fn update_memory_record(
@@ -2314,7 +2387,13 @@ fn update_memory_record(
     }
     unindex_memory_record(tx, &record.id)?;
     index_memory_record(tx, record)?;
-    Ok(())
+    record_memory_change(
+        tx,
+        event,
+        memory_change::Action::Updated,
+        &ChangeMetadata::of(record),
+        "",
+    )
 }
 
 fn supersede_memory_record(
@@ -2355,6 +2434,13 @@ fn supersede_memory_record(
         }
     }
     upsert_memory_record(tx, event, record)?;
+    record_memory_change(
+        tx,
+        event,
+        memory_change::Action::Updated,
+        &ChangeMetadata::of(record),
+        &superseded.superseded_id,
+    )?;
     stamp_link_dependents(tx, &superseded.superseded_id, event)
 }
 
@@ -2410,11 +2496,11 @@ fn delete_memory_record(
     event: &Event,
     deleted: &MemoryRecordDeleted,
 ) -> Result<(), Error> {
-    let doomed: Option<(String, String, String)> = tx
+    let doomed: Option<ChangeMetadata> = tx
         .query_row(
-            "SELECT namespace, title, summary FROM memory_records WHERE id = ?1",
+            "SELECT id, kind, namespace, title, summary FROM memory_records WHERE id = ?1",
             [&deleted.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ChangeMetadata::row,
         )
         .optional()?;
     let changed = tx.execute(
@@ -2423,20 +2509,21 @@ fn delete_memory_record(
     )?;
     if changed > 0 {
         unindex_memory_record(tx, &deleted.id)?;
-        if let Some((namespace, title, summary)) = doomed {
+        if let Some(doomed) = doomed {
             tx.execute(
                 "INSERT INTO deleted_memory
                      (id, namespace, title, summary, deleted_seq, deleted_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 rusqlite::params![
-                    &deleted.id,
-                    namespace,
-                    title,
-                    summary,
+                    &doomed.id,
+                    &doomed.namespace,
+                    &doomed.title,
+                    &doomed.summary,
                     seq_param(event.seq)?,
                     epoch_micros(event.ts.as_ref()),
                 ],
             )?;
+            record_memory_change(tx, event, memory_change::Action::Removed, &doomed, "")?;
         }
     }
     if changed == 0 {
@@ -2518,6 +2605,72 @@ fn memory_record_exists(tx: &Transaction<'_>, id: &str) -> Result<bool, Error> {
         })
         .optional()?;
     Ok(found.is_some())
+}
+
+struct ChangeMetadata {
+    id: String,
+    kind: i32,
+    namespace: String,
+    title: String,
+    summary: String,
+}
+
+impl ChangeMetadata {
+    fn of(record: &MemoryRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            kind: record.kind,
+            namespace: record.namespace.clone(),
+            title: record.title.clone(),
+            summary: record.summary.clone(),
+        }
+    }
+
+    fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            namespace: row.get(2)?,
+            title: row.get(3)?,
+            summary: row.get(4)?,
+        })
+    }
+}
+
+fn ever_deleted(tx: &Transaction<'_>, id: &str) -> Result<bool, Error> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deleted_memory WHERE id = ?1)",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn record_memory_change(
+    tx: &Transaction<'_>,
+    event: &Event,
+    action: memory_change::Action,
+    metadata: &ChangeMetadata,
+    superseded_id: &str,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO memory_changes
+             (seq, at, source, action, record_id, superseded_id,
+              namespace, kind, title, summary)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![
+            seq_param(event.seq)?,
+            epoch_micros(event.ts.as_ref()),
+            event.source,
+            action as i32,
+            &metadata.id,
+            superseded_id,
+            &metadata.namespace,
+            metadata.kind,
+            &metadata.title,
+            &metadata.summary,
+        ],
+    )?;
+    Ok(())
 }
 
 fn skip_recordless(seq: u64, kind: &str) {
@@ -2632,25 +2785,32 @@ fn epoch_micros(ts: Option<&Timestamp>) -> Option<i64> {
     )
 }
 
+fn timestamp_from_micros(micros: i64) -> Timestamp {
+    Timestamp {
+        seconds: micros.div_euclid(1_000_000),
+        nanos: i32::try_from(micros.rem_euclid(1_000_000) * 1_000).unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use arc_proto::v1::{
-        BranchMarked, Event, HistoryEntry, ImageAttachment, MemoryEvent, MemoryRecord,
-        MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordSuperseded, MemoryRecordUpdated,
-        MessageAppended, Provenance, ProvenanceEntry, Role, SessionCompacted, SessionConsolidated,
-        SessionCreated, SessionEvent, SessionRole, Source, ToolCallIssued, ToolOutcome,
-        ToolResultRecorded, WorkspaceGrant, event, history_entry, memory_event, memory_record,
-        session_event,
+        BranchMarked, Event, HistoryEntry, ImageAttachment, MemoryChanges, MemoryEvent,
+        MemoryRecord, MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordSuperseded,
+        MemoryRecordUpdated, MessageAppended, Provenance, ProvenanceEntry, Role, SessionCompacted,
+        SessionConsolidated, SessionCreated, SessionEvent, SessionRole, Source, ToolCallIssued,
+        ToolOutcome, ToolResultRecorded, WorkspaceGrant, event, history_entry, memory_change,
+        memory_event, memory_record, session_event,
     };
     use prost_types::Timestamp;
     use rusqlite::Connection;
     use tempfile::TempDir;
 
     use super::{
-        DeletedMemoryEntry, DueSession, Error, MessageRow, Predecessor, Projection, ReplayError,
-        ReplayStats, SessionSummary, replay,
+        DeletedMemoryEntry, DueSession, Error, MessageRow, Predecessor, Projection, Reader,
+        ReplayError, ReplayStats, SessionSummary, replay,
     };
     use crate::log::{Log, LogReader, discover_segments};
 
@@ -2962,6 +3122,7 @@ mod tests {
             "compactions",
             "context_status",
             "deleted_memory",
+            "memory_changes",
             "memory_fts",
             "memory_fts_config",
             "memory_fts_content",
@@ -4693,6 +4854,233 @@ mod tests {
         );
     }
 
+    fn change_actions(changes: &MemoryChanges) -> Vec<(u64, memory_change::Action)> {
+        changes
+            .changes
+            .iter()
+            .map(|change| (change.seq, change.action()))
+            .collect()
+    }
+
+    #[test]
+    fn memory_changes_list_content_changes_newest_first_without_bodies() {
+        let mut projection = Projection::in_memory().expect("open");
+        projection
+            .apply(&mem_created(0, record("mr-a", "address", "lives at X")))
+            .expect("apply");
+        projection
+            .apply(&mem_updated(1, record("mr-a", "address", "lives at Y")))
+            .expect("apply");
+        projection
+            .apply(&mem_superseded(
+                2,
+                "mr-a",
+                record("mr-b", "address", "lives at Z"),
+            ))
+            .expect("apply");
+        projection.apply(&mem_deleted(3, "mr-b")).expect("apply");
+
+        let changes = projection.memory_changes().expect("changes");
+
+        assert_eq!(
+            changes.revision, 3,
+            "the revision is the latest memory event"
+        );
+        assert_eq!(
+            change_actions(&changes),
+            [
+                (3, memory_change::Action::Removed),
+                (2, memory_change::Action::Updated),
+                (1, memory_change::Action::Updated),
+                (0, memory_change::Action::Saved),
+            ]
+        );
+        let supersede = &changes.changes[1];
+        assert_eq!(supersede.record_id, "mr-b");
+        assert_eq!(supersede.superseded_id, "mr-a", "the retired id is named");
+        assert_eq!(supersede.namespace, "global");
+        assert_eq!(supersede.kind, memory_record::Kind::Fact as i32);
+        assert_eq!(supersede.title, "address");
+        assert_eq!(supersede.summary, "lives at Z");
+        assert_eq!(supersede.source, Source::Model as i32);
+        assert_eq!(
+            supersede.at,
+            Some(Timestamp {
+                seconds: TS_SECONDS,
+                nanos: 123_456_000,
+            }),
+            "a change stores microsecond precision"
+        );
+        assert_eq!(
+            changes.changes[0].summary, "lives at Z",
+            "a deletion keeps the metadata it purged"
+        );
+
+        let columns: Vec<String> = projection
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('memory_changes')")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("columns");
+        assert!(
+            !columns.iter().any(|column| column == "body"),
+            "content changes never retain a body: {columns:?}"
+        );
+    }
+
+    #[test]
+    fn a_recreate_of_a_deleted_id_is_labelled_restored_across_both_deletions() {
+        let mut projection = Projection::in_memory().expect("open");
+        projection
+            .apply(&mem_created(0, record("mr-a", "address", "lives at X")))
+            .expect("apply");
+        projection.apply(&mem_deleted(1, "mr-a")).expect("apply");
+        projection
+            .apply(&mem_created(2, record("mr-a", "address", "lives at Y")))
+            .expect("apply");
+        projection.apply(&mem_deleted(3, "mr-a")).expect("apply");
+
+        let changes = projection.memory_changes().expect("changes");
+
+        assert_eq!(
+            change_actions(&changes),
+            [
+                (3, memory_change::Action::Removed),
+                (2, memory_change::Action::Restored),
+                (1, memory_change::Action::Removed),
+                (0, memory_change::Action::Saved),
+            ]
+        );
+        assert_eq!(changes.changes[0].summary, "lives at Y");
+        assert_eq!(
+            changes.changes[2].summary, "lives at X",
+            "each removal keeps its own interval's metadata"
+        );
+        assert!(
+            projection.memory_index().expect("index").is_empty(),
+            "the second deletion purges the record again"
+        );
+    }
+
+    #[test]
+    fn review_acceptance_is_not_a_content_change() {
+        let mut projection = Projection::in_memory().expect("open");
+        projection
+            .apply(&mem_created(0, record("mr-a", "t", "s")))
+            .expect("apply");
+        projection
+            .apply(&reviewed(1, micros(), "mr-a"))
+            .expect("apply");
+
+        let changes = projection.memory_changes().expect("changes");
+
+        assert_eq!(
+            change_actions(&changes),
+            [(0, memory_change::Action::Saved)]
+        );
+        assert_eq!(changes.revision, 1, "the review still moved the revision");
+    }
+
+    #[test]
+    fn a_change_without_a_timestamp_or_source_keeps_both_unknown() {
+        let mut projection = Projection::in_memory().expect("open");
+        let mut untimed = mem_created(0, record("mr-a", "t", "s"));
+        untimed.ts = None;
+        untimed.source = Source::Unspecified as i32;
+        projection.apply(&untimed).expect("apply");
+
+        let changes = projection.memory_changes().expect("changes");
+
+        assert_eq!(changes.changes[0].at, None, "a missing date stays unknown");
+        assert_eq!(
+            changes.changes[0].source,
+            Source::Unspecified as i32,
+            "a missing source stays unknown"
+        );
+    }
+
+    #[test]
+    fn memory_changes_report_the_revision_from_the_same_read() {
+        let mut projection = Projection::in_memory().expect("open");
+        projection
+            .apply(&mem_created(0, record("mr-a", "t", "s")))
+            .expect("apply");
+        projection
+            .apply(&reviewed(1, micros(), "mr-a"))
+            .expect("apply");
+        projection.apply(&mem_deleted(2, "mr-a")).expect("apply");
+
+        let changes = projection.memory_changes().expect("changes");
+
+        assert_eq!(
+            changes.revision, 2,
+            "a review moves the revision without a change row"
+        );
+        assert_eq!(
+            Some(changes.revision),
+            projection.memory_revision().expect("revision")
+        );
+        assert!(
+            changes
+                .changes
+                .iter()
+                .all(|change| change.seq <= changes.revision),
+            "the revision covers every change it reports"
+        );
+    }
+
+    #[test]
+    fn memory_changes_keep_only_the_latest_twenty_newest_first() {
+        let mut projection = Projection::in_memory().expect("open");
+        for seq in 0..25 {
+            projection
+                .apply(&mem_created(seq, record(&format!("mr-{seq:02}"), "t", "s")))
+                .expect("apply");
+        }
+
+        let changes = projection.memory_changes().expect("changes");
+
+        assert_eq!(changes.changes.len(), super::MAX_MEMORY_CHANGES);
+        assert_eq!(changes.changes[0].seq, 24);
+        assert_eq!(changes.changes[0].record_id, "mr-24");
+        assert_eq!(changes.changes[19].seq, 5);
+    }
+
+    #[test]
+    fn memory_changes_replay_deterministically_across_fresh_indexes() {
+        let dir = TempDir::new().expect("log dir");
+        let mut log = Log::open(dir.path()).expect("open log");
+        log.append(mem_created(0, record("mr-a", "address", "lives at X")))
+            .expect("append");
+        log.append(mem_deleted(1, "mr-a")).expect("append");
+        log.append(mem_created(2, record("mr-a", "address", "lives at Y")))
+            .expect("append");
+
+        let mut replayed = Vec::new();
+        for _ in 0..2 {
+            let mut projection = Projection::in_memory().expect("open");
+            replay(log.reader().expect("reader"), &mut projection).expect("replay");
+            assert_eq!(
+                projection.memory_index().expect("index").len(),
+                1,
+                "the restored record is remembered and searchable again"
+            );
+            replayed.push(projection.memory_changes().expect("changes"));
+        }
+
+        assert_eq!(replayed[0], replayed[1], "replay is deterministic");
+        assert_eq!(
+            change_actions(&replayed[1]),
+            [
+                (2, memory_change::Action::Restored),
+                (1, memory_change::Action::Removed),
+                (0, memory_change::Action::Saved),
+            ]
+        );
+    }
+
     #[test]
     fn memory_revision_advances_on_every_memory_event_and_nothing_else() {
         let mut projection = Projection::in_memory().expect("open");
@@ -4894,6 +5282,23 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_reader_reports_changes_and_revision_together() {
+        let log_dir = TempDir::new().expect("log dir");
+        build_rebuild_log(log_dir.path());
+        let index_dir = TempDir::new().expect("index dir");
+        let index_path = index_dir.path().join("index.db");
+        build_live_index(log_dir.path(), &index_path);
+
+        let reader = Reader::open(&index_path).expect("open reader");
+        let changes = reader.memory_changes().expect("changes");
+
+        assert_eq!(changes.revision, 6, "the latest memory event");
+        assert_eq!(changes.changes.len(), 3);
+        assert_eq!(changes.changes[0].action(), memory_change::Action::Removed);
+        assert_eq!(changes.changes[2].action(), memory_change::Action::Saved);
+    }
+
+    #[test]
     fn rebuild_reports_identical_state_with_matching_counts() {
         let log_dir = TempDir::new().expect("log dir");
         build_rebuild_log(log_dir.path());
@@ -4917,6 +5322,7 @@ mod tests {
                 ("messages", 3),
                 ("memory_records", 1),
                 ("deleted_memory", 1),
+                ("memory_changes", 3),
                 ("session_grants", 1),
             ]
         );

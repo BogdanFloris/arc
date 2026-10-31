@@ -35,7 +35,7 @@ pub fn tools(
             Arc::clone(&archive),
             namespaces.clone(),
         )),
-        Box::new(MemoryWrite::new(namespaces)),
+        Box::new(MemoryWrite::new(Arc::clone(&archive), namespaces)),
         Box::new(SessionRead::new(Arc::clone(&archive))),
         Box::new(SessionsSearch::new(archive)),
         Box::new(WebFetch),

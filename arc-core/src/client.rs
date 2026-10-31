@@ -2,11 +2,12 @@ use std::collections::VecDeque;
 
 use arc_proto::v1::{
     CancelJob, CancelTurn, ClientFrame, CompactSession, CreateSession, DropSteers, FetchHistory,
-    ForkSession, ImageAttachment, JobInfo, ListJobs, ListMemoryRecords, ListModels, ListProjects,
-    ListSessions, MarkBranch, MemoryRecord, MemoryReviewAccept, MemoryReviewDelete,
-    MemoryReviewItem, MemoryReviewList, ModelChoice, Notification, ProjectInfo, SelectModel,
-    SendMessage, ServerFrame, SessionHistory, SessionInfo, SessionRole, SetSessionThinking,
-    Subscribe, branch_marked, client_frame, server_frame,
+    ForkSession, ImageAttachment, JobInfo, ListJobs, ListMemoryChanges, ListMemoryRecords,
+    ListModels, ListProjects, ListSessions, MarkBranch, MemoryChanges, MemoryRecord,
+    MemoryReviewAccept, MemoryReviewDelete, MemoryReviewItem, MemoryReviewList,
+    MemoryReviewRestore, ModelChoice, Notification, ProjectInfo, SelectModel, SendMessage,
+    ServerFrame, SessionHistory, SessionInfo, SessionRole, SetSessionThinking, Subscribe,
+    branch_marked, client_frame, server_frame,
 };
 use futures::{SinkExt as _, StreamExt as _};
 use prost::Message as _;
@@ -215,6 +216,33 @@ impl Client {
         }))
         .await
         .map(|_| ())
+    }
+
+    #[tracing::instrument(
+        name = "client.review_restore",
+        skip_all,
+        fields(record_id, deleted_seq)
+    )]
+    pub async fn review_restore(&mut self, record_id: &str, deleted_seq: u64) -> Result<(), Error> {
+        self.accepted(client_frame::Msg::MemoryReviewRestore(
+            MemoryReviewRestore {
+                record_id: record_id.to_owned(),
+                deleted_seq,
+            },
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    #[tracing::instrument(name = "client.memory_changes", skip_all)]
+    pub async fn memory_changes(&mut self) -> Result<MemoryChanges, Error> {
+        match self
+            .request(client_frame::Msg::ListMemoryChanges(ListMemoryChanges {}))
+            .await?
+        {
+            server_frame::Msg::MemoryChanges(changes) => Ok(changes),
+            other => Err(unexpected("MemoryChanges", &other)),
+        }
     }
 
     #[tracing::instrument(name = "client.jobs", skip_all)]
@@ -543,6 +571,7 @@ impl Turn<'_> {
             | server_frame::Msg::SessionHistory(_)
             | server_frame::Msg::MemoryReviewItems(_)
             | server_frame::Msg::MemoryRecords(_)
+            | server_frame::Msg::MemoryChanges(_)
             | server_frame::Msg::JobList(_)
             | server_frame::Msg::ProjectList(_)
             | server_frame::Msg::ModelList(_)
@@ -569,6 +598,7 @@ fn unexpected(wanted: &str, got: &server_frame::Msg) -> Error {
         server_frame::Msg::ToolCallEnded(_) => "ToolCallEnded",
         server_frame::Msg::MemoryReviewItems(_) => "MemoryReviewItems",
         server_frame::Msg::MemoryRecords(_) => "MemoryRecords",
+        server_frame::Msg::MemoryChanges(_) => "MemoryChanges",
         server_frame::Msg::JobList(_) => "JobList",
         server_frame::Msg::ProjectList(_) => "ProjectList",
         server_frame::Msg::ModelList(_) => "ModelList",
@@ -582,9 +612,9 @@ mod tests {
     use std::time::Duration;
 
     use arc_proto::v1::{
-        Delta, Error as WireError, MemoryReviewItems, MessageAccepted, Notification,
-        ReasoningDelta, SessionAppended, SessionList, StreamEnd, ToolCallEnded, ToolCallStarted,
-        ToolOutcome, notification,
+        Delta, Error as WireError, MemoryChange, MemoryChanges, MemoryReviewItems, MessageAccepted,
+        Notification, ReasoningDelta, SessionAppended, SessionList, Source, StreamEnd,
+        ToolCallEnded, ToolCallStarted, ToolOutcome, memory_change, memory_record, notification,
     };
     use prost_types::Timestamp;
     use tokio::net::TcpListener;
@@ -1001,6 +1031,65 @@ mod tests {
         );
         assert!(
             matches!(&sent[1], client_frame::Msg::MemoryReviewDelete(d) if d.record_id == "m-2"),
+            "got: {:?}",
+            sent[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_changes_and_restore_use_the_new_requests_and_surface_refusals() {
+        let change = MemoryChange {
+            seq: 7,
+            at: None,
+            source: Source::Model as i32,
+            action: memory_change::Action::Saved as i32,
+            record_id: "mr-a".to_owned(),
+            superseded_id: String::new(),
+            namespace: "global".to_owned(),
+            kind: memory_record::Kind::Preference as i32,
+            title: "Terse replies".to_owned(),
+            summary: "User prefers short answers".to_owned(),
+        };
+        let (url, handle) = server(vec![
+            vec![echo(server_frame::Msg::MemoryChanges(MemoryChanges {
+                changes: vec![change.clone()],
+                revision: 7,
+            }))],
+            vec![echo(accepted(""))],
+            vec![echo(error(
+                "memory_conflict",
+                "memory record m-a is still active; only a deletion can be undone",
+            ))],
+        ])
+        .await;
+
+        let mut client = Client::connect(&url).await.expect("connect");
+        let changes = client.memory_changes().await.expect("changes");
+        assert_eq!(changes.revision, 7);
+        assert_eq!(changes.changes, vec![change]);
+
+        client.review_restore("mr-a", 3).await.expect("restore");
+        match client.review_restore("mr-a", 3).await {
+            Err(Error::Server { code, .. }) => assert_eq!(code, "memory_conflict"),
+            other => panic!("expected Error::Server, got {other:?}"),
+        }
+
+        let sent: Vec<_> = received(handle)
+            .await
+            .into_iter()
+            .map(|frame| frame.msg.expect("a message"))
+            .collect();
+        assert!(
+            matches!(&sent[0], client_frame::Msg::ListMemoryChanges(_)),
+            "got: {:?}",
+            sent[0]
+        );
+        assert!(
+            matches!(
+                &sent[1],
+                client_frame::Msg::MemoryReviewRestore(r)
+                    if r.record_id == "mr-a" && r.deleted_seq == 3
+            ),
             "got: {:?}",
             sent[1]
         );

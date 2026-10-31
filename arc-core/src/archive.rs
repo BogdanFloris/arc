@@ -7,7 +7,7 @@ use chrono::{DateTime, SecondsFormat};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::memory::kind_name;
+use crate::memory::{WriteFeedback, kind_name, normalize_fingerprint};
 use crate::projection::{
     KIND_MESSAGE, KIND_SERVER_CALL, bad_json_column, links_from_json, provenance_from_json,
 };
@@ -525,9 +525,62 @@ impl Archive {
         Ok(hits)
     }
 
+    #[tracing::instrument(
+        name = "memory.write_feedback",
+        skip_all,
+        fields(feedback = tracing::field::Empty)
+    )]
+    pub(crate) fn memory_write_feedback(
+        &self,
+        namespace: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<WriteFeedback, Error> {
+        let wanted = fingerprint(namespace, title, summary);
+        let conn = self.lock();
+
+        let mut active = conn.prepare(
+            "SELECT id, namespace, title, summary FROM memory_records WHERE status = ?1",
+        )?;
+        let rows = active.query_map([memory_record::Status::Active as i32], fingerprint_row)?;
+        for row in rows {
+            let (id, found) = row?;
+            if found == wanted {
+                tracing::Span::current().record("feedback", "active");
+                return Ok(WriteFeedback::Active(id));
+            }
+        }
+
+        let mut deleted =
+            conn.prepare("SELECT id, namespace, title, summary FROM deleted_memory")?;
+        for row in deleted.query_map([], fingerprint_row)? {
+            let (_, found) = row?;
+            if found == wanted {
+                tracing::Span::current().record("feedback", "deleted");
+                return Ok(WriteFeedback::Deleted);
+            }
+        }
+
+        tracing::Span::current().record("feedback", "none");
+        Ok(WriteFeedback::None)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn fingerprint(namespace: &str, title: &str, summary: &str) -> String {
+    [namespace, title, summary]
+        .map(normalize_fingerprint)
+        .join("\u{0}")
+}
+
+fn fingerprint_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
+    let namespace: String = row.get(1)?;
+    let title: String = row.get(2)?;
+    let summary: String = row.get(3)?;
+    Ok((row.get(0)?, fingerprint(&namespace, &title, &summary)))
 }
 
 // shared by the FTS and LIKE paths: an as_of'd row is held if it was
@@ -935,6 +988,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{Archive, Error, SearchOptions, SearchOrder};
+    use crate::memory::WriteFeedback;
     use crate::testkit;
 
     const T0: i64 = 1_700_000_000_000_000;
@@ -1836,6 +1890,118 @@ mod tests {
         assert_eq!(
             reply.provenance[0].ts.as_deref(),
             Some("2023-11-14T22:13:20Z")
+        );
+    }
+
+    fn removed(id: &str) -> memory_event::Event {
+        memory_event::Event::RecordDeleted(MemoryRecordDeleted { id: id.to_owned() })
+    }
+
+    #[test]
+    fn write_feedback_names_an_active_record_by_fingerprint() {
+        let (_dir, archive) = memory_archive_over(vec![written(record(
+            "mr-active",
+            "global",
+            "Gruvbox",
+            "the palette everywhere",
+            "User prefers gruvbox.",
+        ))]);
+
+        let feedback = archive
+            .memory_write_feedback("global", "gruvbox", "the  PALETTE\n everywhere ")
+            .expect("feedback");
+
+        assert_eq!(
+            feedback,
+            WriteFeedback::Active("mr-active".to_owned()),
+            "case and whitespace do not change the fingerprint"
+        );
+    }
+
+    #[test]
+    fn write_feedback_matches_scoped_fingerprints_only() {
+        let (_dir, archive) = memory_archive_over(vec![written(record(
+            "mr-arc",
+            "arc",
+            "Gruvbox",
+            "the palette",
+            "User prefers gruvbox.",
+        ))]);
+
+        assert_eq!(
+            archive
+                .memory_write_feedback("arc", "Gruvbox", "the palette")
+                .expect("feedback"),
+            WriteFeedback::Active("mr-arc".to_owned())
+        );
+        assert_eq!(
+            archive
+                .memory_write_feedback("global", "Gruvbox", "the palette")
+                .expect("feedback"),
+            WriteFeedback::None,
+            "a save in another namespace is not a collision"
+        );
+        assert_eq!(
+            archive
+                .memory_write_feedback("arc", "Gruvbox", "the other palette")
+                .expect("feedback"),
+            WriteFeedback::None
+        );
+    }
+
+    #[test]
+    fn write_feedback_reports_a_deletion_without_its_body() {
+        let (_dir, archive) = memory_archive_over(vec![
+            written(record(
+                "mr-gone",
+                "global",
+                "Gruvbox",
+                "the palette",
+                "User prefers gruvbox.",
+            )),
+            removed("mr-gone"),
+        ]);
+
+        assert_eq!(
+            archive
+                .memory_write_feedback("global", "Gruvbox", "the palette")
+                .expect("feedback"),
+            WriteFeedback::Deleted
+        );
+    }
+
+    #[test]
+    fn write_feedback_prefers_the_active_record_over_its_deletion() {
+        let (_dir, archive) = memory_archive_over_each(vec![
+            (
+                written(record(
+                    "mr-a",
+                    "global",
+                    "Gruvbox",
+                    "the palette",
+                    "User prefers gruvbox.",
+                )),
+                T0,
+            ),
+            (removed("mr-a"), T0 + 1),
+            (
+                written(record(
+                    "mr-b",
+                    "global",
+                    "Gruvbox",
+                    "the palette",
+                    "User prefers gruvbox.",
+                )),
+                T0 + 2,
+            ),
+        ]);
+
+        assert_eq!(
+            archive
+                .memory_write_feedback("global", "Gruvbox", "the palette")
+                .expect("feedback"),
+            WriteFeedback::Active("mr-b".to_owned()),
+            "the active record answers first; no fact comes back"
         );
     }
 }
