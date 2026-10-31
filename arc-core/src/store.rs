@@ -9,7 +9,9 @@ use prost_types::Timestamp;
 use tracing::info;
 
 use crate::log::{self, Log, LogReader};
-use crate::projection::{self, MemoryIndexEntry, MessageRow, Projection};
+use crate::projection::{
+    self, ConsolidationRow, DeletedMemoryEntry, MemoryIndexEntry, MessageRow, Projection,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,9 +34,11 @@ pub struct Store {
 
 pub struct SessionSnapshot {
     pub session_id: String,
-    pub rows: Vec<MessageRow>,
+    pub rows: Vec<ConsolidationRow>,
     pub latest_seq: u64,
     pub memory_index: Vec<MemoryIndexEntry>,
+    pub deleted_memory: Vec<DeletedMemoryEntry>,
+    pub memory_revision: Option<u64>,
     pub role: i32,
     pub source: i32,
 }
@@ -97,7 +101,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        let rows = self.projection.messages(&first.session_id)?;
+        let rows = self.projection.consolidation_rows(&first.session_id)?;
         let memory_index = self.projection.memory_index()?;
         let role = self
             .projection
@@ -112,6 +116,8 @@ impl Store {
             rows,
             latest_seq: first.latest_seq,
             memory_index,
+            deleted_memory: self.projection.deleted_memory()?,
+            memory_revision: self.projection.memory_revision()?,
             role,
             source,
         }))
@@ -127,8 +133,8 @@ impl Store {
         let Some(latest_seq) = self.projection.latest_seq(session_id)? else {
             return Ok(None);
         };
-        let rows = self.projection.messages(session_id)?;
-        if !matches!(rows.iter().rev().find(|row| !matches!(row, MessageRow::ServerCall { .. })), Some(MessageRow::Message { role, partial: false, .. })
+        let rows = self.projection.consolidation_rows(session_id)?;
+        if !matches!(rows.iter().rev().find(|entry| !matches!(entry.row, MessageRow::ServerCall { .. })), Some(ConsolidationRow { row: MessageRow::Message { role, partial: false, .. }, .. })
             if *role == arc_proto::v1::Role::Assistant as i32)
         {
             return Ok(None);
@@ -138,6 +144,8 @@ impl Store {
             rows,
             latest_seq,
             memory_index: Vec::new(),
+            deleted_memory: Vec::new(),
+            memory_revision: self.projection.memory_revision()?,
             role: self
                 .projection
                 .session_role(session_id)?
@@ -162,6 +170,16 @@ impl Store {
                 snapshot_seq = snapshot.latest_seq,
                 latest_seq = latest,
                 "session grew during consolidation; discarding the pass"
+            );
+            return Ok(false);
+        }
+        let revision = self.projection.memory_revision()?;
+        if revision != snapshot.memory_revision {
+            info!(
+                session_id = %snapshot.session_id,
+                snapshot_revision = ?snapshot.memory_revision,
+                memory_revision = ?revision,
+                "memory changed during consolidation; discarding the pass"
             );
             return Ok(false);
         }

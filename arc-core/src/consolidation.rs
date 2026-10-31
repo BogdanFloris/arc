@@ -734,6 +734,152 @@ mod tests {
         assert_eq!(due[0].latest_seq, 6, "coverage will span the new turn");
     }
 
+    struct DeletesDuringExtraction<'a>(&'a Engine);
+
+    impl Extractor for DeletesDuringExtraction<'_> {
+        async fn extract(
+            &self,
+            snapshot: &SessionSnapshot,
+        ) -> Result<Vec<memory_event::Event>, ExtractError> {
+            assert!(
+                snapshot
+                    .memory_index
+                    .iter()
+                    .any(|record| record.id == "mr-removed")
+            );
+            self.0
+                .review_delete("mr-removed")
+                .expect("delete during extraction");
+            Ok(vec![created_record("mr-stale")])
+        }
+    }
+
+    struct ChecksDeletionFeedback;
+
+    impl Extractor for ChecksDeletionFeedback {
+        async fn extract(
+            &self,
+            snapshot: &SessionSnapshot,
+        ) -> Result<Vec<memory_event::Event>, ExtractError> {
+            assert!(
+                snapshot
+                    .memory_index
+                    .iter()
+                    .all(|record| record.id != "mr-removed")
+            );
+            let deleted = snapshot
+                .deleted_memory
+                .iter()
+                .find(|record| record.id == "mr-removed")
+                .expect("the next snapshot carries deletion feedback");
+            assert_eq!(deleted.namespace, "global");
+            assert_eq!(deleted.title, "extracted");
+            assert_eq!(deleted.summary, "an extracted fact");
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_during_extraction_discards_the_pass_and_retries_with_feedback() {
+        let provider = ScriptedProvider::scripted(Vec::new());
+        let dir = TempDir::new().expect("temp dir");
+        let (engine, _run) = engine(&provider, &dir);
+        seed_session(&engine, "s-feedback", SessionRole::Chat, Source::User);
+        engine
+            .with_store_mut(|store| {
+                store.append(
+                    Source::Model,
+                    Some(crate::store::now_ts()),
+                    event::Payload::Memory(arc_proto::v1::MemoryEvent {
+                        event: Some(created_record("mr-removed")),
+                    }),
+                )
+            })
+            .expect("seed memory");
+
+        let outcome = run_pass(
+            &engine,
+            &DeletesDuringExtraction(&engine),
+            ALL_IDLE,
+            "feedback-test",
+            &HashSet::new(),
+        )
+        .await
+        .expect("raced pass");
+        assert_eq!(
+            outcome,
+            Outcome::Raced {
+                session_id: "s-feedback".to_owned(),
+            }
+        );
+        engine.with_store(|store| {
+            assert!(
+                store
+                    .projection()
+                    .memory_record("mr-stale")
+                    .expect("memory")
+                    .is_none()
+            );
+        });
+        let events = replay_events(dir.path());
+        assert!(!events.iter().any(|event| matches!(
+            &event.payload,
+            Some(event::Payload::Session(SessionEvent {
+                event: Some(session_event::Event::SessionConsolidated(marker)),
+            })) if marker.session_id == "s-feedback"
+        )));
+
+        let outcome = run_pass(
+            &engine,
+            &ChecksDeletionFeedback,
+            ALL_IDLE,
+            "feedback-test",
+            &HashSet::new(),
+        )
+        .await
+        .expect("retry");
+        assert!(matches!(
+            outcome,
+            Outcome::Consolidated { session_id, records: 0, .. } if session_id == "s-feedback"
+        ));
+    }
+
+    #[tokio::test]
+    async fn unrelated_session_activity_does_not_invalidate_an_extraction_snapshot() {
+        let provider = ScriptedProvider::scripted(Vec::new());
+        let dir = TempDir::new().expect("temp dir");
+        let (engine, _run) = engine(&provider, &dir);
+        seed_session(&engine, "s-selected", SessionRole::Chat, Source::User);
+        let snapshot = engine
+            .with_store(|store| store.snapshot_for_consolidation(ALL_IDLE, &HashSet::new()))
+            .expect("snapshot")
+            .expect("due session");
+        seed_session(&engine, "s-other", SessionRole::Chat, Source::User);
+
+        let committed = engine
+            .with_store_mut(|store| {
+                store.commit_consolidation(
+                    &snapshot,
+                    vec![created_record("mr-current")],
+                    "feedback-test",
+                )
+            })
+            .expect("commit");
+        assert!(committed);
+        engine.with_store(|store| {
+            assert!(
+                store
+                    .projection()
+                    .memory_record("mr-current")
+                    .expect("memory")
+                    .is_some()
+            );
+            let due = store.due_for_consolidation(ALL_IDLE).expect("due");
+            assert!(due.iter().any(|session| session.session_id == "s-other"));
+            assert!(due.iter().all(|session| session.session_id != "s-selected"));
+        });
+    }
+
     #[tokio::test]
     async fn extracted_records_land_as_system_before_the_marker() {
         let provider = ScriptedProvider::scripted(vec![done_reply("hello")]);

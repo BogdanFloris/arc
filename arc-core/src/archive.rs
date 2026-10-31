@@ -1739,6 +1739,13 @@ mod tests {
             hits.is_empty(),
             "a purged record is gone from history too, even under as_of"
         );
+        assert!(
+            archive
+                .memory_search("purged", None, None)
+                .expect("current search")
+                .is_empty(),
+            "deletion feedback must not reappear in current memory search"
+        );
     }
 
     #[test]
