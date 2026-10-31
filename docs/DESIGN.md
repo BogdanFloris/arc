@@ -374,6 +374,16 @@ ARC is in Phase 4. Text web/mobile access is deployed; backup/restore and instal
 
 Decide when evidence or the relevant phase requires it:
 
+### Potential durable tasks
+
+A task could represent an intended outcome that survives conversations. Jobs would remain execution attempts; session checkpoints would remain temporary working context. This is a candidate for later work, not an approved subsystem or a Phase 4 requirement.
+
+The narrow first version would use additive task events and a SQLite projection. Its fields would be title, status, optional project, notes, and links to originating sessions and jobs. Five tools would suffice: `task_create`, `task_list`, `task_read`, `task_update`, and `task_complete`. Only explicit tool calls would change tasks; the archivist would not infer them, and finishing a job would not complete one. Open tasks would stay out of automatic prompt context. Initial use would be conversational, without dedicated client UI.
+
+Defer priorities, dependencies, recurrence, scheduling, reminders, and automatic task resumption. Keep this a personal work tracker, not the generic durable-task framework rejected by the [Pi Durable notes](prior-art-pi.md). If later evidence justifies the feature, amend the event, projection, tool, tracing, and client contracts before implementation.
+
+### Other questions
+
 The [Pi Durable notes](prior-art-pi.md) rank candidate improvements; they do not change current contracts.
 
 - Consolidation timing: keep configurable idle timeout until traces justify close-triggered or continuous extraction.
