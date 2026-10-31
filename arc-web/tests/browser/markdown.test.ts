@@ -106,6 +106,11 @@ async function setup(page: Page, content: string) {
   };
 }
 
+// Chromium drops arrows in the focus frame.
+async function nextFrame(page: Page) {
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
 for (const width of [320, 1100]) {
   test(`Markdown has TUI colours and contained code/tables at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
@@ -151,10 +156,12 @@ for (const width of [320, 1100]) {
     });
     const code = body.locator('pre').first();
     await code.focus();
+    await nextFrame(page);
     await page.keyboard.press('ArrowRight');
     await expect.poll(() => code.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
     const table = body.getByRole('region', { name: 'Table', exact: true });
     await table.focus();
+    await nextFrame(page);
     await page.keyboard.press('ArrowRight');
     await expect.poll(() => table.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
   });
