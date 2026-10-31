@@ -85,6 +85,42 @@ message MemoryRecords {
   repeated MemoryRecord records = 1;
 }
 
+message ListMemoryChanges {}
+
+message MemoryChange {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_SAVED = 1;
+    ACTION_UPDATED = 2;
+    ACTION_REMOVED = 3;
+    ACTION_RESTORED = 4;
+  }
+  uint64 seq = 1;
+  google.protobuf.Timestamp at = 2;
+  Source source = 3;
+  Action action = 4;
+  string record_id = 5;
+  // Set on UPDATED changes produced by a supersede.
+  string superseded_id = 6;
+  string namespace = 7;
+  MemoryRecord.Kind kind = 8;
+  string title = 9;
+  string summary = 10;
+}
+
+// Newest twenty changes and revision from one snapshot.
+message MemoryChanges {
+  repeated MemoryChange changes = 1;
+  uint64 revision = 2;
+}
+
+// Recreates the logged record; MessageAccepted confirms a durable append.
+message MemoryReviewRestore {
+  string record_id = 1;
+  // REMOVED sequence; stale, zero, or repeated requests append nothing.
+  uint64 deleted_seq = 2;
+}
+
 message MemoryReviewAccept {
   string record_id = 1;
 }
@@ -117,6 +153,8 @@ message ClientFrame {
     FetchStatus fetch_status = 29;
     ListMemoryRecords list_memory_records = 30;
     SetSessionThinking set_session_thinking = 31;
+    ListMemoryChanges list_memory_changes = 32;
+    MemoryReviewRestore memory_review_restore = 33;
   }
 }
 
@@ -438,5 +476,6 @@ message ServerFrame {
     ModelList model_list = 23;
     SessionStatus session_status = 24;
     MemoryRecords memory_records = 25;
+    MemoryChanges memory_changes = 26;
   }
 }

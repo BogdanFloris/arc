@@ -487,6 +487,53 @@ fn empty_bytes_decode_to_defaults() {
 }
 
 #[test]
+fn memory_change_reads_and_restore_requests_round_trip() {
+    use arc_proto::v1::{
+        ListMemoryChanges, MemoryChange, MemoryChanges, MemoryReviewRestore, memory_change,
+    };
+
+    round_trip(&ClientFrame {
+        request_id: 32,
+        msg: Some(client_frame::Msg::ListMemoryChanges(ListMemoryChanges {})),
+    });
+    round_trip(&ClientFrame {
+        request_id: 33,
+        msg: Some(client_frame::Msg::MemoryReviewRestore(
+            MemoryReviewRestore {
+                record_id: "mr-1".to_owned(),
+                deleted_seq: 90,
+            },
+        )),
+    });
+    for action in [
+        memory_change::Action::Saved,
+        memory_change::Action::Updated,
+        memory_change::Action::Removed,
+        memory_change::Action::Restored,
+    ] {
+        round_trip(&ServerFrame {
+            request_id: 26,
+            msg: Some(server_frame::Msg::MemoryChanges(MemoryChanges {
+                revision: 91,
+                changes: vec![MemoryChange {
+                    seq: 91,
+                    at: Some(ts()),
+                    source: Source::Model as i32,
+                    action: action as i32,
+                    record_id: "mr-1".to_owned(),
+                    superseded_id: "mr-0".to_owned(),
+                    namespace: "global".to_owned(),
+                    kind: memory_record::Kind::Preference as i32,
+                    title: "Reply style".to_owned(),
+                    summary: "Mira prefers short replies.".to_owned(),
+                }],
+            })),
+        });
+    }
+    round_trip(&MemoryChange::default());
+}
+
+#[test]
 fn a_session_created_from_before_role_project_and_budget_still_decodes() {
     let before = [
         0x0a, 0x04, 0x73, 0x2d, 0x30, 0x31, 0x12, 0x0b, 0x66, 0x69, 0x72, 0x73, 0x74, 0x20, 0x6c,
