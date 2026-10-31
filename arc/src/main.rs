@@ -11,6 +11,7 @@
 
 mod app;
 mod markdown;
+mod memory_browser;
 mod net;
 mod syntax;
 mod theme;

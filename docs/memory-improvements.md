@@ -232,10 +232,22 @@ Treat browsing as a way to inspect what ARC believes and why, not just a queue
 for accepting or deleting records. The TUI needs a real drill-down path, not
 only a larger version of the current popup.
 
-The current TUI shares a popup between `:memory` and `:review`. It caps detail
-height and stops drawing the body when that space is exhausted
-(`arc/src/ui.rs:1175–1286`). A preview cap is reasonable; making the remainder
-unreachable is not.
+The capture-and-visibility slice added full-record drill-down, including the
+body and provenance. Its browse layout still shared a flat popup
+with `:review`. A preview cap is reasonable when the full record is reachable;
+current memory should not otherwise feel like a review queue.
+
+The TUI browser now groups existing namespaces in a shallow, collapsible tree,
+with title-first records and a selected-record pane on wide terminals. Search
+crosses branches and shows record paths. Narrow terminals retain full-record
+drill-down. Current, Changes, and Review remain separate views; the existing
+commands open them directly. This does not introduce the deeper namespace
+hierarchy, move records, or change automatic context.
+
+`m` opens Current. `1`/`2`/`3` select Current/Changes/Review; Tab cycles through
+them without changing the pane's frame, tab row, or footer position. `/` edits the
+cross-branch filter and `c` clears it. Removal remains confirmed with `dd`;
+opening a record still exposes the complete body and provenance.
 
 Proposed interaction:
 

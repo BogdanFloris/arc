@@ -65,6 +65,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match &app.overlay {
         Overlay::Picker(picker) => draw_picker(frame, frame.area(), app, picker),
         Overlay::Review(review) => draw_review(frame, frame.area(), review),
+        Overlay::Memory => draw_memory_browser(frame, frame.area(), &app.memory_browser),
         Overlay::MemoryChanges(history) => draw_memory_changes(frame, frame.area(), app, history),
         Overlay::Record(view) => draw_record(frame, frame.area(), app, view),
         Overlay::Jobs(jobs) => draw_jobs(frame, frame.area(), jobs),
@@ -1179,26 +1180,232 @@ fn disposition_tag(session: &arc_proto::v1::SessionInfo) -> Option<char> {
     })
 }
 
+fn memory_tabs(current: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (index, label) in ["1 Current", "2 Changes", "3 Review"].iter().enumerate() {
+        spans.push(Span::styled(
+            format!("  {label}  "),
+            if current == index {
+                theme::ACCENT
+            } else {
+                theme::DIM
+            },
+        ));
+    }
+    Line::from(spans)
+}
+
+fn memory_frame(frame: &mut Frame, full: Rect) -> Rect {
+    popup(frame, full, 128, full.height.saturating_sub(4), "memory")
+}
+
+fn draw_memory_browser(frame: &mut Frame, full: Rect, browser: &crate::memory_browser::Browser) {
+    use crate::memory_browser::Row;
+
+    let area = memory_frame(frame, full);
+    let [tabs, search, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(memory_tabs(0)), tabs);
+    let status = if browser.refreshing {
+        " · refreshing"
+    } else {
+        ""
+    };
+    let filter = format!("  / {}{status}", browser.query);
+    let search_line = if let Some(error) = browser.error.as_ref().filter(|_| !browser.editing) {
+        Line::styled(format!("  {error}"), theme::ERROR)
+    } else {
+        Line::styled(filter, theme::DIM)
+    };
+    frame.render_widget(Paragraph::new(search_line), search);
+    if browser.editing {
+        let cursor = textwrap::core::display_width(&format!("  / {}", browser.query));
+        frame.set_cursor_position((
+            search.x
+                + u16::try_from(cursor)
+                    .unwrap_or(u16::MAX)
+                    .min(search.width.saturating_sub(1)),
+            search.y,
+        ));
+    }
+    let wide = area.width >= 88;
+    let (tree, detail) = if wide {
+        let [tree, detail] =
+            Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+                .areas(body);
+        (tree, Some(detail))
+    } else {
+        (body, None)
+    };
+    let rows = browser.rows();
+    let visible = usize::from(tree.height);
+    let start = browser.selected.saturating_sub(visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    if rows.is_empty() {
+        let text = if !browser.loaded {
+            "loading"
+        } else if browser.query.is_empty() {
+            "no memories"
+        } else {
+            "no matches"
+        };
+        lines.push(Line::styled(format!("  {text}"), theme::DIM));
+    }
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let selected = index == browser.selected;
+        let prefix = if selected { " > " } else { "   " };
+        let label = match row {
+            Row::Namespace(namespace) => {
+                let marker = if browser.expanded.contains(namespace) {
+                    "▾"
+                } else {
+                    "▸"
+                };
+                let count = browser
+                    .items
+                    .iter()
+                    .filter(|item| item.namespace == *namespace)
+                    .count();
+                format!("{marker} {namespace} ({count})")
+            }
+            Row::Record(id) => {
+                let item = browser
+                    .items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .expect("visible record");
+                if browser.query.is_empty() {
+                    format!("  {}", item.title)
+                } else {
+                    format!("{}/{}", item.namespace, item.title)
+                }
+            }
+        };
+        lines.push(Line::styled(
+            format!(
+                "{prefix}{}",
+                elide(&label, usize::from(tree.width).saturating_sub(4))
+            ),
+            if selected {
+                theme::ACCENT
+            } else {
+                theme::PLAIN
+            },
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), tree);
+    if let Some(detail) = detail {
+        let block = Panel::default()
+            .borders(Borders::LEFT)
+            .border_style(theme::DIM);
+        let inner = block.inner(detail);
+        frame.render_widget(block, detail);
+        let inner = Rect {
+            x: inner.x + 2.min(inner.width),
+            width: inner.width.saturating_sub(2),
+            ..inner
+        };
+        let mut lines = Vec::new();
+        if let Some(error) = &browser.error {
+            push_wrapped(&mut lines, error, usize::from(inner.width), theme::ERROR);
+        } else if browser.refreshing {
+            lines.push(Line::styled("reading active records", theme::DIM));
+        } else if let Some(item) = browser.selected_record() {
+            push_wrapped(
+                &mut lines,
+                &item.title,
+                usize::from(inner.width),
+                theme::ACCENT,
+            );
+            lines.push(Line::styled(
+                format!(
+                    "{} · {}",
+                    item.namespace,
+                    arc_core::memory::kind_name(item.kind)
+                ),
+                theme::DIM,
+            ));
+            lines.push(Line::default());
+            push_wrapped(
+                &mut lines,
+                &item.summary,
+                usize::from(inner.width),
+                theme::PLAIN,
+            );
+            lines.push(Line::default());
+            push_wrapped(
+                &mut lines,
+                &item.body,
+                usize::from(inner.width),
+                theme::PLAIN,
+            );
+        } else if let Some(Row::Namespace(namespace)) = browser.selected_row() {
+            lines.push(Line::styled(namespace, theme::ACCENT));
+            lines.push(Line::styled(
+                "Enter expands or collapses this namespace",
+                theme::DIM,
+            ));
+        }
+        let show_open =
+            browser.selected_record().is_some() && !browser.refreshing && browser.error.is_none();
+        let visible = usize::from(inner.height).saturating_sub(if show_open { 2 } else { 0 });
+        let truncated = lines.len() > visible;
+        lines.truncate(visible);
+        if show_open {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                if truncated {
+                    "Preview · Enter opens the full record"
+                } else {
+                    "Enter opens full record and provenance"
+                },
+                theme::DIM,
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+    let hint = if browser.editing {
+        "  type to search · Enter/Esc done"
+    } else if browser.pending_delete {
+        "  d confirms removal · any other key cancels"
+    } else if browser.removing.is_some() {
+        "  removing · r refresh · q close"
+    } else if !wide {
+        "  hjkl · enter open · / search · c clear · q close"
+    } else {
+        "  hjkl move · enter open · / search · c clear · dd remove · r refresh · q close"
+    };
+    frame.render_widget(Paragraph::new(hint).style(theme::DIM), footer);
+}
+
 fn draw_review(frame: &mut Frame, full: Rect, review: &crate::app::Review) {
-    let rows = review.items.len().max(1);
-    let inner_width = 72.min(full.width.saturating_sub(4)).saturating_sub(2);
+    let area = memory_frame(frame, full);
+    let inner_width = area.width;
     let detail = review
         .items
         .iter()
         .map(|entry| detail_height(entry, inner_width))
         .max()
         .unwrap_or(0)
-        .min(REVIEW_DETAIL_CAP);
-    let area = popup(
-        frame,
-        full,
-        72,
-        u16::try_from(rows + detail + 2).unwrap_or(u16::MAX),
-        if review.all { "memory" } else { "review" },
-    );
+        .min(REVIEW_DETAIL_CAP)
+        .min(usize::from(area.height.saturating_sub(5)));
     let width = area.width;
 
     let mut lines = Vec::new();
+    lines.push(memory_tabs(if review.all { 0 } else { 2 }));
+    lines.push(Line::styled(
+        if review.all {
+            "   Active memories"
+        } else {
+            "   Pending review"
+        },
+        theme::DIM,
+    ));
     if review.items.is_empty() {
         let word = if review.loaded {
             if review.all {
@@ -1210,13 +1417,16 @@ fn draw_review(frame: &mut Frame, full: Rect, review: &crate::app::Review) {
             "loading"
         };
         lines.push(Line::styled(format!("   {word}"), theme::DIM));
+        while lines.len() < usize::from(area.height.saturating_sub(2)) {
+            lines.push(Line::default());
+        }
         lines.push(review_rule(width));
-        lines.push(review_footer(review));
+        lines.push(review_footer(review, width));
         frame.render_widget(Paragraph::new(lines), area);
         return;
     }
 
-    let visible = (area.height as usize).saturating_sub(detail + 2);
+    let visible = (area.height as usize).saturating_sub(detail + 4);
     let start = review.selected.saturating_sub(visible.saturating_sub(1));
     let room = (width as usize).saturating_sub(ID_WIDTH + 5);
     let end = review.items.len().min(start + visible);
@@ -1235,6 +1445,9 @@ fn draw_review(frame: &mut Frame, full: Rect, review: &crate::app::Review) {
                 theme::DIM,
             ),
         ]));
+    }
+    while lines.len() < visible + 2 {
+        lines.push(Line::default());
     }
     if let Some(entry) = review.items.get(review.selected) {
         let mut room_left = detail;
@@ -1269,7 +1482,7 @@ fn draw_review(frame: &mut Frame, full: Rect, review: &crate::app::Review) {
         }
     }
     lines.push(review_rule(width));
-    lines.push(review_footer(review));
+    lines.push(review_footer(review, width));
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -1277,12 +1490,17 @@ fn review_rule(width: u16) -> Line<'static> {
     Line::styled("─".repeat(width as usize), theme::DIM)
 }
 
-fn review_footer(review: &crate::app::Review) -> Line<'static> {
+fn review_footer(review: &crate::app::Review, width: u16) -> Line<'static> {
     if review.pending_delete {
         Line::styled("   dd deletes the selected record", theme::ERROR)
     } else if review.all {
         Line::styled(
             "   enter open · dd delete · r refresh · q close",
+            theme::DIM,
+        )
+    } else if width < 65 {
+        Line::styled(
+            "   a accept · enter open · dd delete · f fix · q close",
             theme::DIM,
         )
     } else {
@@ -1309,16 +1527,11 @@ fn draw_memory_changes(
     app: &App,
     history: &crate::app::MemoryHistory,
 ) {
-    let rows = app.memory_changes.len().max(1);
-    let area = popup(
-        frame,
-        full,
-        96,
-        u16::try_from(rows + 2).unwrap_or(u16::MAX),
-        "memory changes",
-    );
+    let area = memory_frame(frame, full);
     let width = area.width;
     let mut lines = Vec::new();
+    lines.push(memory_tabs(1));
+    lines.push(Line::styled("   Recent changes · newest first", theme::DIM));
     if app.memory_changes.is_empty() {
         let word = if history.loaded {
             "no memory changes"
@@ -1326,12 +1539,15 @@ fn draw_memory_changes(
             "loading"
         };
         lines.push(Line::styled(format!("   {word}"), theme::DIM));
+        while lines.len() < usize::from(area.height.saturating_sub(2)) {
+            lines.push(Line::default());
+        }
         lines.push(review_rule(width));
         lines.push(Line::styled("   r refresh · q close", theme::DIM));
         frame.render_widget(Paragraph::new(lines), area);
         return;
     }
-    let visible = (area.height as usize).saturating_sub(2);
+    let visible = (area.height as usize).saturating_sub(4);
     let start = history.selected.saturating_sub(visible.saturating_sub(1));
     let room = (width as usize).saturating_sub(ID_WIDTH + 5);
     let end = app.memory_changes.len().min(start + visible);
@@ -1350,6 +1566,9 @@ fn draw_memory_changes(
                 theme::DIM,
             ),
         ]));
+    }
+    while lines.len() < usize::from(area.height.saturating_sub(2)) {
+        lines.push(Line::default());
     }
     lines.push(review_rule(width));
     lines.push(Line::styled(
@@ -1676,7 +1895,7 @@ const HELP: &[(&str, &[&str])] = &[
         &[
             ":q :q! :qa :quit  quit",
             ":review           open the review pane",
-            ":memory           browse all active memories",
+            ":memory           browse the active-memory tree",
             ":jobs             open the jobs pane",
             ":model            open the session model picker",
             ":model-default    change a role's default model",
@@ -2812,6 +3031,241 @@ mod tests {
         }
     }
 
+    fn memory_tree() -> App {
+        let mut app = conversation();
+        typed(&mut app, ":memory");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(crate::app::NetEvent::MemoryItems(vec![
+            crate::app::ReviewEntry {
+                id: "mr-reply".to_owned(),
+                namespace: "global".to_owned(),
+                kind: arc_proto::v1::memory_record::Kind::Preference as i32,
+                title: "Reply style".to_owned(),
+                summary: "Short and plain.".to_owned(),
+                body: "Use plain English and lead with the answer.".to_owned(),
+                supersedes: Vec::new(),
+            },
+            crate::app::ReviewEntry {
+                id: "mr-tools".to_owned(),
+                namespace: "arc".to_owned(),
+                kind: arc_proto::v1::memory_record::Kind::Fact as i32,
+                title: "Conversation controls".to_owned(),
+                summary: "Tools are available.".to_owned(),
+                body: "Another namespace's record.".to_owned(),
+                supersedes: Vec::new(),
+            },
+        ]));
+        app
+    }
+
+    #[test]
+    fn wide_memory_browser_shows_titles_tree_counts_and_record_preview() {
+        let mut app = memory_tree();
+        let text = plain_text(&rendered_at(&mut app, 120, 30));
+        println!("MEMORY TREE WIDE\n{text}");
+        assert!(text.contains("▾ global (1)"), "{text}");
+        assert!(text.contains("▸ arc (1)"), "{text}");
+        assert!(text.contains("Reply style"), "{text}");
+        assert!(text.contains("global · preference"), "{text}");
+        assert!(text.contains("Use plain English"), "{text}");
+        assert!(
+            text.contains("Enter opens full record and provenance"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 Current") && text.contains("2 Changes") && text.contains("3 Review"),
+            "{text}"
+        );
+        assert!(!text.contains("preference/global:"), "{text}");
+    }
+
+    #[test]
+    fn memory_views_keep_the_same_frame_tabs_and_footer_when_switching_or_loading_rows() {
+        fn corners(text: &str) -> Vec<(usize, usize)> {
+            text.lines()
+                .enumerate()
+                .flat_map(|(y, line)| {
+                    line.chars()
+                        .enumerate()
+                        .filter_map(move |(x, character)| (character == '+').then_some((x, y)))
+                })
+                .collect()
+        }
+        for (width, height) in [(60, 20), (120, 30), (160, 40)] {
+            let mut app = memory_tree();
+            let expected = corners(&plain_text(&rendered_at(&mut app, width, height)));
+            assert_eq!(expected.len(), 4);
+            for populated in [false, true] {
+                app.on_key(key(KeyCode::Char('1')));
+                let entries = if populated {
+                    (0..40)
+                        .map(|index| crate::app::ReviewEntry {
+                            id: format!("mr-{index}"),
+                            kind: 4,
+                            namespace: "global".to_owned(),
+                            title: format!("Record {index}"),
+                            summary: "A short summary.".to_owned(),
+                            body: "body\n".repeat(20),
+                            supersedes: Vec::new(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                app.on_net(crate::app::NetEvent::MemoryItems(entries.clone()));
+                for view in ['1', '2', '3'] {
+                    app.on_key(key(KeyCode::Char(view)));
+                    let loading = plain_text(&rendered_at(&mut app, width, height));
+                    assert_eq!(
+                        corners(&loading),
+                        expected,
+                        "loading view {view} at {width}"
+                    );
+                    match view {
+                        '1' => {
+                            app.on_net(crate::app::NetEvent::MemoryItems(entries.clone()));
+                        }
+                        '2' => {
+                            app.on_net(crate::app::NetEvent::MemoryChanges {
+                                changes: if populated {
+                                    (0..20)
+                                        .map(|index| {
+                                            memory_change(
+                                                index,
+                                                arc_proto::v1::memory_change::Action::Saved,
+                                                &format!("mr-{index}"),
+                                                &format!("Record {index}"),
+                                            )
+                                        })
+                                        .rev()
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                },
+                                revision: if populated { 20 } else { 0 },
+                            });
+                        }
+                        _ => {
+                            app.on_net(crate::app::NetEvent::ReviewItems(entries.clone()));
+                        }
+                    }
+                    let text = plain_text(&rendered_at(&mut app, width, height));
+                    assert_eq!(corners(&text), expected, "loaded view {view} at {width}");
+                    assert!(
+                        text.lines().nth(2).expect("tabs").contains("1 Current"),
+                        "{text}"
+                    );
+                    assert!(
+                        text.lines()
+                            .nth(usize::from(height - 3))
+                            .expect("footer")
+                            .contains("q close"),
+                        "view {view}: {text}"
+                    );
+                    if width == 60 && populated {
+                        println!("MEMORY VIEW {view} FIXED FRAME\n{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_memory_browser_opens_the_existing_full_record_view() {
+        let mut app = memory_tree();
+        let tree = plain_text(&rendered_at(&mut app, 60, 20));
+        println!("MEMORY TREE NARROW\n{tree}");
+        assert!(tree.contains("Reply style"), "{tree}");
+        assert!(!tree.contains("Use plain English"), "{tree}");
+        let Some(crate::app::Command::FetchRecord {
+            record_id,
+            generation,
+        }) = app.on_key(key(KeyCode::Enter))
+        else {
+            panic!("open record")
+        };
+        app.on_net(crate::app::NetEvent::RecordFetched {
+            record_id: record_id.clone(),
+            generation,
+            record: Some(record_body(&record_id, "Complete remembered detail.")),
+        });
+        let record = plain_text(&rendered_at(&mut app, 60, 20));
+        println!("MEMORY TREE DRILL-DOWN\n{record}");
+        assert!(record.contains("Complete remembered detail."), "{record}");
+        assert!(record.contains("dd remove"), "{record}");
+        app.on_key(key(KeyCode::Esc));
+        app.on_net(crate::app::NetEvent::MemoryItems(
+            app.memory_browser.items.clone(),
+        ));
+        let returned = plain_text(&rendered_at(&mut app, 60, 20));
+        assert!(returned.contains(">   Reply style"), "{returned}");
+    }
+
+    #[test]
+    fn memory_search_shows_paths_and_empty_states_without_exposing_old_previews() {
+        let mut app = memory_tree();
+        app.on_key(key(KeyCode::Char('/')));
+        typed(&mut app, "controls");
+        let text = plain_text(&rendered_at(&mut app, 100, 24));
+        println!("MEMORY SEARCH\n{text}");
+        assert!(text.contains("arc/Conversation controls"), "{text}");
+        assert!(text.contains("Another namespace's record."), "{text}");
+        typed(&mut app, " missing");
+        let empty = plain_text(&rendered_at(&mut app, 100, 24));
+        assert!(empty.contains("no matches"), "{empty}");
+        assert!(!empty.contains("Another namespace's record."), "{empty}");
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('c')));
+        app.on_net(crate::app::NetEvent::MemoryItems(Vec::new()));
+        let empty = plain_text(&rendered_at(&mut app, 60, 20));
+        assert!(empty.contains("no memories"), "{empty}");
+        app.on_net(crate::app::NetEvent::RequestFailed {
+            code: "unavailable".to_owned(),
+            msg: "Refresh failed.".to_owned(),
+        });
+        let failed = plain_text(&rendered_at(&mut app, 60, 20));
+        assert!(failed.contains("unavailable: Refresh failed."), "{failed}");
+    }
+
+    #[test]
+    fn long_memory_titles_and_bodies_wrap_in_preview_and_open_without_truncation() {
+        let mut app = memory_tree();
+        let mut items = app.memory_browser.items.clone();
+        let entry = items
+            .iter_mut()
+            .find(|item| item.id == "mr-reply")
+            .expect("fixture");
+        entry.title = "A very long title ".repeat(8);
+        entry.body = format!("{} END-OF-BODY", "identifier".repeat(150));
+        app.on_net(crate::app::NetEvent::MemoryItems(items));
+        let text = plain_text(&rendered_at(&mut app, 100, 24));
+        assert!(
+            text.contains("Preview · Enter opens the full record"),
+            "{text}"
+        );
+        let Some(crate::app::Command::FetchRecord {
+            record_id,
+            generation,
+        }) = app.on_key(key(KeyCode::Enter))
+        else {
+            panic!("open full body")
+        };
+        let body = app
+            .memory_browser
+            .selected_record()
+            .expect("selected")
+            .body
+            .clone();
+        app.on_net(crate::app::NetEvent::RecordFetched {
+            record_id: record_id.clone(),
+            generation,
+            record: Some(record_body(&record_id, &body)),
+        });
+        app.on_key(key(KeyCode::Char('G')));
+        let text = plain_text(&rendered_at(&mut app, 100, 24));
+        assert!(text.contains("END-OF-BODY"), "{text}");
+    }
+
     fn record_body(id: &str, body: &str) -> crate::app::RecordDetail {
         crate::app::RecordDetail {
             id: id.to_owned(),
@@ -2840,7 +3294,22 @@ mod tests {
                 revision,
             });
         }
-        match app.on_key(key(KeyCode::Char('m'))) {
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('m'))),
+            Some(crate::app::Command::MemoryList)
+        );
+        app.on_net(crate::app::NetEvent::MemoryItems(vec![
+            crate::app::ReviewEntry {
+                id: "mr-open".to_owned(),
+                kind: arc_proto::v1::memory_record::Kind::Preference as i32,
+                namespace: "global".to_owned(),
+                title: "reply style".to_owned(),
+                summary: "short and plain".to_owned(),
+                body: "the remembered detail".to_owned(),
+                supersedes: Vec::new(),
+            },
+        ]));
+        match app.on_key(key(KeyCode::Enter)) {
             Some(crate::app::Command::FetchRecord { generation, .. }) => generation,
             other => panic!("the notice opens a record, got {other:?}"),
         }

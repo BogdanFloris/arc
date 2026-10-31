@@ -10,6 +10,8 @@ use arc_proto::v1::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::memory_browser::Browser;
+
 pub const PAGE: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,6 +400,7 @@ pub enum Overlay {
     },
     Picker(Picker),
     Review(Review),
+    Memory,
     MemoryChanges(MemoryHistory),
     Record(RecordView),
     Jobs(Jobs),
@@ -494,6 +497,7 @@ pub struct App {
     memory_loaded: bool,
     record_seq: u64,
     pub memory_notice: Option<MemoryChange>,
+    pub memory_browser: Browser,
     launch_dir: Option<PathBuf>,
 }
 
@@ -641,6 +645,7 @@ impl App {
             memory_loaded: false,
             record_seq: 0,
             memory_notice: None,
+            memory_browser: Browser::default(),
             launch_dir: None,
         }
     }
@@ -707,6 +712,7 @@ impl App {
                 review.pending_delete = false;
                 move_row(&mut review.selected, review.items.len());
             }
+            Overlay::Memory => self.memory_browser.move_selection(up, lines),
             Overlay::MemoryChanges(history) => {
                 move_row(&mut history.selected, self.memory_changes.len());
             }
@@ -761,6 +767,24 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.on_control(key.code);
         }
+        if self.overlay == Overlay::Memory {
+            return self.on_memory_key(key.code);
+        }
+        if matches!(self.overlay, Overlay::Review(_) | Overlay::MemoryChanges(_)) {
+            match key.code {
+                KeyCode::Char('1') => return Some(self.open_memory()),
+                KeyCode::Char('2') => return Some(self.open_memory_changes()),
+                KeyCode::Char('3') => return Some(self.open_review()),
+                KeyCode::Tab => {
+                    return Some(if matches!(self.overlay, Overlay::Review(_)) {
+                        self.open_memory()
+                    } else {
+                        self.open_review()
+                    });
+                }
+                _ => {}
+            }
+        }
         if self.overlay != Overlay::None && !self.picker().is_some_and(|picker| picker.filtering) {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') if matches!(self.overlay, Overlay::Record(_)) => {
@@ -791,6 +815,7 @@ impl App {
         }
         match self.overlay {
             Overlay::Review(_) => return self.on_review_key(key.code),
+            Overlay::Memory => unreachable!("memory handles its keys before common overlays"),
             Overlay::MemoryChanges(_) => return self.on_changes_key(key.code),
             Overlay::Record(_) => return self.on_record_key(key.code),
             Overlay::Jobs(_) => return self.on_jobs_key(key.code),
@@ -1052,12 +1077,7 @@ impl App {
             KeyCode::Char('?') => self.overlay = Overlay::Help { scroll: 0 },
             KeyCode::Char('J') => return Some(self.open_jobs()),
             KeyCode::Char('Q') => return Some(self.open_review()),
-            KeyCode::Char('m') => {
-                return Some(match self.memory_notice.clone() {
-                    Some(notice) => self.open_record(&notice.record_id),
-                    None => self.open_memory_changes(),
-                });
-            }
+            KeyCode::Char('m') => return Some(self.open_memory()),
             KeyCode::Char('M') => return self.open_models(false),
             KeyCode::Char('y') if self.status != Status::Streaming => {
                 return self.yank_last_reply();
@@ -1554,15 +1574,66 @@ impl App {
     }
 
     fn open_memory(&mut self) -> Command {
-        self.overlay = Overlay::Review(Review {
-            items: Vec::new(),
-            selected: 0,
-            loaded: false,
-            pending_delete: false,
-            all: true,
-            pending: None,
-        });
+        self.memory_notice = None;
+        self.overlay = Overlay::Memory;
+        self.memory_browser.refreshing = true;
+        self.memory_browser.error = None;
         Command::MemoryList
+    }
+
+    fn on_memory_key(&mut self, code: KeyCode) -> Option<Command> {
+        if self.memory_browser.editing {
+            self.memory_browser.edit_query(code);
+            return None;
+        }
+        if code != KeyCode::Char('d') {
+            self.memory_browser.pending_delete = false;
+        }
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => self.overlay = Overlay::None,
+            KeyCode::Up | KeyCode::Char('k') => self.memory_browser.move_selection(true, 1),
+            KeyCode::Down | KeyCode::Char('j') => self.memory_browser.move_selection(false, 1),
+            KeyCode::Left | KeyCode::Char('h') => self.memory_browser.left(),
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(entry) = self.memory_browser.selected_record() {
+                    let id = entry.id.clone();
+                    return Some(self.open_record(&id));
+                }
+                self.memory_browser.right();
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = self.memory_browser.selected_record() {
+                    let id = entry.id.clone();
+                    return Some(self.open_record(&id));
+                }
+                self.memory_browser.toggle();
+            }
+            KeyCode::Char('/') => self.memory_browser.editing = true,
+            KeyCode::Char('c') => {
+                self.memory_browser.query.clear();
+                self.memory_browser.selected = 0;
+            }
+            KeyCode::Char('r' | '1') => return Some(self.open_memory()),
+            KeyCode::Char('2') | KeyCode::Tab => return Some(self.open_memory_changes()),
+            KeyCode::Char('3') => return Some(self.open_review()),
+            KeyCode::Char('d') if self.memory_browser.removing.is_none() => {
+                if let Some(entry) = self.memory_browser.selected_record() {
+                    let id = entry.id.clone();
+                    if self.memory_browser.pending_delete {
+                        self.memory_browser.pending_delete = false;
+                        self.memory_browser.removing = Some(id.clone());
+                        return Some(Command::ReviewDelete { record_id: id });
+                    }
+                    self.memory_browser.pending_delete = true;
+                }
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.memory_browser.selected = 0,
+            KeyCode::End | KeyCode::Char('G') => {
+                self.memory_browser.selected = self.memory_browser.rows().len().saturating_sub(1);
+            }
+            _ => {}
+        }
+        None
     }
 
     fn open_memory_changes(&mut self) -> Command {
@@ -1625,6 +1696,10 @@ impl App {
         if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
             if let Overlay::Record(view) = std::mem::replace(&mut self.overlay, Overlay::None) {
                 self.overlay = *view.back;
+            }
+            if self.overlay == Overlay::Memory {
+                self.memory_browser.refreshing = true;
+                return Some(Command::MemoryList);
             }
             return None;
         }
@@ -1784,6 +1859,29 @@ impl App {
         } else {
             self.refresh_memory_notice(previous);
         }
+        if self.overlay == Overlay::Memory {
+            let removed: Vec<_> = self
+                .memory_changes
+                .iter()
+                .filter(|change| change.action() == arc_proto::v1::memory_change::Action::Removed)
+                .filter(|change| {
+                    self.newest_change_for(&change.record_id)
+                        .is_some_and(|latest| latest.seq == change.seq)
+                })
+                .map(|change| change.record_id.clone())
+                .chain(
+                    self.memory_changes
+                        .iter()
+                        .filter(|change| !change.superseded_id.is_empty())
+                        .map(|change| change.superseded_id.clone()),
+                )
+                .collect();
+            for id in removed {
+                self.memory_browser.remove(&id);
+            }
+            self.memory_browser.refreshing = true;
+            return Some(Command::MemoryList);
+        }
         self.revalidate_record()
     }
 
@@ -1927,6 +2025,7 @@ impl App {
                 review.selected = review.selected.min(review.items.len().saturating_sub(1));
             }
         }
+        self.memory_browser.remove(record_id);
         forget(&mut self.overlay, record_id);
         if let Overlay::Record(view) = &mut self.overlay {
             forget(&mut view.back, record_id);
@@ -2973,6 +3072,12 @@ impl App {
                     view.pending_delete = false;
                     view.note = Some(format!("{code}: {msg}"));
                 }
+                if self.overlay == Overlay::Memory || self.memory_browser.removing.is_some() {
+                    self.memory_browser.refreshing = false;
+                    self.memory_browser.error = Some(format!("{code}: {msg}"));
+                    self.memory_browser.removing = None;
+                    self.memory_browser.pending_delete = false;
+                }
                 self.last_error = Some(code.clone());
                 self.push_block(Block::Fault { code, msg });
                 self.turn_over();
@@ -2987,6 +3092,7 @@ impl App {
                 None
             }
             NetEvent::MemoryItems(items) => {
+                self.memory_browser.refresh(items.clone());
                 if let Some(review) = self.review_mut() {
                     if review.all {
                         Self::refresh_rows(review, items);
@@ -3237,6 +3343,23 @@ impl App {
                 Some(Command::History { session_id })
             }
             NetEvent::Disconnected { reason } => {
+                let pending_removal = self.memory_browser.removing.take();
+                self.memory_browser.pending_delete = false;
+                if self.overlay == Overlay::Memory || pending_removal.is_some() {
+                    self.memory_browser.refreshing = false;
+                    self.memory_browser.error = Some(if pending_removal.is_some() {
+                        "Removal outcome unknown; refresh before trying again.".to_owned()
+                    } else {
+                        "Disconnected; refresh to read current memory.".to_owned()
+                    });
+                }
+                if let Some(view) = self.record_mut() {
+                    if pending_removal.as_deref() == Some(view.id.as_str()) {
+                        view.note = Some(
+                            "Removal outcome unknown; refresh before trying again.".to_owned(),
+                        );
+                    }
+                }
                 self.pending_model = None;
                 self.pending_thinking = None;
                 self.memory_loaded = false;
@@ -5488,6 +5611,171 @@ mod tests {
     }
 
     #[test]
+    fn memory_search_treats_navigation_characters_and_unicode_as_text() {
+        let mut app = browsing_memory(vec![entry("mr-1", "qjk 界")]);
+        app.input = "unfinished draft".to_owned();
+        app.on_key(key(KeyCode::Char('/')));
+        typed(&mut app, "qjk 界");
+        assert_eq!(app.memory_browser.query, "qjk 界");
+        assert_eq!(app.overlay, Overlay::Memory);
+        assert!(app.memory_browser.editing);
+        assert_eq!(
+            app.memory_browser.selected_record().expect("match").id,
+            "mr-1"
+        );
+        app.on_key(key(KeyCode::Esc));
+        assert!(!app.memory_browser.editing);
+        assert_eq!(app.memory_browser.query, "qjk 界");
+        assert_eq!(app.input, "unfinished draft");
+        app.on_key(key(KeyCode::Char('c')));
+        assert_eq!(app.memory_browser.query, "");
+    }
+
+    #[test]
+    fn memory_views_and_record_return_preserve_browser_and_conversation_state() {
+        let mut app = browsing_memory(vec![entry("mr-1", "one"), entry("mr-2", "two")]);
+        app.memory_browser.expanded.insert("arc".to_owned());
+        app.on_key(key(KeyCode::Char('/')));
+        typed(&mut app, "two");
+        assert_eq!(app.on_key(key(KeyCode::Enter)), None);
+        app.input = "unfinished draft".to_owned();
+        app.scroll_back = 23;
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('2'))),
+            Some(Command::MemoryChanges)
+        );
+        assert!(matches!(
+            app.on_key(key(KeyCode::Char('3'))),
+            Some(Command::ReviewList { .. })
+        ));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('1'))),
+            Some(Command::MemoryList)
+        );
+        app.on_net(NetEvent::MemoryItems(vec![
+            entry("mr-new", "new"),
+            entry("mr-2", "two"),
+        ]));
+        assert_eq!(app.memory_browser.query, "two");
+        assert!(app.memory_browser.expanded.contains("arc"));
+        let Some(Command::FetchRecord {
+            record_id,
+            generation,
+        }) = app.on_key(key(KeyCode::Enter))
+        else {
+            panic!("open the selected record")
+        };
+        assert_eq!(record_id, "mr-2");
+        app.on_net(NetEvent::RecordFetched {
+            record_id,
+            generation,
+            record: Some(detail("mr-2", "full body")),
+        });
+        app.on_key(key(KeyCode::Char('G')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('q'))),
+            Some(Command::MemoryList)
+        );
+        assert_eq!(
+            app.memory_browser
+                .selected_record()
+                .expect("same record")
+                .id,
+            "mr-2"
+        );
+        assert_eq!(app.memory_browser.query, "two");
+        assert_eq!(app.input, "unfinished draft");
+        assert_eq!(app.scroll_back, 23);
+    }
+
+    #[test]
+    fn memory_changes_invalidate_tree_records_and_request_a_fresh_listing() {
+        let mut app = browsing_memory(vec![entry("mr-1", "one"), entry("mr-2", "two")]);
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(app.memory_browser.pending_delete);
+        let command = app.on_net(NetEvent::MemoryChanges {
+            changes: vec![change(12, Action::Removed, "mr-1", "one")],
+            revision: 12,
+        });
+        assert_eq!(command, Some(Command::MemoryList));
+        assert!(
+            !app.memory_browser
+                .items
+                .iter()
+                .any(|item| item.id == "mr-1")
+        );
+        assert!(
+            !app.memory_browser.pending_delete,
+            "the confirmation named the removed record"
+        );
+        assert!(app.memory_browser.refreshing);
+        app.on_net(NetEvent::MemoryItems(vec![entry("mr-2", "two")]));
+        assert_eq!(
+            app.memory_browser.selected_record().expect("remaining").id,
+            "mr-2"
+        );
+        assert!(!app.memory_browser.refreshing);
+    }
+
+    #[test]
+    fn a_disconnect_during_browser_removal_reports_uncertainty_and_allows_manual_recovery() {
+        for detail_open in [false, true] {
+            let mut app = browsing_memory(vec![entry("mr-1", "one")]);
+            app.on_key(key(KeyCode::Char('d')));
+            assert_eq!(
+                app.on_key(key(KeyCode::Char('d'))),
+                Some(Command::ReviewDelete {
+                    record_id: "mr-1".to_owned()
+                })
+            );
+            if detail_open {
+                assert!(matches!(
+                    app.on_key(key(KeyCode::Enter)),
+                    Some(Command::FetchRecord { .. })
+                ));
+            }
+            assert_eq!(
+                app.on_net(NetEvent::Disconnected {
+                    reason: "connection lost".to_owned()
+                }),
+                None
+            );
+            assert!(app.memory_browser.removing.is_none());
+            assert!(!app.memory_browser.pending_delete);
+            assert!(
+                app.memory_browser
+                    .error
+                    .as_deref()
+                    .expect("visible outcome")
+                    .contains("Removal outcome unknown")
+            );
+            if detail_open {
+                assert!(
+                    app.record()
+                        .expect("detail")
+                        .note
+                        .as_deref()
+                        .expect("visible outcome")
+                        .contains("Removal outcome unknown")
+                );
+                assert_eq!(app.on_key(key(KeyCode::Esc)), Some(Command::MemoryList));
+            }
+            assert_eq!(
+                app.on_key(key(KeyCode::Char('r'))),
+                Some(Command::MemoryList)
+            );
+            app.on_net(NetEvent::MemoryItems(vec![entry("mr-1", "one")]));
+            app.on_key(key(KeyCode::Char('d')));
+            assert_eq!(
+                app.on_key(key(KeyCode::Char('d'))),
+                Some(Command::ReviewDelete {
+                    record_id: "mr-1".to_owned()
+                })
+            );
+        }
+    }
+
+    #[test]
     fn memory_browse_deletes_with_dd_without_changing_review_behavior() {
         let mut app = browsing_memory(vec![
             entry("mr-1", "one"),
@@ -5495,12 +5783,12 @@ mod tests {
             entry("mr-3", "three"),
         ]);
         app.on_net(NetEvent::ReviewItems(vec![entry("mr-other", "other")]));
-        assert_eq!(app.review().expect("memory").items.len(), 3);
+        assert_eq!(app.memory_browser.items.len(), 3);
+        assert!(app.review().is_none());
         assert_eq!(app.on_key(key(KeyCode::Char('a'))), None);
         assert_eq!(app.on_key(key(KeyCode::Char('f'))), None);
         assert_eq!(app.input, "");
 
-        app.on_key(key(KeyCode::Char('j')));
         app.on_key(key(KeyCode::Char('j')));
         assert_eq!(app.on_key(key(KeyCode::Char('d'))), None);
         assert_eq!(
@@ -5509,13 +5797,20 @@ mod tests {
                 record_id: "mr-3".to_owned()
             })
         );
-        assert_eq!(app.review().expect("memory").selected, 1);
-        assert_eq!(app.review().expect("memory").items.len(), 2);
+        assert_eq!(
+            app.memory_browser.items.len(),
+            3,
+            "wait for acknowledgement"
+        );
+        app.on_net(NetEvent::MemoryRemoved {
+            record_id: "mr-3".to_owned(),
+        });
+        assert_eq!(app.memory_browser.items.len(), 2);
         assert_eq!(
             app.on_key(key(KeyCode::Char('r'))),
             Some(Command::MemoryList)
         );
-        assert!(app.review().expect("memory").all);
+        assert_eq!(app.overlay, Overlay::Memory);
 
         let mut review = reviewing(vec![entry("mr-1", "one")]);
         review.on_net(NetEvent::MemoryItems(vec![entry("mr-other", "other")]));
@@ -5618,7 +5913,12 @@ mod tests {
         feed(app, vec![change(1, Action::Saved, id, "reply style")], 1);
         feed(app, vec![change(2, Action::Updated, id, "reply style")], 2);
         app.on_key(key(KeyCode::Esc));
-        app.on_key(key(KeyCode::Char('m')))
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('m'))),
+            Some(Command::MemoryList)
+        );
+        app.on_net(NetEvent::MemoryItems(vec![entry(id, "reply style")]));
+        app.on_key(key(KeyCode::Enter))
     }
 
     #[test]
@@ -5849,7 +6149,11 @@ mod tests {
             generation: 2,
             record: Some(detail("mr-a", "reopened by a late answer")),
         });
-        assert_eq!(app.overlay, Overlay::None, "a closed view stays closed");
+        assert_eq!(
+            app.overlay,
+            Overlay::Memory,
+            "a late answer cannot replace the browser"
+        );
     }
 
     #[test]
@@ -5896,12 +6200,13 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_removal_puts_the_row_back_where_it_was() {
+    fn a_refused_removal_keeps_the_browser_row_and_selection() {
         let mut app = browsing_memory(vec![
             entry("mr-1", "one"),
             entry("mr-2", "two"),
             entry("mr-3", "three"),
         ]);
+        app.on_key(key(KeyCode::Char('j')));
         app.on_key(key(KeyCode::Char('j')));
         app.on_key(key(KeyCode::Char('d')));
         assert_eq!(
@@ -5910,24 +6215,25 @@ mod tests {
                 record_id: "mr-2".to_owned()
             })
         );
-        assert_eq!(app.review().expect("open").items.len(), 2);
+        assert_eq!(app.memory_browser.items.len(), 3);
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('d'))),
+            None,
+            "no duplicate removal"
+        );
 
         app.on_net(NetEvent::RequestFailed {
             code: "unknown_record".to_owned(),
             msg: "no memory record mr-2 to review".to_owned(),
         });
 
-        let review = app.review().expect("still open");
+        assert_eq!(app.memory_browser.items.len(), 3);
         assert_eq!(
-            review.items,
-            [
-                entry("mr-1", "one"),
-                entry("mr-2", "two"),
-                entry("mr-3", "three")
-            ],
-            "a refusal restores the row in place"
+            app.memory_browser.selected_record().expect("selected").id,
+            "mr-2"
         );
-        assert_eq!(review.selected, 1, "on the row that failed");
+        assert!(app.memory_browser.removing.is_none());
+        assert!(app.memory_browser.error.is_some());
     }
 
     #[test]
@@ -5948,34 +6254,35 @@ mod tests {
             generation: 1,
             record: Some(detail("mr-2", "the body")),
         });
-        app.on_key(key(KeyCode::Esc));
-
-        let review = app.review().expect("the list came back");
-        assert_eq!(review.selected, 1, "the same row is still selected");
-        assert_eq!(review.items.len(), 2);
+        assert_eq!(app.on_key(key(KeyCode::Esc)), Some(Command::MemoryList));
+        assert_eq!(app.overlay, Overlay::Memory);
+        assert_eq!(
+            app.memory_browser.selected_record().expect("selected").id,
+            "mr-2"
+        );
+        assert_eq!(app.memory_browser.items.len(), 2);
         assert_eq!(app.input, "half a thought");
     }
 
     #[test]
-    fn m_opens_the_notice_first_and_the_changes_list_when_there_is_none() {
+    fn m_always_opens_current_memory_with_or_without_a_notice() {
         let mut app = normal_app();
         assert_eq!(
             app.on_key(key(KeyCode::Char('m'))),
-            Some(Command::MemoryChanges),
-            "no notice: the bounded history"
+            Some(Command::MemoryList),
+            "no notice: Current"
         );
+        assert_eq!(app.overlay, Overlay::Memory);
         app.on_key(key(KeyCode::Esc));
 
         feed(&mut app, vec![change(1, Action::Saved, "mr-a", "one")], 1);
         feed(&mut app, vec![change(2, Action::Saved, "mr-b", "two")], 2);
         assert_eq!(
             app.on_key(key(KeyCode::Char('m'))),
-            Some(Command::FetchRecord {
-                record_id: "mr-b".to_owned(),
-                generation: 1,
-            }),
-            "a notice opens the record it names"
+            Some(Command::MemoryList),
+            "a notice must not change the shortcut's destination"
         );
+        assert_eq!(app.overlay, Overlay::Memory);
         assert_eq!(app.memory_notice, None, "opening it consumes the notice");
     }
 
