@@ -19,6 +19,10 @@ pub mod footprint;
 pub mod herdr;
 pub mod log;
 pub mod memory;
+#[cfg(any(test, feature = "testkit"))]
+pub mod memory_corpus;
+#[cfg(any(test, feature = "testkit"))]
+pub mod memory_eval;
 pub mod orphan;
 pub mod projection;
 pub mod provider;

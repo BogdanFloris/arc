@@ -3,6 +3,9 @@ default: build
 build:
     cargo build --workspace
 
+build-testkit:
+    cargo build -p arc-core --features testkit
+
 # The binary the systemd unit runs (target/release/arcd). After this:
 # `systemctl --user restart arcd`.
 build-release:

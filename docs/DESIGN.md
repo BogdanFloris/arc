@@ -219,6 +219,8 @@ Review verdicts have source USER: accept appends `MemoryRecordReviewed`, fix sup
 
 `:memory` browses all currently active records, including reviewed and older ones, separately from the weekly `:review` queue. Its `dd` deletion uses the same confirmed, event-driven delete path; browsing does not mark records reviewed.
 
+**Quality evaluation.** The `testkit`-gated memory corpus and shadow runner call the production extractor without a `Store` or durable writes. Rubrics remain outside model input. Capture the raw text and measured/unmeasured completion status separately from accepted events so code-level suppression cannot hide poor model proposals. Do not retain reasoning or credentials. Scripted tests establish runner fidelity, not model quality. Characterize the current policy before changing capture; any later paired comparison must freeze the cases, rubric, model settings, and run plan first. See [memory evaluation](memory-evaluation.md).
+
 ### 5.5 Retrieval
 
 Memory is tools, not silent RAG: `memory_read`, `memory_search`, `memory_write`, `memory_supersede`, `sessions_search`, and `session_read`. Only identity and the record index enter automatically as memory context.
