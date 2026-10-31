@@ -1,6 +1,6 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
-import { ClientFrameSchema, ServerFrameSchema, type ClientFrame, type ServerFrame, type SessionInfo, type SessionHistory, type JobInfo, type Notification, type StreamEnd, type SessionList, type JobList, type ProjectInfo, type ProjectList, type ModelChoice, type ModelList, type MessageAccepted, type SessionStatus } from './gen/wire_pb';
-import { SessionRole } from './gen/events_pb';
+import { ClientFrameSchema, ServerFrameSchema, type ClientFrame, type ServerFrame, type SessionInfo, type SessionHistory, type JobInfo, type Notification, type StreamEnd, type SessionList, type JobList, type ProjectInfo, type ProjectList, type ModelChoice, type ModelList, type MessageAccepted, type SessionStatus, type MemoryChanges, type MemoryRecords } from './gen/wire_pb';
+import { SessionRole, type MemoryRecord } from './gen/events_pb';
 
 export class ArcRequestError extends Error {
   constructor(readonly code: string, message: string) { super(message); this.name = 'ArcRequestError'; }
@@ -124,6 +124,22 @@ export class ArcClient {
     await this.request('cancelJob', { sessionId }, 'messageAccepted');
   }
 
+  listMemoryChanges(): Promise<MemoryChanges> {
+    return this.request('listMemoryChanges', {}, 'memoryChanges') as Promise<MemoryChanges>;
+  }
+
+  listMemoryRecords(): Promise<MemoryRecord[]> {
+    return this.request('listMemoryRecords', {}, 'memoryRecords').then((reply) => (reply as MemoryRecords).records);
+  }
+
+  async deleteMemoryRecord(recordId: string): Promise<void> {
+    await this.request('memoryReviewDelete', { recordId }, 'messageAccepted');
+  }
+
+  async restoreMemoryRecord(recordId: string, deletedSeq: bigint): Promise<void> {
+    await this.request('memoryReviewRestore', { recordId, deletedSeq }, 'messageAccepted');
+  }
+
   fetchStatus(sessionId: string): Promise<SessionStatus> {
     return this.request('fetchStatus', { sessionId }, 'sessionStatus');
   }
@@ -219,7 +235,10 @@ export class ArcClient {
   private request(caseName: 'createSession' | 'forkSession', value: object, response: 'messageAccepted'): Promise<MessageAccepted>;
   private request(caseName: 'cancelTurn' | 'cancelJob', value: object, response: 'messageAccepted'): Promise<MessageAccepted>;
   private request(caseName: 'fetchStatus' | 'setSessionThinking', value: object, response: 'sessionStatus'): Promise<SessionStatus>;
-  private async request(caseName: 'listSessions' | 'listJobs' | 'listProjects' | 'fetchHistory' | 'listModels' | 'createSession' | 'forkSession' | 'cancelTurn' | 'cancelJob' | 'fetchStatus' | 'setSessionThinking', value: object, response: 'sessionList' | 'jobList' | 'projectList' | 'sessionHistory' | 'modelList' | 'messageAccepted' | 'sessionStatus'): Promise<SessionList | JobList | ProjectList | SessionHistory | ModelList | MessageAccepted | SessionStatus> {
+  private request(caseName: 'listMemoryChanges', value: object, response: 'memoryChanges'): Promise<MemoryChanges>;
+  private request(caseName: 'listMemoryRecords', value: object, response: 'memoryRecords'): Promise<MemoryRecords>;
+  private request(caseName: 'memoryReviewDelete' | 'memoryReviewRestore', value: object, response: 'messageAccepted'): Promise<MessageAccepted>;
+  private async request(caseName: 'listSessions' | 'listJobs' | 'listProjects' | 'fetchHistory' | 'listModels' | 'createSession' | 'forkSession' | 'cancelTurn' | 'cancelJob' | 'fetchStatus' | 'setSessionThinking' | 'listMemoryChanges' | 'listMemoryRecords' | 'memoryReviewDelete' | 'memoryReviewRestore', value: object, response: 'sessionList' | 'jobList' | 'projectList' | 'sessionHistory' | 'modelList' | 'messageAccepted' | 'sessionStatus' | 'memoryChanges' | 'memoryRecords'): Promise<SessionList | JobList | ProjectList | SessionHistory | ModelList | MessageAccepted | SessionStatus | MemoryChanges | MemoryRecords> {
     await this.connect();
     const id = nextId++;
     return new Promise((resolve, reject) => {
@@ -231,7 +250,7 @@ export class ArcClient {
       }, REQUEST_TIMEOUT);
       this.pending.set(id, { resolve: (frame) => {
         if (frame.msg.case !== response) reject(new ArcConnectionError(`Unexpected response: ${frame.msg.case}`, false));
-        else resolve(frame.msg.value as SessionList | JobList | ProjectList | SessionHistory | ModelList | MessageAccepted | SessionStatus);
+        else resolve(frame.msg.value as SessionList | JobList | ProjectList | SessionHistory | ModelList | MessageAccepted | SessionStatus | MemoryChanges | MemoryRecords);
       }, reject, timer });
       try { this.transmit(create(ClientFrameSchema, { requestId: id, msg: { case: caseName, value } })); }
       catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }

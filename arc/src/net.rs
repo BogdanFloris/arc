@@ -1,8 +1,8 @@
 use arc_core::client::{Client, Error, Turn, TurnEvent};
-use arc_proto::v1::{Notification, notification};
+use arc_proto::v1::{MemoryRecord, Notification, Source, notification};
 use tokio::sync::mpsc;
 
-use crate::app::{Command, NetEvent, ReviewEntry};
+use crate::app::{Command, MemoryChange, NetEvent, RecordDetail, ReviewEntry};
 
 pub async fn run_status(
     url: String,
@@ -81,8 +81,32 @@ pub async fn run(
             },
             result = connected.next_notification() => match result {
                 Ok(notification) => {
+                    let mut refetch = review_changed(&notification);
                     dispatch(notification, &events);
-                    Some(connected)
+                    while let Some(next) = connected.poll_notification() {
+                        refetch |= review_changed(&next);
+                        dispatch(next, &events);
+                    }
+                    if refetch {
+                        match memory_changes(&mut connected).await {
+                            Ok(event) => {
+                                let _ = events.send(event);
+                                Some(connected)
+                            }
+                            Err(Error::Server { code, msg }) => {
+                                let _ = events.send(NetEvent::RequestFailed { code, msg });
+                                Some(connected)
+                            }
+                            Err(error) => {
+                                let _ = events.send(NetEvent::Disconnected {
+                                    reason: error.to_string(),
+                                });
+                                None
+                            }
+                        }
+                    } else {
+                        Some(connected)
+                    }
                 }
                 Err(error) => {
                     let _ = events.send(NetEvent::Disconnected {
@@ -313,6 +337,9 @@ async fn connect(url: &str, events: &mpsc::UnboundedSender<NetEvent>) -> Option<
         });
         return None;
     }
+    if let Ok(event) = memory_changes(&mut client).await {
+        let _ = events.send(event);
+    }
     // best-effort: the indicator seeds on the next push if this fails
     let since = chrono::Utc::now().timestamp_micros() - arc_core::projection::REVIEW_WINDOW_MICROS;
     if let Ok(items) = client.review_items(since).await {
@@ -323,6 +350,13 @@ async fn connect(url: &str, events: &mpsc::UnboundedSender<NetEvent>) -> Option<
         let _ = events.send(NetEvent::ProjectsSeeded(projects));
     }
     Some(client)
+}
+
+fn review_changed(notification: &Notification) -> bool {
+    matches!(
+        notification.event,
+        Some(notification::Event::ReviewChanged(_))
+    )
 }
 
 fn dispatch(notification: Notification, events: &mpsc::UnboundedSender<NetEvent>) {
@@ -352,10 +386,17 @@ fn dispatch(notification: Notification, events: &mpsc::UnboundedSender<NetEvent>
 }
 
 async fn handle(
-    mut client: Client,
+    client: Client,
     command: Command,
     events: &mpsc::UnboundedSender<NetEvent>,
 ) -> Option<Client> {
+    if matches!(
+        command,
+        Command::ReviewDelete { .. } | Command::MemoryRestore { .. }
+    ) {
+        return memory_action(client, command, events).await;
+    }
+    let mut client = client;
     let result = match command {
         Command::List => client
             .list_sessions()
@@ -366,11 +407,15 @@ async fn handle(
             review_list(&mut client, since_micros).await.map(Some)
         }
         Command::MemoryList => memory_list(&mut client).await.map(Some),
+        Command::MemoryChanges => memory_changes(&mut client).await.map(Some),
+        Command::FetchRecord {
+            record_id,
+            generation,
+        } => fetch_record(&mut client, record_id, generation)
+            .await
+            .map(Some),
         Command::ReviewAccept { record_id } => {
             client.review_accept(&record_id).await.map(|()| None)
-        }
-        Command::ReviewDelete { record_id } => {
-            client.review_delete(&record_id).await.map(|()| None)
         }
         Command::ListJobs => client
             .jobs()
@@ -433,6 +478,8 @@ async fn handle(
         Command::Send { .. }
         | Command::CancelTurn { .. }
         | Command::SendLive { .. }
+        | Command::ReviewDelete { .. }
+        | Command::MemoryRestore { .. }
         | Command::Yank(_) => Ok(None),
     };
     match result {
@@ -456,6 +503,65 @@ async fn handle(
     }
 }
 
+// Other errors can follow a durable append.
+fn definite_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "unknown_record" | "memory_conflict" | "unknown_deletion"
+    )
+}
+
+async fn memory_action(
+    mut client: Client,
+    command: Command,
+    events: &mpsc::UnboundedSender<NetEvent>,
+) -> Option<Client> {
+    let (name, outcome) = match command {
+        Command::ReviewDelete { record_id } => (
+            "removal",
+            client
+                .review_delete(&record_id)
+                .await
+                .map(|()| NetEvent::MemoryRemoved { record_id }),
+        ),
+        Command::MemoryRestore {
+            record_id,
+            deleted_seq,
+        } => (
+            "undo",
+            client
+                .review_restore(&record_id, deleted_seq)
+                .await
+                .map(|()| NetEvent::MemoryRestored { record_id }),
+        ),
+        _ => unreachable!("only memory actions reach here"),
+    };
+    match outcome {
+        Ok(event) => {
+            let _ = events.send(event);
+            Some(client)
+        }
+        Err(Error::Server { code, msg }) => {
+            let msg = if definite_refusal(&code) {
+                msg
+            } else {
+                format!("{msg} — the {name} may or may not have been applied; refresh to check")
+            };
+            let _ = events.send(NetEvent::RequestFailed { code, msg });
+            Some(client)
+        }
+        Err(error) => {
+            let _ = events.send(NetEvent::RequestFailed {
+                code: "uncertain".to_owned(),
+                msg: format!(
+                    "connection lost during the {name}; the daemon may have applied it — refresh to check ({error})"
+                ),
+            });
+            None
+        }
+    }
+}
+
 async fn history(client: &mut Client, session_id: &str) -> Result<NetEvent, Error> {
     let answer = client.fetch_history(session_id).await?;
     Ok(NetEvent::History {
@@ -471,6 +577,7 @@ async fn history(client: &mut Client, session_id: &str) -> Result<NetEvent, Erro
     })
 }
 
+#[tracing::instrument(name = "net.review_list", skip_all, fields(since_micros))]
 async fn review_list(client: &mut Client, since_micros: i64) -> Result<NetEvent, Error> {
     let items = client.review_items(since_micros).await?;
     let entries = items
@@ -495,6 +602,82 @@ async fn review_list(client: &mut Client, since_micros: i64) -> Result<NetEvent,
     Ok(NetEvent::ReviewItems(entries))
 }
 
+#[tracing::instrument(name = "net.memory_changes", skip_all, fields(changes = tracing::field::Empty, revision = tracing::field::Empty))]
+async fn memory_changes(client: &mut Client) -> Result<NetEvent, Error> {
+    let answer = client.memory_changes().await?;
+    let span = tracing::Span::current();
+    span.record("changes", answer.changes.len());
+    span.record("revision", answer.revision);
+    Ok(NetEvent::MemoryChanges {
+        changes: answer.changes.into_iter().map(memory_change).collect(),
+        revision: answer.revision,
+    })
+}
+
+#[tracing::instrument(name = "net.record", skip_all, fields(record_id, found = tracing::field::Empty))]
+async fn fetch_record(
+    client: &mut Client,
+    record_id: String,
+    generation: u64,
+) -> Result<NetEvent, Error> {
+    let record = client
+        .active_memory_records()
+        .await?
+        .into_iter()
+        .find(|record| record.id == record_id)
+        .map(record_detail);
+    tracing::Span::current().record("found", record.is_some());
+    Ok(NetEvent::RecordFetched {
+        record_id,
+        generation,
+        record,
+    })
+}
+
+fn memory_change(change: arc_proto::v1::MemoryChange) -> MemoryChange {
+    MemoryChange {
+        seq: change.seq,
+        at: change.at.as_ref().map(micros),
+        source: Source::try_from(change.source).unwrap_or(Source::Unspecified),
+        action: change.action,
+        record_id: change.record_id,
+        superseded_id: change.superseded_id,
+        namespace: change.namespace,
+        kind: change.kind,
+        title: change.title,
+        summary: change.summary,
+    }
+}
+
+fn record_detail(record: MemoryRecord) -> RecordDetail {
+    RecordDetail {
+        provenance: record
+            .provenance
+            .map(|provenance| {
+                provenance
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.session_id, entry.ts.as_ref().map(micros)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        id: record.id,
+        kind: record.kind,
+        namespace: record.namespace,
+        title: record.title,
+        summary: record.summary,
+        body: record.body,
+        status: record.status,
+    }
+}
+
+fn micros(ts: &prost_types::Timestamp) -> i64 {
+    ts.seconds
+        .saturating_mul(1_000_000)
+        .saturating_add(i64::from(ts.nanos) / 1_000)
+}
+
+#[tracing::instrument(name = "net.memory_list", skip_all)]
 async fn memory_list(client: &mut Client) -> Result<NetEvent, Error> {
     let entries = client
         .active_memory_records()
@@ -630,9 +813,11 @@ pub(crate) fn map_turn_event(event: TurnEvent) -> NetEvent {
 mod tests {
     use std::time::Duration;
 
+    use super::definite_refusal;
+
     use arc_proto::v1::{
-        ClientFrame, Delta, JobInfo, JobList, MemoryReviewItems, MessageAccepted, ProjectList,
-        ServerFrame, SessionList, StreamEnd, client_frame, server_frame,
+        ClientFrame, Delta, JobInfo, JobList, MemoryChanges, MemoryReviewItems, MessageAccepted,
+        ProjectList, ServerFrame, SessionList, StreamEnd, client_frame, server_frame,
     };
     use futures::{SinkExt as _, StreamExt as _};
     use prost::Message as _;
@@ -824,6 +1009,20 @@ mod tests {
                 expect_frame(&mut browsing).await.msg,
                 Some(client_frame::Msg::Subscribe(_))
             ));
+            let changes = expect_frame(&mut browsing).await;
+            assert!(matches!(
+                changes.msg,
+                Some(client_frame::Msg::ListMemoryChanges(_))
+            ));
+            reply(
+                &mut browsing,
+                changes.request_id,
+                server_frame::Msg::MemoryChanges(MemoryChanges {
+                    changes: vec![],
+                    revision: 0,
+                }),
+            )
+            .await;
             let review = expect_frame(&mut browsing).await;
             assert!(matches!(
                 review.msg,
@@ -942,6 +1141,13 @@ mod tests {
                 attachments: Vec::new(),
             })
             .expect("send");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
         assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
         assert_eq!(
             next_event(&mut events).await,
@@ -994,6 +1200,20 @@ mod tests {
                 subscription.msg,
                 Some(client_frame::Msg::Subscribe(_))
             ));
+            let changes = expect_frame(&mut browse).await;
+            assert!(matches!(
+                changes.msg,
+                Some(client_frame::Msg::ListMemoryChanges(_))
+            ));
+            reply(
+                &mut browse,
+                changes.request_id,
+                server_frame::Msg::MemoryChanges(MemoryChanges {
+                    changes: vec![],
+                    revision: 0,
+                }),
+            )
+            .await;
             let review = expect_frame(&mut browse).await;
             reply(
                 &mut browse,
@@ -1085,6 +1305,13 @@ mod tests {
                 attachments: vec![],
             })
             .expect("send");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
         assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
         assert_eq!(
             next_event(&mut events).await,
@@ -1143,6 +1370,16 @@ mod tests {
 
     // a daemon restart looks like: the same address answers, but a fresh
     // accept — the client must re-dial and re-subscribe on its own
+    #[test]
+    fn only_the_three_refusal_codes_mean_nothing_was_written() {
+        for code in ["unknown_record", "memory_conflict", "unknown_deletion"] {
+            assert!(definite_refusal(code), "{code} is a refusal");
+        }
+        for code in ["internal", "uncertain", "provider"] {
+            assert!(!definite_refusal(code), "{code} may follow a durable write");
+        }
+    }
+
     #[tokio::test]
     async fn a_browsing_command_reconnects_after_the_daemon_restarts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1163,6 +1400,20 @@ mod tests {
                 expect_frame(&mut ws).await.msg,
                 Some(client_frame::Msg::Subscribe(_))
             ));
+            let changes = expect_frame(&mut ws).await;
+            assert!(matches!(
+                changes.msg,
+                Some(client_frame::Msg::ListMemoryChanges(_))
+            ));
+            reply(
+                &mut ws,
+                changes.request_id,
+                server_frame::Msg::MemoryChanges(MemoryChanges {
+                    changes: vec![],
+                    revision: 0,
+                }),
+            )
+            .await;
             let review = expect_frame(&mut ws).await;
             assert!(matches!(
                 review.msg,
@@ -1207,6 +1458,20 @@ mod tests {
                 ),
                 "the reconnect re-subscribes before the command runs"
             );
+            let changes = expect_frame(&mut ws).await;
+            assert!(matches!(
+                changes.msg,
+                Some(client_frame::Msg::ListMemoryChanges(_))
+            ));
+            reply(
+                &mut ws,
+                changes.request_id,
+                server_frame::Msg::MemoryChanges(MemoryChanges {
+                    changes: vec![],
+                    revision: 0,
+                }),
+            )
+            .await;
             let review = expect_frame(&mut ws).await;
             assert!(matches!(
                 review.msg,
@@ -1248,6 +1513,14 @@ mod tests {
         commands.send(Command::List).expect("net task alive");
         assert_eq!(
             next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            },
+            "connecting seeds the bounded change history"
+        );
+        assert_eq!(
+            next_event(&mut events).await,
             NetEvent::ReviewChanged(0),
             "connecting seeds the review indicator before the command runs"
         );
@@ -1263,6 +1536,14 @@ mod tests {
         );
 
         commands.send(Command::ListJobs).expect("net task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            },
+            "the reconnect re-reads the change history"
+        );
         assert_eq!(
             next_event(&mut events).await,
             NetEvent::ReviewChanged(0),

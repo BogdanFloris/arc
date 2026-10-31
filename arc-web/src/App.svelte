@@ -5,6 +5,8 @@
   import Markdown from './lib/Markdown.svelte';
   import { groundingSources } from './lib/grounding';
   import { toolSummary } from './lib/arc/tool-summary';
+  import { actionLabel, changeTime, changeTitle, kindLabel, recordBody, provenanceLabel, sourceLabel } from './lib/memory.svelte';
+  import { MemoryChange_Action, type MemoryChange } from './lib/arc/gen/wire_pb';
   import type { HostProfile } from './lib/arc/types';
   import { pwa } from './pwa.svelte';
   import { allowanceIsStale, observedAt, resetAt, windowLabel, statusWarning } from './lib/status';
@@ -29,7 +31,7 @@
   let panelTitle: HTMLHeadingElement;
   let composer: HTMLTextAreaElement;
   let transcript: HTMLElement;
-  let panelKind = $state<'sessions' | 'settings' | 'jobs' | 'status'>('sessions');
+  let panelKind = $state<'sessions' | 'settings' | 'jobs' | 'status' | 'memory'>('sessions');
   let name = $state('');
   let endpoint = $state('');
   let adding = $state(false);
@@ -38,6 +40,11 @@
   let existingModelMenu = $state('__recorded__');
   let hostError = $state('');
   let jobReturn = $state<{ hostId: string | null; sessionId: string | null; jobId: string } | null>(null);
+  let memoryConfirm = $state('');
+  let memoryList = $state<HTMLElement | null>(null);
+  let memoryDetailTitle = $state<HTMLElement | null>(null);
+  let memoryRowOpener: HTMLElement | null = null;
+  let memoryListScroll = 0;
   let opener: HTMLElement | null = null;
   const scrollPositions = new Map<string, { top: number; follow: boolean }>();
   let previousTranscriptKey = '';
@@ -80,16 +87,49 @@
   }
 
   async function open(kind: typeof panelKind, source: HTMLElement) {
+    if (!panel?.open) opener = source;
     panelKind = kind;
-    opener = source;
     await tick();
     panel.showModal();
     panelTitle.focus({ preventScroll: true });
   }
 
   function dialogClosed() {
+    if (panelKind === 'memory') {
+      workspace.closeMemoryRecord();
+      memoryConfirm = '';
+      memoryRowOpener = null;
+    }
     opener?.focus();
     opener = null;
+  }
+
+  async function openMemoryList(source: HTMLElement) {
+    memoryConfirm = '';
+    memoryRowOpener = null;
+    workspace.closeMemoryRecord();
+    await open('memory', source);
+    if (!workspace.memory.loaded && !workspace.memory.loading) void workspace.refreshMemory();
+  }
+
+  async function openMemoryRecord(change: MemoryChange, source: HTMLElement, fromNotice = false) {
+    memoryConfirm = '';
+    if (!fromNotice) {
+      memoryRowOpener = source;
+      memoryListScroll = memoryList?.scrollTop ?? 0;
+    }
+    void workspace.openMemoryRecord(change.recordId);
+    await open('memory', source);
+    await tick();
+    memoryDetailTitle?.focus({ preventScroll: true });
+  }
+
+  async function backToMemoryList() {
+    workspace.closeMemoryRecord();
+    memoryConfirm = '';
+    await tick();
+    if (memoryList) memoryList.scrollTop = memoryListScroll;
+    (memoryRowOpener?.isConnected ? memoryRowOpener : panelTitle)?.focus({ preventScroll: true });
   }
 
   function dismissBackdrop(event: MouseEvent) {
@@ -175,7 +215,8 @@
     const msgs = workspace.messages;
     const key = transcriptKey;
     const last = msgs.at(-1);
-    const tail = `${last?.id ?? ''}:${last?.content.length ?? 0}:${workspace.waitingForReply}`;
+    const notices = workspace.memory.notices.map((notice) => notice.seq).join(',');
+    const tail = `${last?.id ?? ''}:${last?.content.length ?? 0}:${workspace.waitingForReply}:${notices}`;
     if (!ready) return;
     if (key !== previousTranscriptKey) {
       previousTranscriptKey = key;
@@ -343,6 +384,17 @@
             {/each}
           </article>
         {/each}
+        {#each workspace.memory.notices as notice (notice.seq)}
+          <div class="memory-notice">
+            <button class="memory-notice-open" onclick={(event) => void openMemoryRecord(notice, event.currentTarget, true)}>
+              <span class="memory-notice-line"><span class="memory-action">{actionLabel(notice.action)}</span><span class="memory-notice-title">{changeTitle(notice)}</span></span>
+              <span class="memory-notice-meta">{kindLabel(notice.kind)} · {notice.namespace || 'no namespace'} · {sourceLabel(notice.source)}</span>
+            </button>
+            <button class="memory-notice-dismiss" aria-label={`Dismiss ${actionLabel(notice.action).toLowerCase()} notice`} title="Dismiss" onclick={() => workspace.memory.dismiss(notice.seq)}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+            </button>
+          </div>
+        {/each}
         {#if workspace.waitingForReply}
           <div class="reply-pending" role="status" aria-label="Waiting for ARC">
             <span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span>
@@ -432,7 +484,7 @@
   <button class="panel-dismiss" tabindex="-1" aria-label="Dismiss panel" onclick={dismissBackdrop}></button>
   <div class="panel-surface surface" class:list-panel={panelKind !== 'settings'} bind:this={panelSurface}>
   <div class="panel-header">
-    <h2 id="panel-title" tabindex="-1" bind:this={panelTitle}>{panelKind === 'sessions' ? 'Sessions' : panelKind === 'settings' ? 'Settings' : panelKind === 'jobs' ? 'Jobs' : 'ARC status'}</h2>
+    <h2 id="panel-title" tabindex="-1" bind:this={panelTitle}>{panelKind === 'sessions' ? 'Sessions' : panelKind === 'settings' ? 'Settings' : panelKind === 'jobs' ? 'Jobs' : panelKind === 'memory' ? 'Memory' : 'ARC status'}</h2>
     <button class="icon-button" aria-label="Close" title="Close panel" onclick={() => panel.close()}>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
     </button>
@@ -518,7 +570,85 @@
       {#if workspace.notice || workspace.controlsError || workspace.statusError || readingWarning}
         <section class="status-section"><h3>Notices</h3>{#if readingWarning}<p>{readingWarning}</p>{/if}{#if workspace.notice}<p>{workspace.notice}</p>{/if}{#if workspace.controlsError}<p>{workspace.controlsError}</p>{/if}{#if workspace.statusError}<p>{workspace.statusError}</p>{/if}</section>
       {/if}
+      <section class="status-section"><h3>Memory</h3>
+        {#if workspace.memory.loaded}<p>{workspace.memory.changes.length} recent {workspace.memory.changes.length === 1 ? 'change' : 'changes'}{#if workspace.memory.error} · last refresh failed{/if}</p>{:else if workspace.memory.error}<p>History unavailable</p>{:else}<p>Not loaded</p>{/if}
+        {#each workspace.memoryIssues as issue (issue.recordId)}<p class="memory-issue">{issue.message}</p>{/each}
+        <button class="quiet-action" onclick={(event) => void openMemoryList(event.currentTarget)}>Recent memory changes</button>
+      </section>
     </div>
+  {:else if panelKind === 'memory'}
+    {#if workspace.memoryRecord}
+      {@const view = workspace.memoryRecord}
+      {@const change = workspace.memory.changes.find((item) => item.recordId === view.recordId) ?? null}
+      {@const action = workspace.memory.action(view.recordId)}
+      <div class="memory-detail">
+        <div class="memory-top">
+          <button class="quiet-action memory-back" onclick={() => void backToMemoryList()}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>Recent changes
+          </button>
+          <button class="quiet-action" disabled={workspace.memory.loading} onclick={() => void workspace.refreshMemoryView()}>Refresh</button>
+        </div>
+        {#if view.state === 'loading'}
+          <p class="muted">Loading record…</p>
+        {:else if view.state === 'error'}
+          <p class="panel-notice" role="alert">{view.error}</p>
+          <button class="quiet-action" onclick={() => void workspace.openMemoryRecord(view.recordId)}>Try again</button>
+        {:else}
+          <p class="memory-path">{kindLabel(view.record?.kind ?? change?.kind ?? 0)} · {(view.record?.namespace ?? change?.namespace) || 'no namespace'}</p>
+          <h3 class="memory-detail-title" tabindex="-1" bind:this={memoryDetailTitle}>{view.record?.title || (change ? changeTitle(change) : '') || view.recordId}</h3>
+          {#if view.warning}<p class="memory-issue" role="status">{view.warning}</p>{/if}
+          {#if view.state === 'active' && view.record}
+            <p class="memory-state">Active · learned in {view.record.provenance?.entries.length ?? 0} {(view.record.provenance?.entries.length ?? 0) === 1 ? 'session' : 'sessions'}</p>
+            {#if view.record.summary}<p class="memory-summary">{view.record.summary}</p>{/if}
+            <div class="memory-body"><Markdown content={recordBody(view.record)} /></div>
+            <section class="memory-provenance">
+              <h4>Provenance</h4>
+              {#if view.record.provenance?.entries.length}
+                {#each view.record.provenance.entries as entry, index (index)}<p>{provenanceLabel(entry)}</p>{/each}
+              {:else}<p>No recorded source session.</p>{/if}
+              {#each view.record.links as link, index (index)}<p>Linked record · {link}</p>{/each}
+            </section>
+            {#if memoryConfirm === view.recordId}
+              <div class="memory-confirm" role="group" aria-label="Confirm removal">
+                <p>Remove this memory? ARC stops using it and you can undo the removal.</p>
+                <button class="action" disabled={action?.state === 'working'} onclick={() => { memoryConfirm = ''; void workspace.removeMemoryRecord(view.recordId); }}>Remove</button>
+                <button class="quiet-action" onclick={() => memoryConfirm = ''}>Cancel</button>
+              </div>
+            {:else}
+              <button class="quiet-action memory-remove" disabled={action?.state === 'working'} onclick={() => memoryConfirm = view.recordId}>Remove memory…</button>
+            {/if}
+          {:else}
+            <p class="memory-state">No longer active</p>
+            <p class="memory-missing">ARC does not hold this record as active memory, so its body is not shown. The change stays in history.</p>
+            {#if change?.summary}<p class="memory-summary">{change.summary}</p>{/if}
+            {#if change?.action === MemoryChange_Action.REMOVED}
+              <button class="quiet-action memory-remove" disabled={action?.state === 'working'} onclick={() => void workspace.restoreMemoryRecord(view.recordId, change.seq)}>Undo removal</button>
+            {/if}
+          {/if}
+          {#if action}
+            <p class="memory-issue" class:quiet={action.state === 'working'} role="status">{action.message}</p>
+          {/if}
+        {/if}
+      </div>
+    {:else}
+      <div class="memory-top">
+        <p class="muted memory-hint">Recent memory changes. Opening one shows the record ARC holds now.</p>
+        <button class="quiet-action" disabled={workspace.memory.loading} onclick={() => void workspace.refreshMemoryView()}>Refresh</button>
+      </div>
+      <div class="dialog-list memory-list" bind:this={memoryList}>
+        {#each workspace.memory.changes as row (row.seq)}
+          {@const rowAction = workspace.memory.action(row.recordId)}
+          <button class="memory-row" onclick={(event) => void openMemoryRecord(row, event.currentTarget)}>
+            <span class="memory-row-head"><span class="memory-action">{actionLabel(row.action)}</span><small class="memory-row-time">{changeTime(row.at)}</small></span>
+            <span class="memory-row-title">{changeTitle(row)}</span>
+            <small class="memory-row-meta">{kindLabel(row.kind)} · {row.namespace || 'no namespace'} · {sourceLabel(row.source)}</small>
+            {#if rowAction}<small class="memory-issue" class:quiet={rowAction.state === 'working'}>{rowAction.message}</small>{/if}
+          </button>
+        {:else}
+          <p class="muted memory-empty">{workspace.memory.error ? 'Memory history is unavailable.' : workspace.memory.loaded ? 'No recent memory changes.' : 'Loading memory changes…'}</p>
+        {/each}
+      </div>
+    {/if}
   {:else}
     {#if !connected && workspace.jobs.length}<p class="muted">Offline · last known jobs</p>{/if}
     <div class="dialog-list">

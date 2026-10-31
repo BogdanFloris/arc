@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ArcConnectionError } from './arc/client';
+import { ArcConnectionError, ArcRequestError } from './arc/client';
 import { Workspace } from './workspace.svelte';
 import type { HostProfile } from './arc/types';
 import { create } from '@bufbuild/protobuf';
-import { ModelChoiceSchema, SessionStatusSchema, MessageAcceptedSchema, JobInfoSchema } from './arc/gen/wire_pb';
-import { Role, Source } from './arc/gen/events_pb';
+import { ModelChoiceSchema, SessionStatusSchema, MessageAcceptedSchema, JobInfoSchema, MemoryChangeSchema, MemoryChangesSchema, MemoryChange_Action } from './arc/gen/wire_pb';
+import { MemoryRecord_Kind, MemoryRecordSchema, Role, Source, type MemoryRecord } from './arc/gen/events_pb';
 
 const host: HostProfile = { id: 'remote', name: 'Remote', endpoint: 'wss://arc.test/ws', kind: 'daemon' };
 const makeHistory = (content: string) => ({ entries: [{ seq: 1n, entry: { case: 'message', value: { source: 2, role: 2, content } } }] });
@@ -71,6 +71,38 @@ class FakeClient {
   async setSessionThinking(id: string, thinking: string) { this.thinking.push(thinking); return this.fetchStatus(id); }
   async fetchHistory(id: string) { this.historyCalls.push(id); return typeof this.historyValue === 'function' ? (this.historyValue as (id: string) => Promise<unknown>)(id) : this.historyValue; }
   async sendMessage(id: string | undefined, text: string, frame: (value: never) => void) { this.sends.push(text); this.sendIds.push(id); return this.send(id, text, frame); }
+  memoryChanges = create(MemoryChangesSchema, { changes: [], revision: 0n });
+  memoryRecords: MemoryRecord[] = [];
+  memoryCalls = 0;
+  memoryGate?: () => Promise<void>;
+  recordCalls = 0;
+  recordGate?: () => Promise<void>;
+  recordError?: Error;
+  memoryReadError?: Error;
+  deletes: string[] = [];
+  restores: { id: string; seq: bigint }[] = [];
+  deleteError?: Error;
+  restoreError?: Error;
+  async listMemoryChanges() {
+    this.memoryCalls++;
+    await this.memoryGate?.();
+    if (this.memoryReadError) throw this.memoryReadError;
+    return this.memoryChanges;
+  }
+  async listMemoryRecords() {
+    this.recordCalls++;
+    await this.recordGate?.();
+    if (this.recordError) throw this.recordError;
+    return this.memoryRecords;
+  }
+  async deleteMemoryRecord(id: string) {
+    this.deletes.push(id);
+    if (this.deleteError) throw this.deleteError;
+  }
+  async restoreMemoryRecord(id: string, seq: bigint) {
+    this.restores.push({ id, seq });
+    if (this.restoreError) throw this.restoreError;
+  }
 }
 
 afterEach(() => vi.useRealTimers());
@@ -643,6 +675,231 @@ describe('remote Workspace', () => {
     workspace.selectHost(host.id);
     expect(workspace.pendingInputs).toMatchObject([{ content: 'in flight', state: 'uncertain' }]);
     expect(second.sends).toEqual([]);
+    workspace.dispose();
+  });
+
+  it('coalesces memory reads into one at a time and reruns once for a request during a read', async () => {
+    const read = defer<void>();
+    const client = new FakeClient();
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    expect(workspace.memory.loaded).toBe(true);
+    expect(client.memoryCalls).toBe(1);
+    client.memoryGate = () => read.promise;
+    const first = workspace.refreshMemory();
+    const second = workspace.refreshMemory();
+    await tick();
+    expect(client.memoryCalls).toBe(2);
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 4n, changes: [
+      create(MemoryChangeSchema, { seq: 4n, recordId: 'm-4', action: MemoryChange_Action.SAVED, title: 'Fourth' }),
+    ] });
+    read.resolve();
+    await first; await second; await tick();
+    expect(client.memoryCalls).toBe(3);
+    expect(workspace.memory.changes.map((change) => change.seq)).toEqual([4n]);
+    workspace.dispose();
+  });
+
+  it('keeps the first memory reply quiet and shows later saves inside the transcript', async () => {
+    const client = new FakeClient();
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 1n, changes: [
+      create(MemoryChangeSchema, { seq: 1n, recordId: 'm-1', action: MemoryChange_Action.SAVED, title: 'Existing' }),
+    ] });
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    expect(workspace.memory.changes.map((change) => change.seq)).toEqual([1n]);
+    expect(workspace.memory.notices).toEqual([]);
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 2n, changes: [
+      create(MemoryChangeSchema, { seq: 2n, recordId: 'm-2', action: MemoryChange_Action.UPDATED, title: 'Changed', kind: MemoryRecord_Kind.PREFERENCE, source: Source.SYSTEM }),
+      ...client.memoryChanges.changes,
+    ] });
+    client.notification!({ event: { case: 'reviewChanged', value: { pending: 1 } } } as never);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(workspace.memory.notices).toMatchObject([{ seq: 2n, title: 'Changed', source: Source.SYSTEM }]);
+    workspace.dispose();
+  });
+
+  it('clears memory state on a host switch and drops the previous host reply', async () => {
+    const stale = defer<void>();
+    const first = new FakeClient();
+    first.memoryChanges = create(MemoryChangesSchema, { revision: 7n, changes: [
+      create(MemoryChangeSchema, { seq: 7n, recordId: 'm-old', action: MemoryChange_Action.SAVED, title: 'Old host record' }),
+    ] });
+    const second = new FakeClient();
+    second.memoryChanges = create(MemoryChangesSchema, { revision: 1n, changes: [
+      create(MemoryChangeSchema, { seq: 1n, recordId: 'm-new', action: MemoryChange_Action.SAVED, title: 'New host record' }),
+    ] });
+    const other: HostProfile = { id: 'other', name: 'Other', endpoint: 'wss://other.test/ws', kind: 'daemon' };
+    const values = new Map<string, string>([['arc-web.local.v1', JSON.stringify({
+      hosts: [host, other], activeHostId: host.id, selected: {}, drafts: {}, inputs: {}, choices: {},
+    })]]);
+    const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); },
+      removeItem: (key: string) => { values.delete(key); }, clear: () => values.clear(), key: () => null, get length() { return values.size; } } as Storage;
+    const clients: Record<string, FakeClient> = { [host.endpoint]: first, [other.endpoint]: second };
+    const workspace = new Workspace(storage, (endpoint) => clients[endpoint] as never);
+    workspace.initialize(); await tick();
+    workspace.selectHost(other.id); await tick();
+    first.memoryGate = () => stale.promise;
+    workspace.selectHost(host.id); await tick();
+    const pending = workspace.refreshMemory();
+    workspace.selectHost(other.id); await tick();
+    expect(workspace.memory.changes.map((change) => change.recordId)).toEqual(['m-new']);
+    stale.resolve();
+    await pending; await tick();
+    expect(workspace.memory.changes.map((change) => change.recordId)).toEqual(['m-new']);
+    expect(workspace.memoryRecord).toBeNull();
+    workspace.dispose();
+  });
+
+  it('revalidates an open record without disturbing it when nothing changed', async () => {
+    const client = new FakeClient();
+    const record = create(MemoryRecordSchema, { id: 'm-1', kind: MemoryRecord_Kind.PREFERENCE, namespace: 'global', title: 'Long body', summary: 'Short', body: 'Body text' });
+    client.memoryRecords = [record];
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 1n, changes: [
+      create(MemoryChangeSchema, { seq: 1n, recordId: 'm-1', action: MemoryChange_Action.SAVED, title: 'Long body' }),
+    ] });
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.openMemoryRecord('m-1');
+    const opened = workspace.memoryRecord;
+    expect(opened).toMatchObject({ state: 'active', record: { body: 'Body text' } });
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 2n, changes: [
+      create(MemoryChangeSchema, { seq: 2n, recordId: 'm-9', action: MemoryChange_Action.SAVED, title: 'Unrelated' }),
+      ...client.memoryChanges.changes,
+    ] });
+    await workspace.refreshMemory(); await tick();
+    expect(workspace.memoryRecord).toBe(opened);
+    expect(client.recordCalls).toBe(2);
+    workspace.dispose();
+  });
+
+  it('stops presenting a record as active once it is removed or superseded elsewhere', async () => {
+    const client = new FakeClient();
+    client.memoryRecords = [create(MemoryRecordSchema, { id: 'm-1', kind: MemoryRecord_Kind.FACT, namespace: 'global', title: 'Doomed', body: 'Removed body' })];
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 1n, changes: [
+      create(MemoryChangeSchema, { seq: 1n, recordId: 'm-1', action: MemoryChange_Action.SAVED, title: 'Doomed' }),
+    ] });
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.openMemoryRecord('m-1');
+    expect(workspace.memoryRecord?.state).toBe('active');
+    client.memoryRecords = [];
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 2n, changes: [
+      create(MemoryChangeSchema, { seq: 2n, recordId: 'm-1', action: MemoryChange_Action.REMOVED, title: 'Doomed', summary: 'metadata only' }),
+      ...client.memoryChanges.changes,
+    ] });
+    await workspace.refreshMemory(); await tick();
+    expect(workspace.memoryRecord).toMatchObject({ state: 'missing', record: null });
+    workspace.dispose();
+  });
+
+  it('reports a stale record read without discarding the body on screen', async () => {
+    const client = new FakeClient();
+    client.memoryRecords = [create(MemoryRecordSchema, { id: 'm-1', kind: MemoryRecord_Kind.FACT, namespace: 'global', title: 'Kept', body: 'Body text' })];
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.openMemoryRecord('m-1');
+    client.recordError = new ArcConnectionError('WebSocket disconnected', 'unknown');
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 3n, changes: [
+      create(MemoryChangeSchema, { seq: 3n, recordId: 'm-1', action: MemoryChange_Action.UPDATED, title: 'Kept' }),
+    ] });
+    await workspace.refreshMemory(); await tick();
+    expect(workspace.memoryRecord).toMatchObject({
+      state: 'active', record: { body: 'Body text' }, warning: 'Could not refresh this record. It may be out of date.',
+    });
+    client.recordError = undefined;
+    client.memoryChanges = create(MemoryChangesSchema, { revision: 4n, changes: [
+      create(MemoryChangeSchema, { seq: 4n, recordId: 'm-2', action: MemoryChange_Action.SAVED, title: 'Elsewhere' }),
+      ...client.memoryChanges.changes,
+    ] });
+    await workspace.refreshMemory(); await tick();
+    expect(workspace.memoryRecord?.warning).toBe('');
+    expect(workspace.memoryRecord?.record?.body).toBe('Body text');
+    workspace.dispose();
+  });
+
+  it('does not reopen a record the reader already closed after a removal', async () => {
+    const client = new FakeClient();
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.openMemoryRecord('m-1');
+    workspace.closeMemoryRecord();
+    await workspace.removeMemoryRecord('m-1'); await tick();
+    expect(client.deletes).toEqual(['m-1']);
+    expect(workspace.memoryRecord).toBeNull();
+    workspace.dispose();
+  });
+
+  it('keeps a refused removal visible and never retries it automatically', async () => {
+    const client = new FakeClient();
+    client.deleteError = new ArcRequestError('memory_conflict', 'record is not removable');
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.removeMemoryRecord('m-1');
+    expect(client.deletes).toEqual(['m-1']);
+    expect(workspace.memory.action('m-1')).toMatchObject({ state: 'failed' });
+    expect(workspace.memory.action('m-1')?.message).toContain('record is not removable');
+    expect(workspace.memoryIssues).toMatchObject([{ recordId: 'm-1' }]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(client.deletes).toEqual(['m-1']);
+    workspace.dispose();
+  });
+
+  it('reports an interrupted removal as uncertain and names the deletion on undo', async () => {
+    const client = new FakeClient();
+    client.deleteError = new ArcConnectionError('WebSocket disconnected', 'unknown');
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.removeMemoryRecord('m-1');
+    expect(workspace.memory.action('m-1')).toMatchObject({ state: 'uncertain' });
+    expect(workspace.memory.action('m-1')?.message).toContain('press Refresh');
+    client.restoreError = new ArcRequestError('unknown_deletion', 'deletion is no longer current');
+    await workspace.restoreMemoryRecord('m-1', 42n);
+    expect(client.restores).toEqual([{ id: 'm-1', seq: 42n }]);
+    expect(workspace.memory.action('m-1')).toMatchObject({ state: 'failed' });
+    expect(workspace.memory.action('m-1')?.message).toContain('deletion is no longer current');
+    workspace.dispose();
+  });
+
+  it('treats internal and unknown refusals as uncertain, never as no-change', async () => {
+    for (const code of ['internal', 'memory_delete_failed']) {
+      const client = new FakeClient();
+      client.deleteError = new ArcRequestError(code, 'projection failed');
+      const workspace = new Workspace(null, () => client as never, host);
+      workspace.initialize(); await tick();
+      await workspace.removeMemoryRecord('m-1');
+      expect(workspace.memory.action('m-1')).toMatchObject({ state: 'uncertain' });
+      expect(workspace.memory.action('m-1')?.message).toContain(`ARC failed (${code}): projection failed`);
+      expect(workspace.memory.action('m-1')?.message).not.toContain('made no change');
+      workspace.dispose();
+    }
+  });
+
+  it('names a definite refusal as no change', async () => {
+    const client = new FakeClient();
+    client.deleteError = new ArcRequestError('unknown_record', 'no memory record m-1');
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.removeMemoryRecord('m-1');
+    expect(workspace.memory.action('m-1')).toMatchObject({ state: 'failed' });
+    expect(workspace.memory.action('m-1')?.message).toContain('unknown_record');
+    expect(workspace.memory.action('m-1')?.message).toContain('ARC made no change');
+    workspace.dispose();
+  });
+
+  it('refreshes the open record even when the change list is unchanged', async () => {
+    const client = new FakeClient();
+    client.memoryRecords = [create(MemoryRecordSchema, { id: 'm-1', kind: MemoryRecord_Kind.FACT, namespace: 'global', title: 'Kept', body: 'Body text' })];
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    await workspace.openMemoryRecord('m-1');
+    expect(workspace.memoryRecord?.record?.body).toBe('Body text');
+    const records = client.recordCalls;
+    client.memoryRecords = [create(MemoryRecordSchema, { id: 'm-1', kind: MemoryRecord_Kind.FACT, namespace: 'global', title: 'Kept', body: 'Edited body' })];
+    await workspace.refreshMemoryView(); await tick();
+    expect(client.recordCalls).toBe(records + 1);
+    expect(workspace.memoryRecord?.record?.body).toBe('Edited body');
+    expect(workspace.memoryRecord?.warning).toBe('');
     workspace.dispose();
   });
 });

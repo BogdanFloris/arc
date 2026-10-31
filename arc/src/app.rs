@@ -38,6 +38,15 @@ pub enum Command {
     ReviewDelete {
         record_id: String,
     },
+    MemoryChanges,
+    FetchRecord {
+        record_id: String,
+        generation: u64,
+    },
+    MemoryRestore {
+        record_id: String,
+        deleted_seq: u64,
+    },
     ListJobs,
     ListModels,
     SelectModel {
@@ -138,6 +147,21 @@ pub enum NetEvent {
     ReviewItems(Vec<ReviewEntry>),
     MemoryItems(Vec<ReviewEntry>),
     ReviewChanged(u32),
+    MemoryChanges {
+        changes: Vec<MemoryChange>,
+        revision: u64,
+    },
+    RecordFetched {
+        record_id: String,
+        generation: u64,
+        record: Option<RecordDetail>,
+    },
+    MemoryRemoved {
+        record_id: String,
+    },
+    MemoryRestored {
+        record_id: String,
+    },
     JobItems(Vec<JobInfo>),
     ProjectsSeeded(Vec<ProjectInfo>),
     ModelItems(Vec<ModelChoice>),
@@ -178,6 +202,81 @@ pub struct Review {
     pub loaded: bool,
     pub pending_delete: bool,
     pub all: bool,
+    pub(crate) pending: Option<(usize, ReviewEntry)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryChange {
+    pub seq: u64,
+    pub at: Option<i64>,
+    pub source: Source,
+    pub action: i32,
+    pub record_id: String,
+    pub superseded_id: String,
+    pub namespace: String,
+    pub kind: i32,
+    pub title: String,
+    pub summary: String,
+}
+
+impl MemoryChange {
+    pub fn action_word(&self) -> &'static str {
+        use arc_proto::v1::memory_change::Action;
+        match Action::try_from(self.action) {
+            Ok(Action::Saved) => "saved",
+            Ok(Action::Updated) => "updated",
+            Ok(Action::Removed) => "removed",
+            Ok(Action::Restored) => "restored",
+            Ok(Action::Unspecified) | Err(_) => "changed",
+        }
+    }
+
+    pub fn action(&self) -> arc_proto::v1::memory_change::Action {
+        use arc_proto::v1::memory_change::Action;
+        Action::try_from(self.action).unwrap_or(Action::Unspecified)
+    }
+
+    pub fn is_live_write(&self) -> bool {
+        use arc_proto::v1::memory_change::Action;
+        matches!(self.action(), Action::Saved | Action::Updated)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordDetail {
+    pub id: String,
+    pub kind: i32,
+    pub namespace: String,
+    pub title: String,
+    pub summary: String,
+    pub body: String,
+    pub status: i32,
+    // Session id and optional learning time, in microseconds.
+    pub provenance: Vec<(String, Option<i64>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordBody {
+    Loading,
+    Active(RecordDetail),
+    Gone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordView {
+    pub id: String,
+    pub body: RecordBody,
+    pub scroll: usize,
+    pub pending_delete: bool,
+    pub note: Option<String>,
+    generation: u64,
+    back: Box<Overlay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryHistory {
+    pub selected: usize,
+    pub loaded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +398,8 @@ pub enum Overlay {
     },
     Picker(Picker),
     Review(Review),
+    MemoryChanges(MemoryHistory),
+    Record(RecordView),
     Jobs(Jobs),
     Models(Models),
     SessionStatus,
@@ -388,6 +489,11 @@ pub struct App {
     pending_model: Option<PendingModel>,
     pending_thinking: Option<PendingThinking>,
     pub review_pending: u32,
+    pub memory_changes: Vec<MemoryChange>,
+    pub memory_revision: u64,
+    memory_loaded: bool,
+    record_seq: u64,
+    pub memory_notice: Option<MemoryChange>,
     launch_dir: Option<PathBuf>,
 }
 
@@ -454,6 +560,24 @@ impl App {
             _ => None,
         }
     }
+    pub fn record(&self) -> Option<&RecordView> {
+        match &self.overlay {
+            Overlay::Record(value) => Some(value),
+            _ => None,
+        }
+    }
+    pub fn record_mut(&mut self) -> Option<&mut RecordView> {
+        match &mut self.overlay {
+            Overlay::Record(value) => Some(value),
+            _ => None,
+        }
+    }
+    pub fn memory_history(&self) -> Option<&MemoryHistory> {
+        match &self.overlay {
+            Overlay::MemoryChanges(value) => Some(value),
+            _ => None,
+        }
+    }
 
     pub fn pending_attachments(&self) -> &[ImageAttachment] {
         &self.pending_attachments
@@ -512,6 +636,11 @@ impl App {
             pending_model: None,
             pending_thinking: None,
             review_pending: 0,
+            memory_changes: Vec::new(),
+            memory_revision: 0,
+            memory_loaded: false,
+            record_seq: 0,
+            memory_notice: None,
             launch_dir: None,
         }
     }
@@ -578,6 +707,17 @@ impl App {
                 review.pending_delete = false;
                 move_row(&mut review.selected, review.items.len());
             }
+            Overlay::MemoryChanges(history) => {
+                move_row(&mut history.selected, self.memory_changes.len());
+            }
+            Overlay::Record(record) => {
+                record.pending_delete = false;
+                record.scroll = if up {
+                    record.scroll.saturating_sub(lines)
+                } else {
+                    record.scroll.saturating_add(lines)
+                };
+            }
             Overlay::Jobs(jobs) => {
                 jobs.confirmation = None;
                 move_row(&mut jobs.selected, jobs.items.len());
@@ -623,6 +763,9 @@ impl App {
         }
         if self.overlay != Overlay::None && !self.picker().is_some_and(|picker| picker.filtering) {
             match key.code {
+                KeyCode::Esc | KeyCode::Char('q') if matches!(self.overlay, Overlay::Record(_)) => {
+                    return self.on_record_key(key.code);
+                }
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.overlay = Overlay::None;
                     return None;
@@ -648,6 +791,8 @@ impl App {
         }
         match self.overlay {
             Overlay::Review(_) => return self.on_review_key(key.code),
+            Overlay::MemoryChanges(_) => return self.on_changes_key(key.code),
+            Overlay::Record(_) => return self.on_record_key(key.code),
             Overlay::Jobs(_) => return self.on_jobs_key(key.code),
             Overlay::Models(_) => return self.on_models_key(key.code),
             Overlay::Picker(_) => return self.on_picker_key(key.code),
@@ -907,6 +1052,12 @@ impl App {
             KeyCode::Char('?') => self.overlay = Overlay::Help { scroll: 0 },
             KeyCode::Char('J') => return Some(self.open_jobs()),
             KeyCode::Char('Q') => return Some(self.open_review()),
+            KeyCode::Char('m') => {
+                return Some(match self.memory_notice.clone() {
+                    Some(notice) => self.open_record(&notice.record_id),
+                    None => self.open_memory_changes(),
+                });
+            }
             KeyCode::Char('M') => return self.open_models(false),
             KeyCode::Char('y') if self.status != Status::Streaming => {
                 return self.yank_last_reply();
@@ -1256,6 +1407,7 @@ impl App {
                     "q" | "q!" | "qa" | "quit" => self.quit = true,
                     "review" => return Some(self.open_review()),
                     "memory" => return Some(self.open_memory()),
+                    "memory-changes" => return Some(self.open_memory_changes()),
                     "jobs" => return Some(self.open_jobs()),
                     "model" => return self.open_models(false),
                     "model-default" => return self.open_models(true),
@@ -1394,6 +1546,7 @@ impl App {
             loaded: false,
             pending_delete: false,
             all: false,
+            pending: None,
         });
         Command::ReviewList {
             since_micros: chrono::Utc::now().timestamp_micros() - REVIEW_WINDOW_MICROS,
@@ -1407,8 +1560,131 @@ impl App {
             loaded: false,
             pending_delete: false,
             all: true,
+            pending: None,
         });
         Command::MemoryList
+    }
+
+    fn open_memory_changes(&mut self) -> Command {
+        self.memory_notice = None;
+        self.overlay = Overlay::MemoryChanges(MemoryHistory {
+            selected: 0,
+            loaded: self.memory_loaded,
+        });
+        Command::MemoryChanges
+    }
+
+    fn open_record(&mut self, record_id: &str) -> Command {
+        self.memory_notice = None;
+        self.overlay = Overlay::Record(RecordView {
+            id: record_id.to_owned(),
+            body: RecordBody::Loading,
+            scroll: 0,
+            pending_delete: false,
+            note: None,
+            generation: 0,
+            back: Box::new(std::mem::replace(&mut self.overlay, Overlay::None)),
+        });
+        self.refetch_record().expect("the record is open")
+    }
+
+    fn refetch_record(&mut self) -> Option<Command> {
+        let record_id = self.record()?.id.clone();
+        self.record_seq = self.record_seq.wrapping_add(1);
+        let generation = self.record_seq;
+        self.record_mut().expect("record is open").generation = generation;
+        Some(Command::FetchRecord {
+            record_id,
+            generation,
+        })
+    }
+
+    fn fence_record(&mut self) {
+        self.record_seq = self.record_seq.wrapping_add(1);
+        let generation = self.record_seq;
+        if let Some(view) = self.record_mut() {
+            view.generation = generation;
+        }
+    }
+
+    pub(crate) fn newest_change_for(&self, record_id: &str) -> Option<&MemoryChange> {
+        self.memory_changes
+            .iter()
+            .find(|change| change.record_id == record_id)
+    }
+
+    pub(crate) fn latest_removal(&self, record_id: &str) -> Option<u64> {
+        let newest = self.newest_change_for(record_id)?;
+        (newest.action() == arc_proto::v1::memory_change::Action::Removed).then_some(newest.seq)
+    }
+
+    fn on_record_key(&mut self, code: KeyCode) -> Option<Command> {
+        if !matches!(self.overlay, Overlay::Record(_)) {
+            return None;
+        }
+        if matches!(code, KeyCode::Esc | KeyCode::Char('q')) {
+            if let Overlay::Record(view) = std::mem::replace(&mut self.overlay, Overlay::None) {
+                self.overlay = *view.back;
+            }
+            return None;
+        }
+        let RecordView { id, body, .. } = self.record().expect("record is open");
+        let active = matches!(body, RecordBody::Active(_));
+        let gone = matches!(body, RecordBody::Gone);
+        let id = id.clone();
+        match code {
+            KeyCode::Char('g') | KeyCode::Home => self.record_mut().expect("open").scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                self.record_mut().expect("open").scroll = usize::MAX / 2;
+            }
+            KeyCode::Char('r') => return self.refetch_record(),
+            KeyCode::Char('d') if active && self.record().expect("open").pending_delete => {
+                self.record_mut().expect("open").pending_delete = false;
+                return Some(Command::ReviewDelete { record_id: id });
+            }
+            KeyCode::Char('d') if active => {
+                self.record_mut().expect("open").pending_delete = true;
+            }
+            KeyCode::Char('u') if gone => {
+                let undo = self.latest_removal(&id);
+                let view = self.record_mut().expect("open");
+                match undo {
+                    Some(deleted_seq) => {
+                        view.note = None;
+                        return Some(Command::MemoryRestore {
+                            record_id: id,
+                            deleted_seq,
+                        });
+                    }
+                    None => {
+                        view.note = Some("no recorded removal to undo".to_owned());
+                    }
+                }
+            }
+            _ => {
+                if let Some(view) = self.record_mut() {
+                    view.pending_delete = false;
+                }
+            }
+        }
+        None
+    }
+
+    fn on_changes_key(&mut self, code: KeyCode) -> Option<Command> {
+        let selected = self.memory_history().expect("changes are open").selected;
+        match code {
+            KeyCode::Enter => {
+                let record_id = self.memory_changes.get(selected)?.record_id.clone();
+                return Some(self.open_record(&record_id));
+            }
+            KeyCode::Char('r') => return Some(Command::MemoryChanges),
+            KeyCode::Char('u') => {
+                let change = self.memory_changes.get(selected)?;
+                return Some(self.open_record(&change.record_id.clone()));
+            }
+            _ => {}
+        }
+        None
     }
 
     fn on_review_key(&mut self, code: KeyCode) -> Option<Command> {
@@ -1418,6 +1694,11 @@ impl App {
             } else {
                 self.open_review()
             });
+        }
+        if code == KeyCode::Enter {
+            let selected = self.review().expect("open").selected;
+            let record_id = self.review()?.items.get(selected)?.id.clone();
+            return Some(self.open_record(&record_id));
         }
         let review = self.review_mut().expect("review is open");
         match code {
@@ -1451,9 +1732,205 @@ impl App {
         if review.items.is_empty() {
             return None;
         }
-        let entry = review.items.remove(review.selected);
+        let index = review.selected;
+        let entry = review.items.remove(index);
         review.selected = review.selected.min(review.items.len().saturating_sub(1));
+        review.pending = Some((index, entry.clone()));
         Some(entry.id)
+    }
+
+    fn refresh_rows(review: &mut Review, items: Vec<ReviewEntry>) {
+        let selected = review
+            .items
+            .get(review.selected)
+            .map(|entry| entry.id.clone());
+        review.loaded = true;
+        review.pending_delete = false;
+        review.items = items;
+        match selected.and_then(|id| review.items.iter().position(|entry| entry.id == id)) {
+            Some(at) => review.selected = at,
+            None => review.selected = review.selected.min(review.items.len().saturating_sub(1)),
+        }
+    }
+
+    fn apply_memory_changes(
+        &mut self,
+        changes: Vec<MemoryChange>,
+        revision: u64,
+    ) -> Option<Command> {
+        let reconnect = !self.memory_loaded;
+        let reset = revision < self.memory_revision;
+        let mut seen = HashSet::new();
+        let mut rows: Vec<MemoryChange> = changes
+            .into_iter()
+            .filter(|change| seen.insert(change.seq))
+            .collect();
+        rows.sort_by_key(|change| std::cmp::Reverse(change.seq));
+        // Empty history and the first event both use zero.
+        if !reconnect && !reset && revision == self.memory_revision && rows == self.memory_changes {
+            return None;
+        }
+        let previous = self.memory_changes.iter().map(|change| change.seq).max();
+        let seat = self.history_selection();
+        self.memory_changes = rows;
+        self.memory_revision = revision;
+        self.memory_loaded = true;
+        for history in self.histories_mut() {
+            history.loaded = true;
+        }
+        self.restore_history_selection(seat);
+        if reconnect || reset {
+            self.memory_notice = None;
+        } else {
+            self.refresh_memory_notice(previous);
+        }
+        self.revalidate_record()
+    }
+
+    fn histories_mut(&mut self) -> Vec<&mut MemoryHistory> {
+        let mut histories = Vec::new();
+        match &mut self.overlay {
+            Overlay::MemoryChanges(history) => histories.push(history),
+            Overlay::Record(view) => {
+                if let Overlay::MemoryChanges(history) = view.back.as_mut() {
+                    histories.push(history);
+                }
+            }
+            _ => {}
+        }
+        histories
+    }
+
+    fn history_selection(&self) -> Option<(usize, u64)> {
+        let history = match &self.overlay {
+            Overlay::MemoryChanges(history) => history,
+            Overlay::Record(view) => match view.back.as_ref() {
+                Overlay::MemoryChanges(history) => history,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((
+            history.selected,
+            self.memory_changes.get(history.selected)?.seq,
+        ))
+    }
+
+    fn restore_history_selection(&mut self, seat: Option<(usize, u64)>) {
+        let Some((index, seq)) = seat else {
+            return;
+        };
+        let at = self
+            .memory_changes
+            .iter()
+            .position(|change| change.seq == seq)
+            .unwrap_or(index)
+            .min(self.memory_changes.len().saturating_sub(1));
+        for history in self.histories_mut() {
+            history.selected = at;
+        }
+    }
+
+    fn refresh_memory_notice(&mut self, previous: Option<u64>) {
+        let superseded: HashSet<String> = self
+            .memory_changes
+            .iter()
+            .map(|change| change.superseded_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut seen = HashSet::new();
+        let fresh = self
+            .memory_changes
+            .iter()
+            .find(|change| {
+                seen.insert(change.record_id.clone())
+                    && !superseded.contains(&change.record_id)
+                    && change.is_live_write()
+            })
+            .cloned();
+        let current = self
+            .memory_notice
+            .as_ref()
+            .map(|notice| notice.record_id.clone());
+        let kept = current
+            .as_ref()
+            .is_some_and(|id| fresh.as_ref().is_some_and(|row| &row.record_id == id));
+        if !kept {
+            self.memory_notice = None;
+        }
+        if let Some(row) = fresh {
+            if Some(row.seq) > previous {
+                self.memory_notice = Some(row);
+            }
+        }
+    }
+
+    // Absence from twenty changes does not prove current state.
+    fn revalidate_record(&mut self) -> Option<Command> {
+        let view = self.record()?;
+        let id = view.id.clone();
+        let replaced = self
+            .memory_changes
+            .iter()
+            .any(|change| change.superseded_id == id);
+        let removed = self
+            .newest_change_for(&id)
+            .is_some_and(|change| change.action() == arc_proto::v1::memory_change::Action::Removed);
+        if replaced || removed {
+            self.fence_record();
+            let view = self.record_mut().expect("record is open");
+            view.pending_delete = false;
+            view.note = None;
+            view.body = RecordBody::Gone;
+            return None;
+        }
+        self.refetch_record()
+    }
+
+    fn rollback_memory_removal(&mut self) {
+        fn rollback(overlay: &mut Overlay) {
+            let Overlay::Review(review) = overlay else {
+                return;
+            };
+            let Some((index, entry)) = review.pending.take() else {
+                return;
+            };
+            let at = index.min(review.items.len());
+            review.items.insert(at, entry);
+            review.selected = at;
+        }
+        match &mut self.overlay {
+            Overlay::Record(view) => rollback(&mut view.back),
+            overlay => rollback(overlay),
+        }
+    }
+
+    fn confirm_memory_removal(&mut self) {
+        fn confirm(overlay: &mut Overlay) {
+            if let Overlay::Review(review) = overlay {
+                review.pending = None;
+            }
+        }
+        match &mut self.overlay {
+            Overlay::Record(view) => confirm(&mut view.back),
+            overlay => confirm(overlay),
+        }
+    }
+
+    fn forget_memory_row(&mut self, record_id: &str) {
+        fn forget(overlay: &mut Overlay, record_id: &str) {
+            let Overlay::Review(review) = overlay else {
+                return;
+            };
+            if let Some(at) = review.items.iter().position(|item| item.id == record_id) {
+                review.items.remove(at);
+                review.selected = review.selected.min(review.items.len().saturating_sub(1));
+            }
+        }
+        forget(&mut self.overlay, record_id);
+        if let Overlay::Record(view) = &mut self.overlay {
+            forget(&mut view.back, record_id);
+        }
     }
 
     fn can_switch_session(&mut self) -> bool {
@@ -2491,6 +2968,11 @@ impl App {
             NetEvent::RequestFailed { code, msg } => {
                 self.pending_thinking = None;
                 self.refetch_in_flight = false;
+                self.rollback_memory_removal();
+                if let Some(view) = self.record_mut() {
+                    view.pending_delete = false;
+                    view.note = Some(format!("{code}: {msg}"));
+                }
                 self.last_error = Some(code.clone());
                 self.push_block(Block::Fault { code, msg });
                 self.turn_over();
@@ -2499,10 +2981,7 @@ impl App {
             NetEvent::ReviewItems(items) => {
                 if let Some(review) = self.review_mut() {
                     if !review.all {
-                        review.items = items;
-                        review.selected = 0;
-                        review.loaded = true;
-                        review.pending_delete = false;
+                        Self::refresh_rows(review, items);
                     }
                 }
                 None
@@ -2510,10 +2989,7 @@ impl App {
             NetEvent::MemoryItems(items) => {
                 if let Some(review) = self.review_mut() {
                     if review.all {
-                        review.items = items;
-                        review.selected = 0;
-                        review.loaded = true;
-                        review.pending_delete = false;
+                        Self::refresh_rows(review, items);
                     }
                 }
                 None
@@ -2521,6 +2997,51 @@ impl App {
             NetEvent::ReviewChanged(pending) => {
                 self.review_pending = pending;
                 None
+            }
+            NetEvent::MemoryChanges { changes, revision } => {
+                self.apply_memory_changes(changes, revision)
+            }
+            NetEvent::RecordFetched {
+                record_id,
+                generation,
+                record,
+            } => {
+                let view = self.record_mut()?;
+                if view.id != record_id || view.generation != generation {
+                    return None; // an answer for a view that has since moved on
+                }
+                view.pending_delete = false;
+                view.body = match record {
+                    Some(detail) => RecordBody::Active(detail),
+                    None => RecordBody::Gone,
+                };
+                None
+            }
+            NetEvent::MemoryRemoved { record_id } => {
+                self.confirm_memory_removal();
+                self.forget_memory_row(&record_id);
+                if self.record().is_some_and(|view| view.id == record_id) {
+                    self.fence_record();
+                }
+                if let Some(view) = self.record_mut() {
+                    if view.id == record_id {
+                        view.pending_delete = false;
+                        view.note = None;
+                        view.body = RecordBody::Gone;
+                    }
+                }
+                Some(Command::MemoryChanges)
+            }
+            NetEvent::MemoryRestored { record_id } => {
+                self.confirm_memory_removal();
+                if self.record().is_none_or(|view| view.id != record_id) {
+                    return Some(Command::MemoryChanges);
+                }
+                let view = self.record_mut().expect("record is open");
+                view.pending_delete = false;
+                view.note = None;
+                view.body = RecordBody::Loading;
+                self.refetch_record()
             }
             NetEvent::ModelItems(items) => {
                 if let Overlay::Thinking(picker) = &mut self.overlay {
@@ -2718,6 +3239,8 @@ impl App {
             NetEvent::Disconnected { reason } => {
                 self.pending_model = None;
                 self.pending_thinking = None;
+                self.memory_loaded = false;
+                self.rollback_memory_removal();
                 for mut attachments in self.sending_attachments.drain(..) {
                     self.pending_attachments.append(&mut attachments);
                 }
@@ -3419,6 +3942,8 @@ fn history_blocks(
 
 #[cfg(test)]
 mod tests {
+    use arc_proto::v1::memory_change::Action;
+
     use crate::app::Overlay;
     use arc_proto::v1::{HistoryToolCall, HistoryToolResult};
 
@@ -5047,6 +5572,678 @@ mod tests {
         let review = app.review().expect("still open");
         assert_eq!(review.items, [entry("mr-1", "one")]);
         assert!(!review.pending_delete);
+    }
+
+    fn change(
+        seq: u64,
+        action: arc_proto::v1::memory_change::Action,
+        record_id: &str,
+        title: &str,
+    ) -> MemoryChange {
+        MemoryChange {
+            seq,
+            at: Some(1_700_000_000_000_000),
+            source: Source::Model,
+            action: action as i32,
+            record_id: record_id.to_owned(),
+            superseded_id: String::new(),
+            namespace: "global".to_owned(),
+            kind: arc_proto::v1::memory_record::Kind::Preference as i32,
+            title: title.to_owned(),
+            summary: format!("{title} summary"),
+        }
+    }
+
+    fn detail(id: &str, body: &str) -> RecordDetail {
+        RecordDetail {
+            id: id.to_owned(),
+            kind: arc_proto::v1::memory_record::Kind::Preference as i32,
+            namespace: "global".to_owned(),
+            title: "reply style".to_owned(),
+            summary: "short and plain".to_owned(),
+            body: body.to_owned(),
+            status: arc_proto::v1::memory_record::Status::Active as i32,
+            provenance: vec![("s-one".to_owned(), Some(1_700_000_000_000_000))],
+        }
+    }
+
+    fn feed(app: &mut App, rows: Vec<MemoryChange>, revision: u64) -> Option<Command> {
+        app.on_net(NetEvent::MemoryChanges {
+            changes: rows,
+            revision,
+        })
+    }
+
+    fn open_noticed_record(app: &mut App, id: &str) -> Option<Command> {
+        feed(app, vec![change(1, Action::Saved, id, "reply style")], 1);
+        feed(app, vec![change(2, Action::Updated, id, "reply style")], 2);
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('m')))
+    }
+
+    #[test]
+    fn the_first_feed_read_is_quiet_and_a_later_live_write_notices_once() {
+        let mut app = App::new();
+        feed(
+            &mut app,
+            vec![change(5, Action::Saved, "mr-a", "reply style")],
+            5,
+        );
+        assert_eq!(app.memory_changes.len(), 1);
+        assert_eq!(app.memory_notice, None, "history seeds without a notice");
+
+        feed(
+            &mut app,
+            vec![
+                change(10, Action::Updated, "mr-a", "reply style"),
+                change(5, Action::Saved, "mr-a", "reply style"),
+            ],
+            10,
+        );
+        assert_eq!(
+            app.memory_notice.as_ref().map(|notice| notice.seq),
+            Some(10),
+            "a live update is the one quiet notice"
+        );
+
+        feed(
+            &mut app,
+            vec![
+                change(12, Action::Restored, "mr-b", "guitar"),
+                change(10, Action::Updated, "mr-a", "reply style"),
+            ],
+            12,
+        );
+        assert_eq!(
+            app.memory_notice.as_ref().map(|notice| notice.seq),
+            Some(10),
+            "removal and undo are user actions, not notices"
+        );
+    }
+
+    #[test]
+    fn a_disconnect_makes_the_next_read_quiet_again() {
+        let mut app = App::new();
+        feed(&mut app, vec![change(1, Action::Saved, "mr-a", "one")], 1);
+        app.on_net(NetEvent::Disconnected {
+            reason: "the daemon closed the connection".to_owned(),
+        });
+        feed(
+            &mut app,
+            vec![change(2, Action::Saved, "mr-b", "missed it")],
+            2,
+        );
+        assert_eq!(
+            app.memory_notice, None,
+            "what arrived while disconnected belongs to the history, not the notice"
+        );
+        assert_eq!(app.memory_changes.len(), 1, "the history still caught up");
+    }
+
+    #[test]
+    fn the_reply_replaces_the_window_and_ignores_a_withdrawn_sequence() {
+        let mut app = App::new();
+        feed(
+            &mut app,
+            vec![
+                change(4, Action::Saved, "mr-d", "four"),
+                change(3, Action::Saved, "mr-c", "three"),
+            ],
+            4,
+        );
+        feed(
+            &mut app,
+            vec![
+                change(5, Action::Saved, "mr-e", "five"),
+                change(4, Action::Saved, "mr-d", "four"),
+            ],
+            5,
+        );
+        assert_eq!(
+            app.memory_changes
+                .iter()
+                .map(|row| row.seq)
+                .collect::<Vec<_>>(),
+            [5, 4],
+            "the answer is the whole window, not a union of windows"
+        );
+
+        feed(&mut app, vec![change(4, Action::Saved, "mr-d", "four")], 4);
+        assert_eq!(
+            app.memory_changes
+                .iter()
+                .map(|row| row.seq)
+                .collect::<Vec<_>>(),
+            [4],
+            "a shorter window still replaces; order comes from the daemon"
+        );
+        assert_eq!(app.memory_revision, 4);
+    }
+
+    #[test]
+    fn an_unchanged_read_keeps_the_record_body_and_its_scroll() {
+        let mut app = App::new();
+        open_noticed_record(&mut app, "mr-a");
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 1,
+            record: Some(detail("mr-a", "the body")),
+        });
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.record().expect("open").scroll, 1);
+
+        assert_eq!(
+            feed(
+                &mut app,
+                vec![change(2, Action::Updated, "mr-a", "reply style")],
+                2
+            ),
+            None,
+            "the same revision asks for nothing"
+        );
+        let record = app.record().expect("still open");
+        assert_eq!(record.scroll, 1, "the reading position survives");
+        assert!(matches!(record.body, RecordBody::Active(_)));
+    }
+
+    #[test]
+    fn a_burst_past_the_window_still_revalidates_the_open_record() {
+        let mut app = App::new();
+        open_noticed_record(&mut app, "mr-a");
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 1,
+            record: Some(detail("mr-a", "the body")),
+        });
+
+        let burst: Vec<MemoryChange> = (20..40)
+            .rev()
+            .map(|seq| change(seq, Action::Saved, &format!("mr-{seq}"), "other"))
+            .collect();
+        let asked = feed(&mut app, burst, 39);
+
+        assert_eq!(
+            asked,
+            Some(Command::FetchRecord {
+                record_id: "mr-a".to_owned(),
+                generation: 2,
+            }),
+            "absence from a twenty-row window proves nothing"
+        );
+        assert!(
+            matches!(app.record().expect("open").body, RecordBody::Active(_)),
+            "the body stays readable until the answer lands"
+        );
+    }
+
+    #[test]
+    fn a_removal_in_the_feed_marks_the_open_record_gone_without_a_read() {
+        let mut app = App::new();
+        open_noticed_record(&mut app, "mr-a");
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 1,
+            record: Some(detail("mr-a", "the body")),
+        });
+
+        let asked = feed(
+            &mut app,
+            vec![change(8, Action::Removed, "mr-a", "reply style")],
+            8,
+        );
+        assert_eq!(asked, None, "the window already names the outcome");
+        assert_eq!(app.record().expect("open").body, RecordBody::Gone);
+    }
+
+    #[test]
+    fn a_superseding_change_marks_the_open_record_gone() {
+        let mut app = App::new();
+        open_noticed_record(&mut app, "mr-a");
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 1,
+            record: Some(detail("mr-a", "the body")),
+        });
+
+        let mut supersede = change(8, Action::Updated, "mr-b", "reply style");
+        supersede.superseded_id = "mr-a".to_owned();
+        feed(&mut app, vec![supersede], 8);
+        assert_eq!(
+            app.record().expect("open").body,
+            RecordBody::Gone,
+            "a replaced id is not active, whatever its old body said"
+        );
+    }
+
+    #[test]
+    fn a_late_read_cannot_reopen_a_closed_or_replaced_view() {
+        let mut app = App::new();
+        open_noticed_record(&mut app, "mr-a");
+
+        app.on_key(key(KeyCode::Char('r')));
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 1,
+            record: Some(detail("mr-a", "stale body")),
+        });
+        assert_eq!(
+            app.record().expect("open").body,
+            RecordBody::Loading,
+            "an answer for a superseded read is dropped"
+        );
+
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 2,
+            record: Some(detail("mr-a", "the body")),
+        });
+        assert_eq!(
+            app.record().expect("open").body,
+            RecordBody::Active(detail("mr-a", "the body"))
+        );
+
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.record(), None, "closed");
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: 2,
+            record: Some(detail("mr-a", "reopened by a late answer")),
+        });
+        assert_eq!(app.overlay, Overlay::None, "a closed view stays closed");
+    }
+
+    #[test]
+    fn undo_is_offered_only_while_removal_is_the_newest_change_for_the_record() {
+        let mut app = App::new();
+        open_noticed_record(&mut app, "mr-a");
+        app.on_net(NetEvent::MemoryRemoved {
+            record_id: "mr-a".to_owned(),
+        });
+        assert_eq!(app.record().expect("open").body, RecordBody::Gone);
+
+        app.on_net(NetEvent::MemoryChanges {
+            changes: vec![change(11, Action::Removed, "mr-a", "reply style")],
+            revision: 11,
+        });
+        assert_eq!(app.latest_removal("mr-a"), Some(11));
+
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('u'))),
+            Some(Command::MemoryRestore {
+                record_id: "mr-a".to_owned(),
+                deleted_seq: 11,
+            })
+        );
+
+        app.on_net(NetEvent::MemoryChanges {
+            changes: vec![
+                change(12, Action::Restored, "mr-a", "reply style"),
+                change(11, Action::Removed, "mr-a", "reply style"),
+            ],
+            revision: 12,
+        });
+        assert_eq!(
+            app.latest_removal("mr-a"),
+            None,
+            "a later restore retires the offer"
+        );
+        assert_eq!(app.on_key(key(KeyCode::Char('u'))), None);
+        assert_eq!(
+            app.record().expect("open").note.as_deref(),
+            Some("no recorded removal to undo"),
+            "a refused undo says so instead of guessing"
+        );
+    }
+
+    #[test]
+    fn a_refused_removal_puts_the_row_back_where_it_was() {
+        let mut app = browsing_memory(vec![
+            entry("mr-1", "one"),
+            entry("mr-2", "two"),
+            entry("mr-3", "three"),
+        ]);
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('d'))),
+            Some(Command::ReviewDelete {
+                record_id: "mr-2".to_owned()
+            })
+        );
+        assert_eq!(app.review().expect("open").items.len(), 2);
+
+        app.on_net(NetEvent::RequestFailed {
+            code: "unknown_record".to_owned(),
+            msg: "no memory record mr-2 to review".to_owned(),
+        });
+
+        let review = app.review().expect("still open");
+        assert_eq!(
+            review.items,
+            [
+                entry("mr-1", "one"),
+                entry("mr-2", "two"),
+                entry("mr-3", "three")
+            ],
+            "a refusal restores the row in place"
+        );
+        assert_eq!(review.selected, 1, "on the row that failed");
+    }
+
+    #[test]
+    fn closing_the_record_restores_the_list_selection_and_the_draft() {
+        let mut app = browsing_memory(vec![entry("mr-1", "one"), entry("mr-2", "two")]);
+        app.on_key(key(KeyCode::Char('j')));
+        app.input = "half a thought".to_owned();
+
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::FetchRecord {
+                record_id: "mr-2".to_owned(),
+                generation: 1,
+            })
+        );
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-2".to_owned(),
+            generation: 1,
+            record: Some(detail("mr-2", "the body")),
+        });
+        app.on_key(key(KeyCode::Esc));
+
+        let review = app.review().expect("the list came back");
+        assert_eq!(review.selected, 1, "the same row is still selected");
+        assert_eq!(review.items.len(), 2);
+        assert_eq!(app.input, "half a thought");
+    }
+
+    #[test]
+    fn m_opens_the_notice_first_and_the_changes_list_when_there_is_none() {
+        let mut app = normal_app();
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('m'))),
+            Some(Command::MemoryChanges),
+            "no notice: the bounded history"
+        );
+        app.on_key(key(KeyCode::Esc));
+
+        feed(&mut app, vec![change(1, Action::Saved, "mr-a", "one")], 1);
+        feed(&mut app, vec![change(2, Action::Saved, "mr-b", "two")], 2);
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('m'))),
+            Some(Command::FetchRecord {
+                record_id: "mr-b".to_owned(),
+                generation: 1,
+            }),
+            "a notice opens the record it names"
+        );
+        assert_eq!(app.memory_notice, None, "opening it consumes the notice");
+    }
+
+    #[test]
+    fn a_retired_view_cannot_accept_an_answer_sent_to_an_earlier_open() {
+        let mut app = App::new();
+        let first = open_noticed_record(&mut app, "mr-a").expect("fetch");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.record(), None);
+
+        let Some(Command::FetchRecord {
+            generation: second, ..
+        }) = open_noticed_record(&mut app, "mr-a")
+        else {
+            panic!("a reopened record reads again");
+        };
+        let Some(Command::FetchRecord {
+            generation: first, ..
+        }) = Some(first)
+        else {
+            unreachable!()
+        };
+        assert!(second > first, "generations only rise");
+
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation: first,
+            record: Some(detail("mr-a", "the old body")),
+        });
+        assert_eq!(
+            app.record().expect("open").body,
+            RecordBody::Loading,
+            "an answer for the closed view is dropped"
+        );
+    }
+
+    #[test]
+    fn settling_a_removal_fences_a_read_already_in_flight() {
+        let mut app = App::new();
+        let generation = match open_noticed_record(&mut app, "mr-a") {
+            Some(Command::FetchRecord { generation, .. }) => generation,
+            other => panic!("expected a read, got {other:?}"),
+        };
+
+        feed(
+            &mut app,
+            vec![change(5, Action::Removed, "mr-a", "reply style")],
+            5,
+        );
+        assert_eq!(app.record().expect("open").body, RecordBody::Gone);
+
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation,
+            record: Some(detail("mr-a", "resurrected body")),
+        });
+        assert_eq!(
+            app.record().expect("open").body,
+            RecordBody::Gone,
+            "the settled removal stands"
+        );
+    }
+
+    #[test]
+    fn a_notice_is_retired_when_its_record_is_removed_or_superseded() {
+        let mut app = App::new();
+        feed(&mut app, vec![change(1, Action::Saved, "mr-a", "one")], 1);
+        feed(
+            &mut app,
+            vec![change(2, Action::Updated, "mr-a", "reply style")],
+            2,
+        );
+        assert_eq!(app.memory_notice.as_ref().map(|row| row.seq), Some(2));
+
+        feed(
+            &mut app,
+            vec![
+                change(3, Action::Removed, "mr-a", "reply style"),
+                change(2, Action::Updated, "mr-a", "reply style"),
+            ],
+            3,
+        );
+        assert_eq!(app.memory_notice, None, "a removal retires the notice");
+
+        let mut supersede = change(5, Action::Updated, "mr-b", "reply style");
+        supersede.superseded_id = "mr-a".to_owned();
+        feed(
+            &mut app,
+            vec![supersede, change(4, Action::Saved, "mr-a", "reply style")],
+            5,
+        );
+        assert_eq!(
+            app.memory_notice.as_ref().map(|row| row.record_id.as_str()),
+            Some("mr-b"),
+            "a superseded id is not what was saved"
+        );
+    }
+
+    #[test]
+    fn a_rewound_daemon_seeds_quietly_and_clears_the_notice() {
+        let mut app = App::new();
+        feed(&mut app, vec![change(1, Action::Saved, "mr-a", "one")], 1);
+        feed(&mut app, vec![change(4, Action::Saved, "mr-a", "one")], 4);
+        assert!(app.memory_notice.is_some());
+
+        feed(&mut app, vec![change(2, Action::Saved, "mr-a", "one")], 2);
+        assert_eq!(app.memory_revision, 2, "the lower snapshot is taken");
+        assert_eq!(
+            app.memory_notice, None,
+            "a lower snapshot is a reset, not a fresh save"
+        );
+    }
+
+    #[test]
+    fn a_gone_record_is_re_read_until_a_removal_settles_it() {
+        let mut app = App::new();
+        let generation = match open_noticed_record(&mut app, "mr-a") {
+            Some(Command::FetchRecord { generation, .. }) => generation,
+            other => panic!("expected a read, got {other:?}"),
+        };
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-a".to_owned(),
+            generation,
+            record: None,
+        });
+        assert_eq!(app.record().expect("open").body, RecordBody::Gone);
+
+        let asked = feed(
+            &mut app,
+            vec![change(6, Action::Saved, "mr-z", "elsewhere")],
+            6,
+        );
+        assert!(
+            matches!(asked, Some(Command::FetchRecord { .. })),
+            "a missing record may have been restored elsewhere: {asked:?}"
+        );
+
+        feed(
+            &mut app,
+            vec![change(7, Action::Removed, "mr-a", "reply style")],
+            7,
+        );
+        let asked = feed(
+            &mut app,
+            vec![
+                change(8, Action::Saved, "mr-y", "elsewhere"),
+                change(7, Action::Removed, "mr-a", "reply style"),
+            ],
+            8,
+        );
+        assert_eq!(asked, None, "a known removal settles the view");
+    }
+
+    #[test]
+    fn the_changes_list_opens_a_row_and_leaves_undo_to_the_record() {
+        let mut app = normal_app();
+        normal(&mut app, ":memory-changes");
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::MemoryChanges)
+        );
+        app.on_net(NetEvent::MemoryChanges {
+            changes: vec![
+                change(8, Action::Removed, "mr-b", "two"),
+                change(7, Action::Saved, "mr-a", "one"),
+            ],
+            revision: 8,
+        });
+
+        assert_eq!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::FetchRecord {
+                record_id: "mr-b".to_owned(),
+                generation: 1,
+            })
+        );
+        app.on_net(NetEvent::RecordFetched {
+            record_id: "mr-b".to_owned(),
+            generation: 1,
+            record: None,
+        });
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('u'))),
+            Some(Command::MemoryRestore {
+                record_id: "mr-b".to_owned(),
+                deleted_seq: 8,
+            }),
+            "undo is offered only where the listing says the record is gone"
+        );
+    }
+
+    #[test]
+    fn a_first_record_at_revision_zero_reaches_an_empty_window() {
+        let mut app = App::new();
+        feed(&mut app, Vec::new(), 0);
+        feed(&mut app, vec![change(0, Action::Saved, "mr-a", "one")], 0);
+
+        assert_eq!(
+            app.memory_changes.len(),
+            1,
+            "an empty log and a first record both read revision zero"
+        );
+    }
+
+    #[test]
+    fn the_changes_list_keeps_its_row_when_the_window_moves() {
+        let mut app = normal_app();
+        normal(&mut app, ":memory-changes");
+        app.on_key(key(KeyCode::Enter));
+        feed(
+            &mut app,
+            vec![
+                change(9, Action::Saved, "mr-c", "three"),
+                change(8, Action::Saved, "mr-b", "two"),
+                change(7, Action::Saved, "mr-a", "one"),
+            ],
+            9,
+        );
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.history_selection(), Some((1, 8)));
+
+        feed(
+            &mut app,
+            vec![
+                change(10, Action::Saved, "mr-d", "four"),
+                change(9, Action::Saved, "mr-c", "three"),
+                change(8, Action::Saved, "mr-b", "two"),
+                change(7, Action::Saved, "mr-a", "one"),
+            ],
+            10,
+        );
+        assert_eq!(
+            app.history_selection(),
+            Some((2, 8)),
+            "the row follows its sequence down the window"
+        );
+
+        app.on_key(key(KeyCode::Enter));
+        feed(
+            &mut app,
+            vec![
+                change(11, Action::Saved, "mr-e", "five"),
+                change(10, Action::Saved, "mr-d", "four"),
+                change(9, Action::Saved, "mr-c", "three"),
+                change(8, Action::Saved, "mr-b", "two"),
+            ],
+            11,
+        );
+        assert_eq!(
+            app.history_selection(),
+            Some((3, 8)),
+            "the list held behind a record moves with it"
+        );
+
+        feed(
+            &mut app,
+            vec![
+                change(12, Action::Saved, "mr-f", "six"),
+                change(11, Action::Saved, "mr-e", "five"),
+                change(10, Action::Saved, "mr-d", "four"),
+            ],
+            12,
+        );
+        assert_eq!(
+            app.history_selection(),
+            Some((2, 10)),
+            "a row that left the window falls back to its index"
+        );
     }
 
     #[test]

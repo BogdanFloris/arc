@@ -1,6 +1,6 @@
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import type { WebSocketRoute } from '@playwright/test';
-import { Role, SessionRole, Source, ToolOutcome } from '../../src/lib/arc/gen/events_pb';
+import { MemoryRecord_Kind, MemoryRecordSchema, Role, SessionRole, Source, ToolOutcome, type MemoryRecord } from '../../src/lib/arc/gen/events_pb';
 import {
   ClientFrameSchema, ServerFrameSchema, SessionInfoSchema, SessionListSchema,
   JobListSchema, JobInfoSchema, HistoryEntrySchema, HistoryMessageSchema,
@@ -11,6 +11,11 @@ import {
   AllowanceWindowSchema,
   ErrorSchema,
   NotificationSchema,
+  MemoryChangeSchema,
+  MemoryChangesSchema,
+  MemoryChange_Action,
+  MemoryRecordsSchema,
+  type MemoryChange,
 } from '../../src/lib/arc/gen/wire_pb';
 import { ContextMeasuredSchema } from '../../src/lib/arc/gen/events_pb';
 import { histories, jobs, sessions } from './sessions';
@@ -26,16 +31,32 @@ export function fixtureDaemon(options: {
   cancelError?: string;
   onCancel?: (kind: 'turn' | 'job', sessionId: string) => void;
   runningSessions?: string[];
+  memory?: { records?: MemoryRecord[]; changes?: MemoryChange[] };
+  memoryGate?: () => Promise<void>;
+  deleteGate?: () => Promise<void>;
+  deleteError?: { code: string; message: string };
+  restoreError?: { code: string; message: string };
 } = {}) {
   let jobState = options.jobsRunning === false ? 2 : 1;
   let cancelError = options.cancelError;
   const cancelled = new Set<string>();
   const running = new Set(options.runningSessions);
   const subscriptions = new Map<WebSocketRoute, bigint>();
+  const activeRecords = new Map((options.memory?.records ?? []).map((record) => [record.id, record]));
+  const removedRecords = new Map<string, MemoryRecord>();
+  let changes: MemoryChange[] = [...(options.memory?.changes ?? [])];
+  let nextChangeSeq = changes.reduce((last, change) => change.seq >= last ? change.seq + 1n : last, 1n);
   const notify = (event: Parameters<typeof create<typeof NotificationSchema>>[1]['event']) => {
     for (const [route, id] of subscriptions) route.send(Buffer.from(toBinary(ServerFrameSchema, create(ServerFrameSchema, {
       requestId: id, msg: { case: 'notification', value: { event } },
     }))));
+  };
+  const reviewChanged = () => notify({ case: 'reviewChanged', value: { pending: changes.filter((change) => change.action === MemoryChange_Action.REMOVED).length } });
+  const pushMemoryChange = (change: Partial<MemoryChange> & { action: MemoryChange_Action }, { silent = false } = {}) => {
+    const row = create(MemoryChangeSchema, { seq: nextChangeSeq++, at: { seconds: BigInt(Math.floor(Date.now() / 1000)), nanos: 0 }, source: Source.MODEL, namespace: 'global', kind: MemoryRecord_Kind.PREFERENCE, title: 'Record', ...change });
+    changes = [row, ...changes].slice(0, 20);
+    if (!silent) reviewChanged();
+    return row;
   };
   const activity = (sessionId: string, active: boolean) => {
     if (active) running.add(sessionId); else running.delete(sessionId);
@@ -131,6 +152,52 @@ export function fixtureDaemon(options: {
         if (history) reply({ case: 'sessionHistory', value: history });
         break;
       }
+      case 'listMemoryChanges':
+        await options.memoryGate?.();
+        reply({ case: 'memoryChanges', value: create(MemoryChangesSchema, {
+          changes: changes.slice(0, 20), revision: changes[0]?.seq ?? 0n,
+        }) });
+        break;
+      case 'listMemoryRecords':
+        await options.memoryGate?.();
+        reply({ case: 'memoryRecords', value: create(MemoryRecordsSchema, { records: [...activeRecords.values()] }) });
+        break;
+      case 'memoryReviewDelete': {
+        const recordId = request.msg.value.recordId;
+        const record = activeRecords.get(recordId);
+        if (!record) {
+          reply({ case: 'error', value: create(ErrorSchema, { code: 'unknown_record', msg: 'unknown record' }) });
+          break;
+        }
+        if (options.deleteError) {
+          reply({ case: 'error', value: create(ErrorSchema, { code: options.deleteError.code, msg: options.deleteError.message }) });
+          break;
+        }
+        await options.deleteGate?.();
+        activeRecords.delete(recordId);
+        removedRecords.set(recordId, record);
+        pushMemoryChange({ action: MemoryChange_Action.REMOVED, source: Source.USER, recordId, namespace: record.namespace, kind: record.kind, title: record.title, summary: record.summary });
+        reply({ case: 'messageAccepted', value: create(MessageAcceptedSchema, {}) });
+        break;
+      }
+      case 'memoryReviewRestore': {
+        const { recordId, deletedSeq } = request.msg.value;
+        const record = removedRecords.get(recordId);
+        const deletion = changes.find((change) => change.seq === deletedSeq && change.recordId === recordId && change.action === MemoryChange_Action.REMOVED);
+        if (options.restoreError) {
+          reply({ case: 'error', value: create(ErrorSchema, { code: options.restoreError.code, msg: options.restoreError.message }) });
+          break;
+        }
+        if (!deletion || !record || activeRecords.has(recordId)) {
+          reply({ case: 'error', value: create(ErrorSchema, { code: activeRecords.has(recordId) ? 'memory_conflict' : 'unknown_deletion', msg: 'deletion is no longer current' }) });
+          break;
+        }
+        removedRecords.delete(recordId);
+        activeRecords.set(recordId, record);
+        pushMemoryChange({ action: MemoryChange_Action.RESTORED, source: Source.USER, recordId, namespace: record.namespace, kind: record.kind, title: record.title, summary: record.summary });
+        reply({ case: 'messageAccepted', value: create(MessageAcceptedSchema, {}) });
+        break;
+      }
       case 'sendMessage': {
         const sessionId = request.msg.value.sessionId || sessions[0].id;
         if (running.has(sessionId)) {
@@ -215,5 +282,10 @@ export function fixtureDaemon(options: {
     setCancelError: (message?: string) => { cancelError = message; },
     setActivity: activity,
     statusFetches: () => statusFetches,
+    pushMemoryChange,
+    setMemoryRecords: (records: MemoryRecord[]) => {
+      activeRecords.clear();
+      for (const record of records) activeRecords.set(record.id, record);
+    },
   });
 }

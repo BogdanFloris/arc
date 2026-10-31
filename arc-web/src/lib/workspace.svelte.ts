@@ -1,8 +1,9 @@
-import { ArcClient, ArcConnectionError } from './arc/client';
+import { ArcClient, ArcConnectionError, ArcRequestError } from './arc/client';
 import { conversationSessions, historyMessages, jobSummaries, toolState } from './arc/history';
-import { SessionRole, Source, Role } from './arc/gen/events_pb';
+import { SessionRole, Source, Role, MemoryRecordSchema, type MemoryRecord } from './arc/gen/events_pb';
 import { SessionInfoSchema, type JobInfo, type Notification, type ServerFrame, type SessionInfo, type ModelChoice, type SessionStatus } from './arc/gen/wire_pb';
-import { create } from '@bufbuild/protobuf';
+import { MemoryChanges } from './memory.svelte';
+import { create, equals } from '@bufbuild/protobuf';
 import { byteLength } from './grounding';
 import type { HostProfile, Job, Message, SessionSummary } from './arc/types';
 
@@ -23,10 +24,17 @@ export type PendingInput = {
   state: 'pending' | 'accepted' | 'uncertain' | 'rejected';
 };
 type Turn = { input: PendingInput; messages: Message[]; key: string; waitingForReply: boolean; queued?: boolean; settled?: boolean; afterSeq: bigint };
-type Client = Pick<ArcClient, 'connect' | 'close' | 'listSessions' | 'listProjects' | 'listModels' | 'createSession' | 'forkSession' | 'fetchStatus' | 'setSessionThinking' | 'fetchHistory' | 'listJobs' | 'subscribe' | 'sendMessage' | 'cancelTurn' | 'cancelJob'>;
+type Client = Pick<ArcClient, 'connect' | 'close' | 'listSessions' | 'listProjects' | 'listModels' | 'createSession' | 'forkSession' | 'fetchStatus' | 'setSessionThinking' | 'fetchHistory' | 'listJobs' | 'subscribe' | 'sendMessage' | 'cancelTurn' | 'cancelJob' | 'listMemoryChanges' | 'listMemoryRecords' | 'deleteMemoryRecord' | 'restoreMemoryRecord'>;
+export type MemoryRecordView = { recordId: string; state: 'loading' | 'active' | 'missing' | 'error'; record: MemoryRecord | null; error: string; warning: string };
 type ClientFactory = (endpoint: string, onDisconnect: (error: ArcConnectionError) => void) => Client;
 const emptyState = (): LocalState => ({ hosts: [], activeHostId: '', selected: {}, drafts: {}, inputs: {}, choices: {} });
 const draftKey = (sessionId: string | null) => sessionId ?? '__new__';
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : '';
+// Only these codes prove the log gained nothing.
+const definiteRefusals = new Set(['unknown_record', 'memory_conflict', 'unknown_deletion']);
+const actionFailure = (error: unknown, uncertain: string) => error instanceof ArcRequestError && definiteRefusals.has(error.code)
+  ? { state: 'failed' as const, message: `ARC refused (${error.code}): ${error.message} ARC made no change.` }
+  : { state: 'uncertain' as const, message: `${error instanceof ArcRequestError ? `ARC failed (${error.code}): ${error.message} ` : ''}${uncertain}` };
 
 export class Workspace {
   hosts = $state<HostProfile[]>([]);
@@ -52,6 +60,13 @@ export class Workspace {
   sessionStatus = $state<SessionStatus | null>(null);
   statusLoading = $state(false);
   statusError = $state('');
+  memory = $state.raw(new MemoryChanges());
+  memoryRecord = $state<MemoryRecordView | null>(null);
+  private memoryRecordRequest = 0;
+  private memoryToken = 0;
+  private memoryInflight: number | null = null;
+  private memoryDirty = false;
+  private memoryTimer: ReturnType<typeof setTimeout> | null = null;
   private choices: LocalState['choices'] = {};
   private navigation = 0;
   private controlsRequest = 0;
@@ -124,6 +139,11 @@ export class Workspace {
     return session?.title || session?.preview.split('\n')[0] || this.jobs.find((job) => job.id === this.activeSessionId)?.title || 'New conversation';
   }
   get uncertainInputs() { return this.pendingInputs.filter((input) => input.sessionId === this.activeSessionId && (input.state === 'uncertain' || input.state === 'rejected')); }
+  get memoryIssues() {
+    return Object.entries(this.memory.actions)
+      .filter(([, action]) => action.state === 'failed' || action.state === 'uncertain')
+      .map(([recordId, action]) => ({ recordId, message: action.message }));
+  }
 
   initialize() {
     if (this.initialized) return;
@@ -254,6 +274,7 @@ export class Workspace {
       void this.refreshRemote();
       if (this.activeSessionId && !this.liveTurns.has(this.activeSessionId)) void this.loadHistory(this.activeSessionId);
       void this.refreshStatus();
+      void this.refreshMemory();
     } else if (this.connectionState !== 'connecting') {
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -367,6 +388,130 @@ export class Workspace {
     }
   }
 
+  async refreshMemory() {
+    const client = this.client, generation = this.generation;
+    if (!client || this.connectionState !== 'connected') return;
+    if (this.memoryInflight !== null) {
+      this.memoryDirty = true;
+      return;
+    }
+    const token = ++this.memoryToken;
+    this.memoryInflight = token;
+    this.memory.loading = true;
+    const current = () => generation === this.generation && client === this.client && token === this.memoryToken;
+    try {
+      do {
+        this.memoryDirty = false;
+        const reply = await client.listMemoryChanges();
+        if (!current()) return;
+        if (this.memory.apply(reply)) this.revalidateMemoryRecord();
+      } while (this.memoryDirty && current());
+    } catch (error) {
+      if (current()) this.memory.fail(`Could not load memory changes. ${errorMessage(error)}`);
+    } finally {
+      if (token === this.memoryToken) {
+        this.memoryInflight = null;
+        this.memoryDirty = false;
+        if (current()) this.memory.loading = false;
+      }
+    }
+  }
+
+  async refreshMemoryView() {
+    await this.refreshMemory();
+    if (this.memoryRecord) this.revalidateMemoryRecord();
+  }
+
+  scheduleMemoryRefresh(delay = 120) {
+    if (this.memoryTimer) return;
+    this.memoryTimer = setTimeout(() => {
+      this.memoryTimer = null;
+      void this.refreshMemory();
+    }, delay);
+  }
+
+  // Silent: another client's change must not move the reader.
+  private revalidateMemoryRecord() {
+    const view = this.memoryRecord;
+    if (!view || view.state === 'loading') return;
+    void this.openMemoryRecord(view.recordId, true);
+  }
+
+  async openMemoryRecord(recordId: string, silent = false) {
+    const client = this.client, generation = this.generation;
+    if (!client || this.connectionState !== 'connected') {
+      if (!silent) this.memoryRecord = { recordId, state: 'error', record: null, error: 'Not connected to ARC. The record cannot be shown.', warning: '' };
+      else if (this.memoryRecord?.recordId === recordId) this.memoryRecord = { ...this.memoryRecord, warning: 'Not connected to ARC. This record may be out of date.' };
+      return;
+    }
+    const request = ++this.memoryRecordRequest;
+    const current = () => generation === this.generation && client === this.client && request === this.memoryRecordRequest;
+    const previous = silent && this.memoryRecord?.recordId === recordId ? this.memoryRecord : null;
+    if (!silent) this.memoryRecord = { recordId, state: 'loading', record: null, error: '', warning: '' };
+    try {
+      const records = await client.listMemoryRecords();
+      if (!current()) return;
+      const record = records.find((item) => item.id === recordId) ?? null;
+      if (previous && previous.state === (record ? 'active' : 'missing')
+        && (record ? equals(MemoryRecordSchema, previous.record ?? record, record) : true)) {
+        if (previous.warning) this.memoryRecord = { ...previous, warning: '' };
+        return;
+      }
+      this.memoryRecord = { recordId, state: record ? 'active' : 'missing', record, error: '', warning: '' };
+    } catch (error) {
+      if (!current()) return;
+      if (!silent) this.memoryRecord = { recordId, state: 'error', record: null, error: `Could not load this record. ${errorMessage(error)}`, warning: '' };
+      else if (this.memoryRecord?.recordId === recordId) {
+        this.memoryRecord = { ...this.memoryRecord, warning: 'Could not refresh this record. It may be out of date.' };
+      }
+    }
+  }
+
+  closeMemoryRecord() {
+    this.memoryRecordRequest++;
+    this.memoryRecord = null;
+  }
+
+  async removeMemoryRecord(recordId: string) {
+    const client = this.client, generation = this.generation;
+    if (!client || this.connectionState !== 'connected') {
+      this.memory.setAction(recordId, { state: 'failed', message: 'Not connected to ARC. Nothing was removed.' });
+      return;
+    }
+    if (this.memory.action(recordId)?.state === 'working') return;
+    this.memory.setAction(recordId, { state: 'working', message: 'Removing…' });
+    try {
+      await client.deleteMemoryRecord(recordId);
+      if (generation !== this.generation || client !== this.client) return;
+      this.memory.setAction(recordId, null);
+      this.scheduleMemoryRefresh(0);
+      this.revalidateMemoryRecord();
+    } catch (error) {
+      if (generation !== this.generation || client !== this.client) return;
+      this.memory.setAction(recordId, actionFailure(error, 'Removal may or may not have been recorded. Open Recent memory changes and press Refresh before trying again.'));
+    }
+  }
+
+  async restoreMemoryRecord(recordId: string, deletedSeq: bigint) {
+    const client = this.client, generation = this.generation;
+    if (!client || this.connectionState !== 'connected') {
+      this.memory.setAction(recordId, { state: 'failed', message: 'Not connected to ARC. Nothing was restored.' });
+      return;
+    }
+    if (this.memory.action(recordId)?.state === 'working') return;
+    this.memory.setAction(recordId, { state: 'working', message: 'Restoring…' });
+    try {
+      await client.restoreMemoryRecord(recordId, deletedSeq);
+      if (generation !== this.generation || client !== this.client) return;
+      this.memory.setAction(recordId, null);
+      this.scheduleMemoryRefresh(0);
+      this.revalidateMemoryRecord();
+    } catch (error) {
+      if (generation !== this.generation || client !== this.client) return;
+      this.memory.setAction(recordId, actionFailure(error, 'Restore may or may not have been recorded. Open Recent memory changes and press Refresh before trying again.'));
+    }
+  }
+
   private resetControls() {
     this.navigation++;
     this.controlsRequest++;
@@ -435,6 +580,8 @@ export class Workspace {
     this.disconnect();
     this.generation++;
     this.sending = false;
+    if (this.memoryTimer) clearTimeout(this.memoryTimer);
+    this.memoryTimer = null;
     this.rememberDraft();
     this.persist();
   }
@@ -457,6 +604,15 @@ export class Workspace {
     this.forkPoints.clear();
     this.historyRequests.clear();
     this.historyMarks.clear();
+    // Host-scoped: switching drops memory so no reply crosses hosts.
+    if (this.memoryTimer) clearTimeout(this.memoryTimer);
+    this.memoryTimer = null;
+    this.memoryToken++;
+    this.memoryInflight = null;
+    this.memoryDirty = false;
+    this.memoryRecordRequest++;
+    this.memory = new MemoryChanges();
+    this.memoryRecord = null;
     const remembered = this.selected[this.activeHostId];
     this.activeSessionId = remembered && remembered !== '__new__' ? remembered : null;
     this.draft = this.drafts[this.activeHostId]?.[draftKey(this.activeSessionId)] ?? '';
@@ -538,12 +694,14 @@ export class Workspace {
       if (generation !== this.generation || this.client !== client || this.disposed) return;
       await client.subscribe((notification) => this.onNotification(notification, generation));
       if (generation !== this.generation || this.client !== client || this.disposed) return;
+      this.memory.beginConnection();
       this.reconnectDelay = 1000;
       const selected = this.activeSessionId;
       await this.refreshRemote(true);
       if (generation !== this.generation || this.client !== client) return;
       if (this.activeSessionId && this.activeSessionId === selected && !this.liveTurns.has(this.activeSessionId)) await this.loadHistory(this.activeSessionId);
       void this.refreshStatus();
+      void this.refreshMemory();
     } catch (error) {
       if (generation !== this.generation || this.client !== client || this.disposed) return;
       this.connectionState = 'unavailable';
@@ -645,6 +803,10 @@ export class Workspace {
 
   private onNotification(notification: Notification, generation: number) {
     if (generation !== this.generation) return;
+    if (notification.event.case === 'reviewChanged') {
+      this.scheduleMemoryRefresh();
+      return;
+    }
     if (notification.event.case === 'modelsChanged') {
       this.modelChoices = notification.event.value.choices;
       return;

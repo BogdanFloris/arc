@@ -229,31 +229,66 @@ dialog h2:focus-visible { outline: none; }
 .job-return { flex: none; width: 100%; overflow: hidden; scrollbar-gutter: stable both-edges; }
 .job-return-content { width: min(760px, 100%); margin: 0 auto; padding: 8px var(--gutter) 0; }
 .job-return button { display: inline-flex; align-items: center; gap: 4px; padding: 8px 0; font-size: 14px; }
+.memory-notice { display: flex; margin: 12px 0 0; align-items: stretch; gap: 4px; border: 1px solid var(--line); border-radius: 12px; background: var(--prompt); }
+.memory-notice-open { display: grid; min-width: 0; flex: 1; gap: 2px; padding: 10px 12px; border-radius: 12px; text-align: left; }
+.memory-notice-line { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
+.memory-action { flex: none; color: var(--orange); font: 11px "JetBrains Mono", monospace; }
+.memory-notice-title { min-width: 0; overflow: hidden; color: var(--text); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.memory-notice-meta, .memory-row-meta { overflow: hidden; color: var(--muted); font: 11px "JetBrains Mono", monospace; text-overflow: ellipsis; white-space: nowrap; }
+.memory-notice-dismiss { display: grid; width: 44px; flex: none; padding: 0; place-items: center; color: var(--muted); }
+.memory-notice-dismiss svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.memory-top { display: flex; flex: none; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.memory-top .quiet-action[disabled] { opacity: 0.5; }
+.memory-hint { flex: 1; min-width: 0; margin: 0 0 8px; font-size: 12px; }
+.memory-list { padding: 4px 0; }
+.memory-row { display: grid; width: 100%; gap: 3px; padding: 10px 8px; border-bottom: 1px solid var(--line); border-radius: 10px; text-align: left; }
+.memory-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.memory-row-time { flex: none; color: var(--muted); font: 11px "JetBrains Mono", monospace; }
+.memory-row-title { color: var(--text); font-size: 14px; overflow-wrap: anywhere; }
+.memory-detail { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow-y: auto; overscroll-behavior: contain; }
+.memory-back { display: inline-flex; flex: none; align-items: center; gap: 4px; background: transparent; }
+.memory-back svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.memory-path { flex: none; margin: 0 0 4px; color: var(--muted); font: 11px "JetBrains Mono", monospace; overflow-wrap: anywhere; }
+.memory-detail-title { flex: none; margin: 0 0 10px; font-size: 18px; font-weight: 650; overflow-wrap: anywhere; }
+.memory-detail-title:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; }
+.memory-state { flex: none; margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+.memory-summary { margin: 0 0 12px; color: var(--text); font-size: 14px; }
+.memory-body { margin: 0 0 16px; font-size: 14px; }
+.memory-provenance { margin: 0 0 16px; padding: 10px 12px; border: 1px solid #ebdbb214; border-radius: 12px; }
+.memory-provenance h4 { margin: 0 0 6px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.memory-provenance p { margin: 4px 0; color: var(--muted); font: 12px "JetBrains Mono", monospace; overflow-wrap: anywhere; }
+.memory-missing { margin: 0 0 12px; color: var(--yellow); font-size: 13px; }
+.memory-remove { margin: 4px 0 0; }
+.memory-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 0; }
+.memory-confirm p { min-width: 0; flex: 1 1 100%; margin: 0; color: var(--yellow); font-size: 13px; }
+.memory-issue { margin: 8px 0 0; color: var(--yellow); font-size: 12px; overflow-wrap: anywhere; }
+.memory-issue.quiet { color: var(--muted); }
+.memory-empty { padding: 24px 0; text-align: center; }
 .mobile-only { display: inline-grid; grid-column: 1; grid-row: 1; }
 @media (hover: hover) and (pointer: fine) and (forced-colors: none) {
-  :is(.transcript, .job-return, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table) {
+  :is(.transcript, .job-return, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table) {
     scrollbar-width: thin;
     scrollbar-color: #928374 transparent;
   }
-  :is(.transcript, .job-return, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar {
+  :is(.transcript, .job-return, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar {
     width: 6px;
     height: 6px;
   }
-  :is(.transcript, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-track {
+  :is(.transcript, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-track {
     background: transparent;
   }
-  :is(.transcript, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-thumb {
+  :is(.transcript, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-thumb {
     border-radius: 6px;
     background: #928374;
   }
-  :is(.transcript, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-thumb:hover {
+  :is(.transcript, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-thumb:hover {
     background: var(--muted);
   }
-  :is(.transcript, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-button {
+  :is(.transcript, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table)::-webkit-scrollbar-button {
     display: none;
   }
   @supports selector(::-webkit-scrollbar) {
-    :is(.transcript, .job-return, .session-list, .panel-surface, .dialog-list, textarea, .tool-output, .markdown pre, .markdown-table) {
+    :is(.transcript, .job-return, .session-list, .panel-surface, .dialog-list, .memory-detail, textarea, .tool-output, .markdown pre, .markdown-table) {
       scrollbar-width: auto;
       scrollbar-color: auto;
     }

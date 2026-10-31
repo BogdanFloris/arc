@@ -65,6 +65,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     match &app.overlay {
         Overlay::Picker(picker) => draw_picker(frame, frame.area(), app, picker),
         Overlay::Review(review) => draw_review(frame, frame.area(), review),
+        Overlay::MemoryChanges(history) => draw_memory_changes(frame, frame.area(), app, history),
+        Overlay::Record(view) => draw_record(frame, frame.area(), app, view),
         Overlay::Jobs(jobs) => draw_jobs(frame, frame.area(), jobs),
         Overlay::Models(models) => draw_models(frame, frame.area(), models),
         Overlay::Thinking(thinking) => draw_thinking(frame, frame.area(), thinking),
@@ -755,6 +757,11 @@ fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
     }
+    if let Some(notice) = &app.memory_notice {
+        let room = (area.width as usize / 3).max(16);
+        let label = format!("{} · m", elide(&change_line(notice), room));
+        words.push(Span::styled(format!(" {label}"), theme::DIM));
+    }
     if let Some(note) = &app.yank_note {
         words.push(Span::styled(format!(" {note}"), theme::DIM));
     }
@@ -1274,12 +1281,187 @@ fn review_footer(review: &crate::app::Review) -> Line<'static> {
     if review.pending_delete {
         Line::styled("   dd deletes the selected record", theme::ERROR)
     } else if review.all {
-        Line::styled("   dd delete · r refresh · q close", theme::DIM)
-    } else {
         Line::styled(
-            "   a accept · dd delete · f fix · r refresh · q close",
+            "   enter open · dd delete · r refresh · q close",
             theme::DIM,
         )
+    } else {
+        Line::styled(
+            "   a accept · enter open · dd delete · f fix · r refresh · q close",
+            theme::DIM,
+        )
+    }
+}
+
+fn change_line(change: &crate::app::MemoryChange) -> String {
+    format!(
+        "{} {}/{}: {}",
+        change.action_word(),
+        arc_core::memory::kind_name(change.kind),
+        change.namespace,
+        change.title
+    )
+}
+
+fn draw_memory_changes(
+    frame: &mut Frame,
+    full: Rect,
+    app: &App,
+    history: &crate::app::MemoryHistory,
+) {
+    let rows = app.memory_changes.len().max(1);
+    let area = popup(
+        frame,
+        full,
+        96,
+        u16::try_from(rows + 2).unwrap_or(u16::MAX),
+        "memory changes",
+    );
+    let width = area.width;
+    let mut lines = Vec::new();
+    if app.memory_changes.is_empty() {
+        let word = if history.loaded {
+            "no memory changes"
+        } else {
+            "loading"
+        };
+        lines.push(Line::styled(format!("   {word}"), theme::DIM));
+        lines.push(review_rule(width));
+        lines.push(Line::styled("   r refresh · q close", theme::DIM));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    let visible = (area.height as usize).saturating_sub(2);
+    let start = history.selected.saturating_sub(visible.saturating_sub(1));
+    let room = (width as usize).saturating_sub(ID_WIDTH + 5);
+    let end = app.memory_changes.len().min(start + visible);
+    for (row, change) in app.memory_changes.iter().enumerate().take(end).skip(start) {
+        let selected = row == history.selected;
+        let (prefix, style) = if selected {
+            (" > ", theme::ACCENT)
+        } else {
+            ("   ", theme::PLAIN)
+        };
+        let label = elide(&change_line(change), room);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{prefix}{label:<room$}"), style),
+            Span::styled(
+                format!("  {:>ID_WIDTH$}", tail(&change.record_id, ID_WIDTH)),
+                theme::DIM,
+            ),
+        ]));
+    }
+    lines.push(review_rule(width));
+    lines.push(Line::styled(
+        "   enter open · r refresh · q close",
+        theme::DIM,
+    ));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn draw_record(frame: &mut Frame, full: Rect, app: &App, view: &crate::app::RecordView) {
+    let room = full.height.saturating_sub(2).max(5);
+    let area = popup(frame, full, 96, room.saturating_sub(2), "memory record");
+    let width = area.width;
+    let mut lines: Vec<Line> = Vec::new();
+    match &view.body {
+        crate::app::RecordBody::Loading => {
+            lines.push(Line::styled("   reading the record", theme::DIM));
+        }
+        crate::app::RecordBody::Gone => {
+            lines.push(Line::styled(
+                format!("   no longer active: {}", tail(&view.id, ID_WIDTH)),
+                theme::PLAIN,
+            ));
+            if let Some(change) = app.newest_change_for(&view.id) {
+                lines.push(Line::styled(
+                    format!("   {}", change_line(change)),
+                    theme::DIM,
+                ));
+            }
+            lines.push(Line::styled(
+                "   not in the active listing: removed, or replaced by a newer record",
+                theme::DIM,
+            ));
+        }
+        crate::app::RecordBody::Active(detail) => {
+            lines.push(Line::styled(
+                format!(
+                    "   {}/{}: {}",
+                    arc_core::memory::kind_name(detail.kind),
+                    detail.namespace,
+                    detail.title
+                ),
+                theme::PLAIN,
+            ));
+            for line in wrapped(&detail.summary, width as usize) {
+                lines.push(Line::styled(format!("   {line}"), theme::PLAIN));
+            }
+            lines.push(Line::default());
+            if detail.provenance.is_empty() {
+                lines.push(Line::styled("   learned in: unknown", theme::DIM));
+            }
+            for (session, at) in &detail.provenance {
+                let when = at.map_or_else(|| "date unknown".to_owned(), stamp);
+                lines.push(Line::styled(
+                    format!("   learned {when} in session {}", tail(session, ID_WIDTH)),
+                    theme::DIM,
+                ));
+            }
+            lines.push(Line::default());
+            for line in body_lines(&detail.body, width as usize) {
+                lines.push(Line::styled(line, theme::PLAIN));
+            }
+        }
+    }
+    if let Some(note) = &view.note {
+        lines.push(Line::styled(format!("   {note}"), theme::ERROR));
+    }
+    let visible = (area.height as usize).saturating_sub(2);
+    let top = view.scroll.min(lines.len().saturating_sub(visible));
+    let window: Vec<Line> = lines.into_iter().skip(top).take(visible).collect();
+    let mut all = window;
+    all.push(review_rule(width));
+    all.push(record_footer(app, view));
+    frame.render_widget(Paragraph::new(all), area);
+}
+
+fn record_footer(app: &App, view: &crate::app::RecordView) -> Line<'static> {
+    if view.pending_delete {
+        return Line::styled("   dd removes this record", theme::ERROR);
+    }
+    match &view.body {
+        crate::app::RecordBody::Active(_) => Line::styled(
+            "   j k scroll · dd remove · r refresh · q close",
+            theme::DIM,
+        ),
+        crate::app::RecordBody::Gone if app.latest_removal(&view.id).is_some() => {
+            Line::styled("   u undo the removal · r refresh · q close", theme::DIM)
+        }
+        crate::app::RecordBody::Gone => Line::styled(
+            "   no recorded removal to undo · r refresh · q close",
+            theme::DIM,
+        ),
+        crate::app::RecordBody::Loading => Line::styled("   r refresh · q close", theme::DIM),
+    }
+}
+
+fn body_lines(text: &str, width: usize) -> Vec<String> {
+    let room = width.saturating_sub(4).max(20);
+    let options = textwrap::Options::new(room)
+        .initial_indent("   ")
+        .subsequent_indent("   ")
+        .break_words(true);
+    textwrap::wrap(text, options)
+        .into_iter()
+        .map(std::borrow::Cow::into_owned)
+        .collect()
+}
+
+fn stamp(micros: i64) -> String {
+    match chrono::DateTime::from_timestamp_micros(micros) {
+        Some(at) => at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        None => "date unknown".to_owned(),
     }
 }
 
@@ -1523,6 +1705,7 @@ const HELP: &[(&str, &[&str])] = &[
         "memory keys",
         &[
             "j k               move selection",
+            "enter             open the full record",
             "dd                delete the selected record",
             "r                 refresh the list",
             "q esc             close",
@@ -1533,10 +1716,32 @@ const HELP: &[(&str, &[&str])] = &[
         &[
             "j k               move selection",
             "a                 accept the selected record",
+            "enter             open the full record",
             "dd                delete the selected record",
             "f                 prefill a fix instruction and close",
             "r                 refresh the list",
             "q esc             close",
+        ],
+    ),
+    (
+        "memory changes",
+        &[
+            "m                 open the notice, or the latest 20 changes",
+            ":memory-changes   open the recent changes",
+            "j k enter         select a change and open its record",
+            "r                 refresh the list",
+            "q esc             close",
+        ],
+    ),
+    (
+        "memory record",
+        &[
+            "j k pageup pagedown  scroll the body",
+            "g G               top / end",
+            "dd                remove the record (confirmed)",
+            "u                 undo the removal, while it is the latest change",
+            "r                 re-read the record",
+            "q esc             close and return",
         ],
     ),
     (
@@ -2566,11 +2771,12 @@ mod tests {
             loaded: true,
             pending_delete: false,
             all: false,
+            pending: None,
         });
 
         let text = plain_text(&rendered(&mut app));
         assert!(
-            text.contains("a accept · dd delete · f fix · r refresh · q close"),
+            text.contains("a accept · enter open · dd delete · f fix · r refresh · q close"),
             "the footer teaches the keys, got: {text:?}"
         );
         assert!(
@@ -2586,6 +2792,293 @@ mod tests {
         );
     }
 
+    fn memory_change(
+        seq: u64,
+        action: arc_proto::v1::memory_change::Action,
+        id: &str,
+        title: &str,
+    ) -> crate::app::MemoryChange {
+        crate::app::MemoryChange {
+            seq,
+            at: Some(1_700_000_000_000_000),
+            source: arc_proto::v1::Source::Model,
+            action: action as i32,
+            record_id: id.to_owned(),
+            superseded_id: String::new(),
+            namespace: "global".to_owned(),
+            kind: arc_proto::v1::memory_record::Kind::Preference as i32,
+            title: title.to_owned(),
+            summary: format!("{title} summary"),
+        }
+    }
+
+    fn record_body(id: &str, body: &str) -> crate::app::RecordDetail {
+        crate::app::RecordDetail {
+            id: id.to_owned(),
+            kind: arc_proto::v1::memory_record::Kind::Preference as i32,
+            namespace: "global".to_owned(),
+            title: "reply style".to_owned(),
+            summary: "short and plain".to_owned(),
+            body: body.to_owned(),
+            status: arc_proto::v1::memory_record::Status::Active as i32,
+            provenance: vec![
+                ("7f00c1aa44b2d9e1".to_owned(), Some(1_761_912_600_000_000)),
+                ("9a11be22cc33dd44".to_owned(), None),
+            ],
+        }
+    }
+
+    fn notice(app: &mut App) -> u64 {
+        for (seq, revision) in [(1u64, 1u64), (2, 2)] {
+            app.on_net(crate::app::NetEvent::MemoryChanges {
+                changes: vec![memory_change(
+                    seq,
+                    arc_proto::v1::memory_change::Action::Saved,
+                    "mr-open",
+                    "reply style",
+                )],
+                revision,
+            });
+        }
+        match app.on_key(key(KeyCode::Char('m'))) {
+            Some(crate::app::Command::FetchRecord { generation, .. }) => generation,
+            other => panic!("the notice opens a record, got {other:?}"),
+        }
+    }
+
+    fn open_record_view(app: &mut App, body: &str) {
+        let generation = notice(app);
+        app.on_net(crate::app::NetEvent::RecordFetched {
+            record_id: "mr-open".to_owned(),
+            generation,
+            record: Some(record_body("mr-open", body)),
+        });
+    }
+
+    #[test]
+    fn the_status_line_shows_one_quiet_memory_notice() {
+        let mut app = conversation();
+        app.on_net(crate::app::NetEvent::MemoryChanges {
+            changes: vec![memory_change(
+                4,
+                arc_proto::v1::memory_change::Action::Saved,
+                "mr-open",
+                "reply style",
+            )],
+            revision: 4,
+        });
+        assert_eq!(app.memory_notice, None, "the seed is quiet");
+
+        app.on_net(crate::app::NetEvent::MemoryChanges {
+            changes: vec![
+                memory_change(
+                    6,
+                    arc_proto::v1::memory_change::Action::Updated,
+                    "mr-open",
+                    "reply style",
+                ),
+                memory_change(
+                    4,
+                    arc_proto::v1::memory_change::Action::Saved,
+                    "mr-open",
+                    "reply style",
+                ),
+            ],
+            revision: 6,
+        });
+        let text = plain_text(&rendered(&mut app));
+        println!("STATUS NOTICE\n{text}");
+        assert!(
+            text.contains("updated preference/global") && text.contains("· m"),
+            "the notice names the change and the key that opens it, got: {text:?}"
+        );
+    }
+
+    #[test]
+    fn the_changes_view_lists_the_bounded_history_newest_first() {
+        let mut app = conversation();
+        typed(&mut app, ":memory-changes");
+        app.on_key(key(crossterm::event::KeyCode::Enter));
+        app.on_net(crate::app::NetEvent::MemoryChanges {
+            changes: vec![
+                memory_change(
+                    9,
+                    arc_proto::v1::memory_change::Action::Removed,
+                    "mr-gone",
+                    "coffee",
+                ),
+                memory_change(
+                    8,
+                    arc_proto::v1::memory_change::Action::Saved,
+                    "mr-open",
+                    "reply style",
+                ),
+            ],
+            revision: 9,
+        });
+
+        let text = plain_text(&rendered(&mut app));
+        println!("MEMORY CHANGES\n{text}");
+        let removed = text
+            .find("removed preference/global: coffee")
+            .expect("removed row");
+        let saved = text
+            .find("saved preference/global: reply style")
+            .expect("saved row");
+        assert!(removed < saved, "newest first: {text:?}");
+        assert!(text.contains("enter open · r refresh · q close"), "{text}");
+        assert!(!text.contains("no memory changes"), "{text}");
+    }
+
+    #[test]
+    fn the_record_view_shows_the_whole_body_past_the_old_detail_cap() {
+        let mut app = conversation();
+        let body = (0..40)
+            .map(|i| format!("body line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        open_record_view(&mut app, &body);
+
+        let top = plain_text(&rendered(&mut app));
+        println!("RECORD TOP\n{top}");
+        assert!(top.contains("body line 0"), "{top}");
+        assert!(
+            !top.contains("body line 39"),
+            "the tail needs a scroll: {top}"
+        );
+        assert!(
+            top.contains("j k scroll · dd remove · r refresh · q close"),
+            "{top}"
+        );
+
+        app.on_key(key(KeyCode::Char('G')));
+        let end = plain_text(&rendered(&mut app));
+        println!("RECORD END\n{end}");
+        assert!(
+            end.contains("body line 39"),
+            "the last line is reachable, got: {end:?}"
+        );
+        assert!(end.contains("j k scroll"), "the footer stays put: {end}");
+    }
+
+    #[test]
+    fn the_record_view_shows_its_provenance_without_inventing_a_date() {
+        let mut app = conversation();
+        open_record_view(&mut app, "the body");
+
+        let text = plain_text(&rendered(&mut app));
+        println!("RECORD PROVENANCE\n{text}");
+        assert!(
+            text.contains("learned 2025-10-31 12:10 UTC in session 44b2d9e1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("learned date unknown in session cc33dd44"),
+            "a missing time stays unknown: {text}"
+        );
+    }
+
+    #[test]
+    fn a_long_unbroken_body_line_stays_reachable_and_keeps_indentation() {
+        let mut app = conversation();
+        let tail = "TAILMARKER99";
+        let body = format!(
+            "intent:\n    let cache = \"https://example.invalid/{} {tail}\"",
+            "segment/".repeat(24)
+        );
+        open_record_view(&mut app, &body);
+
+        app.on_key(key(KeyCode::Char('G')));
+        let text = plain_text(&rendered(&mut app));
+        println!("RECORD LONG LINE\n{text}");
+        assert!(
+            text.contains(tail),
+            "the tail of a long word is reachable, got: {text:?}"
+        );
+        assert!(
+            text.contains("    let cache"),
+            "code indentation survives the wrap: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_terminal_still_shows_the_record_body_and_footer() {
+        let mut app = conversation();
+        open_record_view(&mut app, "the remembered detail");
+
+        let text = plain_text(&rendered_at(&mut app, 60, 20));
+        println!("RECORD NARROW\n{text}");
+        assert!(text.contains("memory record"), "{text}");
+        assert!(text.contains("the remembered detail"), "{text}");
+        assert!(
+            text.contains("dd remove"),
+            "the footer survives the width: {text}"
+        );
+    }
+
+    #[test]
+    fn a_removed_record_reads_as_no_longer_active_and_offers_undo() {
+        let mut app = conversation();
+        notice(&mut app);
+        app.on_net(crate::app::NetEvent::MemoryChanges {
+            changes: vec![memory_change(
+                9,
+                arc_proto::v1::memory_change::Action::Removed,
+                "mr-open",
+                "reply style",
+            )],
+            revision: 9,
+        });
+
+        let text = plain_text(&rendered(&mut app));
+        println!("RECORD REMOVED\n{text}");
+        assert!(text.contains("no longer active"), "{text}");
+        assert!(
+            text.contains("removed preference/global: reply style"),
+            "the window still names it: {text}"
+        );
+        assert!(text.contains("u undo the removal"), "{text}");
+        assert!(
+            !text.contains("the remembered detail"),
+            "no stale body: {text}"
+        );
+    }
+
+    #[test]
+    fn a_record_outside_the_window_offers_no_undo() {
+        let mut app = conversation();
+        notice(&mut app);
+        let burst: Vec<crate::app::MemoryChange> = (30..50)
+            .rev()
+            .map(|seq| {
+                memory_change(
+                    seq,
+                    arc_proto::v1::memory_change::Action::Saved,
+                    "mr-other",
+                    "other",
+                )
+            })
+            .collect();
+        let asked = app.on_net(crate::app::NetEvent::MemoryChanges {
+            changes: burst,
+            revision: 49,
+        });
+        let Some(crate::app::Command::FetchRecord { generation, .. }) = asked else {
+            panic!("a bounded window still re-reads the open record: {asked:?}");
+        };
+        app.on_net(crate::app::NetEvent::RecordFetched {
+            record_id: "mr-open".to_owned(),
+            generation,
+            record: None,
+        });
+
+        let text = plain_text(&rendered(&mut app));
+        println!("RECORD NO UNDO\n{text}");
+        assert!(text.contains("no longer active"), "{text}");
+        assert!(text.contains("no recorded removal to undo"), "{text}");
+        assert!(!text.contains("u undo the removal"), "{text}");
+    }
+
     #[test]
     fn the_memory_browser_shows_active_record_detail_and_delete_confirmation() {
         let mut app = App::new();
@@ -2595,12 +3088,16 @@ mod tests {
             loaded: true,
             pending_delete: false,
             all: true,
+            pending: None,
         });
         let text = plain_text(&rendered(&mut app));
         println!("MEMORY BROWSER\n{text}");
         assert!(text.contains("memory"), "{text}");
         assert!(text.contains("the full remembered detail"), "{text}");
-        assert!(text.contains("dd delete · r refresh · q close"), "{text}");
+        assert!(
+            text.contains("enter open · dd delete · r refresh · q close"),
+            "{text}"
+        );
         assert!(!text.contains("a accept"), "{text}");
 
         app.review_mut().expect("open").pending_delete = true;
@@ -2629,6 +3126,7 @@ mod tests {
             loaded: true,
             pending_delete: false,
             all: false,
+            pending: None,
         });
 
         let text = plain_text(&rendered(&mut app));
@@ -2655,7 +3153,7 @@ mod tests {
 
     fn footer_row(text: &str) -> usize {
         text.lines()
-            .position(|line| line.contains("a accept · dd delete"))
+            .position(|line| line.contains("a accept · enter open"))
             .expect("the footer renders")
     }
 
@@ -2675,6 +3173,7 @@ mod tests {
             loaded: true,
             pending_delete: false,
             all: false,
+            pending: None,
         });
 
         let short = footer_row(&plain_text(&rendered(&mut app)));

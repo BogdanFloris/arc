@@ -46,7 +46,7 @@ keys:
                  / filters; enter opens the match
                  v/V selects; y yanks; R rewinds; :compact compacts
                  j/k scroll; ctrl-u/ctrl-d page; gg/G top/end
-                 M models; J jobs; Q review; ? help
+                 M models; J jobs; Q review; m memory; ? help
   running turn   type to steer; esc esc stops from insert mode
   attachments    :attach <path>; :attach clear
   any mode       ctrl-o toggles session details; pageup/pagedown scroll; ctrl-c quits";

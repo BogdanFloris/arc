@@ -128,6 +128,41 @@ describe('ArcClient protobuf transport', () => {
     expect(sockets[0].readyState).toBe(FakeSocket.CLOSED);
   });
 
+  it('reads bounded memory history and encodes confirmed removal and undo', async () => {
+    const client = new ArcClient('wss://arc/arc', { socketFactory: factory });
+    const history = client.listMemoryChanges();
+    await Promise.resolve(); sockets[0].open(); await Promise.resolve();
+    let request = fromBinary(ClientFrameSchema, sockets[0].sent.at(-1)!);
+    expect(request.msg).toMatchObject({ case: 'listMemoryChanges', value: {} });
+    sockets[0].receive({ requestId: request.requestId, msg: { case: 'memoryChanges', value: {
+      changes: [{ seq: 9007199254740993n, recordId: 'm-1', action: 3, title: 'Removed record', namespace: 'global', kind: 3, source: 1 }],
+      revision: 9007199254740993n,
+    } } });
+    await expect(history).resolves.toMatchObject({ revision: 9007199254740993n, changes: [{ recordId: 'm-1', action: 3, seq: 9007199254740993n }] });
+
+    const records = client.listMemoryRecords();
+    await Promise.resolve();
+    request = fromBinary(ClientFrameSchema, sockets[0].sent.at(-1)!);
+    expect(request.msg).toMatchObject({ case: 'listMemoryRecords', value: {} });
+    sockets[0].receive({ requestId: request.requestId, msg: { case: 'memoryRecords', value: { records: [{ id: 'm-1', body: 'Full body', summary: 'One line' }] } } });
+    await expect(records).resolves.toMatchObject([{ id: 'm-1', body: 'Full body' }]);
+
+    const removal = client.deleteMemoryRecord('m-1');
+    await Promise.resolve();
+    request = fromBinary(ClientFrameSchema, sockets[0].sent.at(-1)!);
+    expect(request.msg).toMatchObject({ case: 'memoryReviewDelete', value: { recordId: 'm-1' } });
+    sockets[0].receive({ requestId: request.requestId, msg: { case: 'messageAccepted', value: {} } });
+    await expect(removal).resolves.toBeUndefined();
+
+    const undo = client.restoreMemoryRecord('m-1', 9007199254740993n);
+    await Promise.resolve();
+    request = fromBinary(ClientFrameSchema, sockets[0].sent.at(-1)!);
+    expect(request.msg).toMatchObject({ case: 'memoryReviewRestore', value: { recordId: 'm-1', deletedSeq: 9007199254740993n } });
+    sockets[0].receive({ requestId: request.requestId, msg: { case: 'error', value: { code: 'unknown_deletion', msg: 'deletion is no longer current' } } });
+    await expect(undo).rejects.toMatchObject<Partial<ArcRequestError>>({ code: 'unknown_deletion' });
+    client.close();
+  });
+
   it('multiplexes notifications independently of reads', async () => {
     const client = new ArcClient('wss://arc/arc', { socketFactory: factory });
     const callback = vi.fn(); const subscribed = client.subscribe(callback);
