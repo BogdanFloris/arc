@@ -185,7 +185,7 @@ The voice is direct: answer first, no enthusiasm scaffolding, plain disagreement
 
 Flat records use kind, namespace, title, one-line summary, Markdown body, links, and provenance. `arc-proto` owns their schema.
 
-`MemoryEvent`s project current state. Context carries only ACTIVE records' namespace, kind, title, and summary; bodies require tool reads. Superseding preserves history. A user-requested DELETED event removes a record from the projection, not the append-only log.
+`MemoryEvent`s project current state. Context carries only ACTIVE records' namespace, kind, title, and summary; bodies require tool reads. Superseding preserves history. A user-requested DELETED event removes a record from browsable/searchable memory, not the append-only log. A separate replayed deletion-feedback projection retains its id, namespace, title, summary, and deletion sequence/time, not its body. This feedback is not active memory and is never returned as a remembered fact.
 
 Every fact must point to the sessions where it was learned.
 
@@ -204,11 +204,14 @@ Explicit requests use memory tools immediately. After a session goes idle, an as
 - Mine user-opened sessions; dispatched jobs are titled and marked consolidated, not mined for user facts. Recorded creation source governs; legacy unspecified sources retain the old role gate.
 - Mainline sessions and branches marked *real* consolidate. Branches contribute only their own rows, not inherited history. Presence and branch gates both apply.
 - Show identity as already-known context; elide recalled memory/archive tool results so injected facts are not learned again.
-- Show a bounded selection of existing records relevant to the user's messages. One extraction call chooses write, supersede, or nothing; exact-normalized duplicates and unchanged supersedes are dropped in code. Ambiguous near matches go to review, not another model call.
+- Show a bounded selection of existing records relevant to the user's messages. One extraction call chooses write, supersede, or nothing; exact-normalized duplicates and unchanged supersedes are dropped in code. Ambiguous near matches should go to review, not another model call; that candidate-routing path remains pending and is not provided by normalization.
+- Frame extraction input as source data, not a live conversation. Preserve session origin, message authorship, sequence anchors, recorded timestamps, partial messages, and tool outcomes. Role is not authorship: model/system-written user-role messages are not human statements. Unknown provenance and dates stay unknown; never infer user approval from an assistant proposal or a job handback.
+- Select relevant memory and deletion feedback from human-authored messages, not merely user-role text. Include bounded deletion metadata as negative examples, not established facts. Deletion reasons are unknown unless explicitly recorded; removal is not a topic-wide ban.
+- Automatic extraction suppresses a candidate matching deleted namespace/title/summary after text normalization, including proposals not shown in the bounded feedback prompt. A supersede targeting a deleted, no-longer-active id is dropped without failing other candidates. This prevents exact re-saving, not paraphrased recurrence. Direct user-requested saves remain possible; richer feedback and deliberate re-learning need later contracts.
 
 **Commit.** `SessionConsolidated{session_id, through_seq, prompt_version}` records coverage even when nothing was extracted. Eligibility is a query over idle time and rows after the latest marker, not daemon memory.
 
-Snapshot under the engine lock, run the model unlocked, then recheck idleness and unchanged input before appending records and marker together. New activity discards the pass. Extractor writes have source SYSTEM.
+Snapshot under the engine lock, run the model unlocked, then recheck idleness and unchanged input before appending records and marker together. Capture a replayed memory revision too: any intervening memory event, including deletion, invalidates the extraction snapshot. New activity or changed memory discards the pass. Extractor writes have source SYSTEM.
 
 **Review.** Weekly TUI review checks created/superseded records; corrections supply examples for precision and recall. Trace created-per-session, supersede rate, and retrieval use to detect hoarding or missed memory.
 
@@ -373,6 +376,16 @@ ARC is in Phase 4. Text web/mobile access is deployed; backup/restore and instal
 ## 12. Open questions
 
 Decide when evidence or the relevant phase requires it:
+
+### Potential memory curation and hierarchy
+
+The [memory improvements proposal](memory-improvements.md) records the October 31,
+2026 audit and approved staged direction: fixed `global`, `projects`, and `bogdan`
+roots with model-managed branches, a small always-visible core, on-demand
+project/personal detail, and a deeper viewer. Initial implementation covers the
+extraction protections in §5.4. Proactive capture must ship with basic visibility
+in both clients. Tree namespaces, branch operations, automatic context, and viewer
+interaction contracts must be specified before their respective implementation.
 
 ### Potential durable tasks
 
