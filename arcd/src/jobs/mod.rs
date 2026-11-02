@@ -533,16 +533,11 @@ pub(super) fn runner_for(
     };
     if let Some(project) = shared.engine.session_project(session_id)? {
         if let Some(root) = bound_root(shared, view, session_id, &project) {
-            let description = view
-                .projects
-                .get(&project)
-                .map_or("", |spec| spec.description.as_str());
-            runner.system = Some(prompt::project_context(
-                &project,
-                description,
-                &root,
-                identity,
-            ));
+            // a project the config dropped keeps its directory, not its context
+            runner.system = Some(match view.projects.get(&project) {
+                Some(spec) => prompt::project_context(&project, &spec.description, &root, identity),
+                None => prompt::directory_context(&root, identity),
+            });
         }
     } else if let Some(directory) = shared.engine.session_working_directory(session_id)? {
         runner.system = Some(prompt::directory_context(
@@ -787,6 +782,57 @@ mod tests {
         child_session, child_user_messages, engine_for_project, engine_for_project_notified,
         executor_runner, job_changed, only_job, parent_session, steer, wait_for_message_count,
     };
+
+    #[tokio::test]
+    async fn a_removed_project_keeps_the_recorded_directory_and_drops_its_preamble() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        std::fs::write(root.join("AGENTS.md"), "Use jj.\n").expect("write AGENTS.md");
+        let root = std::fs::canonicalize(&root).expect("canonical root");
+
+        let provider = ScriptedProvider::scripted(vec![done_reply("resumed")]);
+        let engine = engine_for_project(&dir, &root);
+        let session_id = engine
+            .create_bound_session(&runner(&provider), "arc", SessionRole::Chat, None)
+            .expect("create the bound session durably");
+        let supervisor =
+            Supervisor::for_test(Arc::clone(&engine), BTreeMap::new()).with_chat(runner(&provider));
+
+        let mut view = (*engine.runtime()).clone();
+        view.projects.clear();
+        engine.publish(view);
+
+        supervisor
+            .send(Some(&session_id), "again", Source::User, Vec::new(), false)
+            .expect("resume the session after its project left the config");
+        wait_for_message_count(dir.path(), &session_id, 2).await;
+
+        assert_eq!(
+            engine
+                .session_working_directory(&session_id)
+                .expect("recorded"),
+            Some(root.to_string_lossy().into_owned()),
+            "the session keeps the directory it recorded"
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let system = requests[0].system.as_deref().expect("a system preamble");
+        assert!(
+            system.contains(&format!("Working directory: {}", root.display())),
+            "{system}"
+        );
+        assert!(
+            system.contains("Use jj."),
+            "the directory's AGENTS.md loads: {system}"
+        );
+        assert!(
+            !system.contains("Project: arc") && !system.contains("Description:"),
+            "a removed project leaves no project preamble: {system}"
+        );
+
+        supervisor.shutdown().await;
+    }
 
     #[tokio::test]
     async fn open_sessions_keep_distinct_presets_after_the_role_default_changes() {

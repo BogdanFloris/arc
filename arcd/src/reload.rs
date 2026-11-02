@@ -550,6 +550,27 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_project_leaves_no_namespace_and_no_dispatch_option() {
+        let fixture = Fixture::new();
+        let applied = config(&format!("{ROLES}[projects.arc]\nroot = \"/tmp\"\n"));
+        let candidate = config(&format!("{ROLES}[projects.scratch]\nroot = \"/var/tmp\"\n"));
+
+        let view = candidate_view(&candidate, &fixture.inputs, &applied);
+
+        assert_eq!(view.namespaces, ["global", "scratch"]);
+        let (projects, scratch) = dispatch_projects(&candidate);
+        assert_eq!(
+            projects
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["scratch"],
+            "the dispatch tool offers only configured projects"
+        );
+        assert_eq!(scratch.as_deref(), Some("scratch"));
+    }
+
+    #[test]
     fn a_restart_only_edit_rejects_the_whole_candidate() {
         let fixture = Fixture::new();
         let applied = config(ROLES);
