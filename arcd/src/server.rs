@@ -10,10 +10,10 @@ use arc_core::session::{Engine, EngineEvent, Error as SessionError, Reply};
 use arc_core::store::Error as StoreError;
 use arc_proto::v1::{
     ClientFrame, CreateSession, Delta, Error as WireError, JobList, MemoryRecords,
-    MemoryReviewItem, MemoryReviewItems, MessageAccepted, Notification, ProjectList,
-    ReasoningDelta, ReviewPredecessor, SendMessage, ServerFrame, SessionHistory, SessionInfo,
-    SessionList, SessionRole, Source, StreamEnd, ToolCallEnded, ToolCallStarted, branch_marked,
-    client_frame, server_frame,
+    MemoryReviewItem, MemoryReviewItems, MessageAccepted, Notification, ReasoningDelta,
+    ReviewPredecessor, SendMessage, ServerFrame, SessionHistory, SessionInfo, SessionList,
+    SessionRole, Source, StreamEnd, ToolCallEnded, ToolCallStarted, branch_marked, client_frame,
+    server_frame,
 };
 use futures::{SinkExt as _, StreamExt as _};
 use prost::Message as _;
@@ -38,7 +38,6 @@ const WIRE_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 pub async fn serve(
     listener: TcpListener,
-    allowed_origins: Vec<String>,
     engine: Arc<Engine>,
     reads: Arc<Reader>,
     supervisor: Arc<Supervisor>,
@@ -58,7 +57,6 @@ pub async fn serve(
                     connections.spawn(connection(
                         stream,
                         peer,
-                        allowed_origins.clone(),
                         Arc::clone(&engine),
                         Arc::clone(&reads),
                         Arc::clone(&supervisor),
@@ -101,13 +99,14 @@ struct Subscription {
 async fn connection(
     stream: TcpStream,
     peer: SocketAddr,
-    allowed_origins: Vec<String>,
     engine: Arc<Engine>,
     reads: Arc<Reader>,
     supervisor: Arc<Supervisor>,
     notifier: broadcast::Sender<Notification>,
     mut closing: watch::Receiver<bool>,
 ) {
+    // a handshake reads the origins serving now; an open socket keeps its own
+    let allowed_origins = engine.runtime().allowed_origins.clone();
     let mut ws = match tokio_tungstenite::accept_hdr_async(
         stream,
         move |request: &Request, response: Response| {
@@ -315,11 +314,9 @@ async fn request(
         Some(client_frame::Msg::ListJobs(_)) => Ok(server_frame::Msg::JobList(JobList {
             jobs: supervisor.list(),
         })),
-        Some(client_frame::Msg::ListProjects(_)) => {
-            Ok(server_frame::Msg::ProjectList(ProjectList {
-                projects: supervisor.project_list().to_vec(),
-            }))
-        }
+        Some(client_frame::Msg::ListProjects(_)) => Ok(server_frame::Msg::ProjectList(
+            crate::reload::project_list(&engine.runtime()),
+        )),
         Some(client_frame::Msg::ListModels(_)) => {
             engine.model_list().map(server_frame::Msg::ModelList)
         }
@@ -598,8 +595,13 @@ async fn compact_session(
         );
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
+    let view = engine.runtime();
     let compacted = match supervisor.turn_runner(session_id) {
-        Ok(served_by) => engine.compact(&served_by, session_id, &turn_id).await,
+        Ok(served_by) => {
+            engine
+                .compact_in(&view, &served_by, session_id, &turn_id)
+                .await
+        }
         Err(error) => Err(error),
     };
     compacted.map_or_else(session_error, |_| accepted(session_id.to_owned()))
@@ -610,17 +612,29 @@ fn create_session(
     supervisor: &Supervisor,
     create: &CreateSession,
 ) -> server_frame::Msg {
+    let view = engine.runtime();
     let role = SessionRole::try_from(create.role).unwrap_or(SessionRole::Unspecified);
     if role != SessionRole::Chat {
         error_frame(
             "unsupported_role",
             format!("cannot directly open a {} session", role_label(role)),
         )
-    } else if let Some(runner) = supervisor.role_runner(role) {
+    } else if let Some(runner) = supervisor.role_runner_in(&view, role) {
         let result = if create.project.is_empty() {
-            engine.create_session_with_directory(&runner, &create.choice, &create.working_directory)
+            engine.create_session_with_directory_in(
+                &view,
+                &runner,
+                &create.choice,
+                &create.working_directory,
+            )
         } else {
-            engine.create_direct_session_with_choice(&runner, &create.project, role, &create.choice)
+            engine.create_direct_session_with_choice_in(
+                &view,
+                &runner,
+                &create.project,
+                role,
+                &create.choice,
+            )
         };
         result.map_or_else(session_error, accepted)
     } else {
@@ -849,6 +863,7 @@ mod tests {
         CompletionDelta, CompletionRequest, CompletionStream, Error as ProviderError, Message,
         Stop, ToolCall,
     };
+    use arc_core::runtime::View;
     use arc_core::store::Store;
     use arc_core::tool::{Registry, ToolSource};
     use arc_proto::v1::{
@@ -856,9 +871,9 @@ mod tests {
         HistoryEntry, HistoryMessage, HistoryToolCall, HistoryToolResult, ImageAttachment,
         ListMemoryChanges, ListMemoryRecords, ListModels, ListSessions, MarkBranch, MemoryChange,
         MemoryEvent, MemoryRecord, MemoryRecordCreated, MemoryReviewAccept, MemoryReviewDelete,
-        MemoryReviewList, MemoryReviewRestore, Notification, ProjectInfo, Role, SelectModel,
-        SessionActivity, SessionRole, Subscribe, ToolOutcome, event, job_info, memory_change,
-        memory_event, memory_record, notification, session_event,
+        MemoryReviewList, MemoryReviewRestore, Notification, Role, SelectModel, SessionActivity,
+        SessionRole, Subscribe, ToolOutcome, event, job_info, memory_change, memory_event,
+        memory_record, notification, session_event,
     };
     use futures::stream;
     use tempfile::TempDir;
@@ -1062,47 +1077,6 @@ mod tests {
                 .expect("replay");
             let provider = MockProvider::new(script);
             let (notifier, _receiver) = broadcast::channel(NOTIFICATION_BUFFER);
-            // mirrors daemon.rs: a dispatched job records the role's own
-            // runner, not the dispatching chat's
-            let mut role_identities: BTreeMap<_, _> = job_runners
-                .iter()
-                .map(|(role, runner)| {
-                    (
-                        *role,
-                        (runner.provider.name().to_owned(), runner.model.clone()),
-                    )
-                })
-                .collect();
-            role_identities.insert(
-                SessionRole::Chat,
-                (provider.name().to_owned(), "test-model".to_owned()),
-            );
-            // mirrors daemon.rs: the same read-write root a project's spec
-            // grants is what a job's (or a direct turn's) system prompt reads
-            // AGENTS.md from
-            let project_roots: BTreeMap<String, std::path::PathBuf> = projects
-                .iter()
-                .filter_map(|(name, spec)| {
-                    spec.grants
-                        .iter()
-                        .find(|grant| grant.mode == arc_core::tool::workspace::Mode::ReadWrite)
-                        .map(|grant| (name.clone(), grant.root.clone()))
-                })
-                .collect();
-            let project_list = projects
-                .keys()
-                .map(|name| ProjectInfo {
-                    name: name.clone(),
-                    description: format!("about {name}"),
-                    root: String::new(),
-                })
-                .collect();
-            let engine = Arc::new(
-                Engine::new(Store::new(log, projection), registry)
-                    .with_projects(projects)
-                    .with_notifier(notifier.clone())
-                    .with_role_identities(role_identities),
-            );
             let runner = Runner {
                 role: SessionRole::Chat,
                 provider: Arc::clone(&provider) as Arc<dyn Provider>,
@@ -1113,19 +1087,36 @@ mod tests {
                 context_window: None,
                 editing: arc_core::tool::Editing::Replacement,
             };
+            // mirrors daemon.rs: a dispatched job records the role's own
+            // runner, not the dispatching chat's
+            let mut menus = job_runners
+                .iter()
+                .map(|(role, runner)| (*role, vec![(runner.model.clone(), runner.clone())]))
+                .collect::<BTreeMap<_, _>>();
+            menus.insert(
+                SessionRole::Chat,
+                vec![(runner.model.clone(), runner.clone())],
+            );
+            let mut namespaces = vec!["global".to_owned()];
+            namespaces.extend(projects.keys().cloned());
+            let view = View {
+                registry: Arc::new(registry),
+                projects,
+                namespaces,
+                allowed_origins: vec!["https://erebor.taile59ef0.ts.net".to_owned()],
+                ..View::default()
+            }
+            .with_menus(menus);
+            let engine = Arc::new(
+                Engine::with_view(Store::new(log, projection), view)
+                    .with_notifier(notifier.clone()),
+            );
             let reads = Arc::new(Reader::open(&index).expect("open reads"));
             let supervisor = Arc::new(
                 Supervisor::for_test(Arc::clone(&engine), job_runners)
-                    .with_projects(
-                        project_roots
-                            .into_iter()
-                            .map(|(name, root)| (name, root.into()))
-                            .collect(),
-                    )
                     .with_notifier(notifier.clone())
                     .with_identity(Some(TEST_IDENTITY.to_owned()))
-                    .with_chat(runner)
-                    .with_project_list(project_list),
+                    .with_chat(runner),
             );
 
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1134,7 +1125,6 @@ mod tests {
             let kept = notifier.clone();
             let server = tokio::spawn(serve(
                 listener,
-                vec!["https://erebor.taile59ef0.ts.net".to_owned()],
                 engine,
                 reads,
                 Arc::clone(&supervisor),
@@ -1189,7 +1179,6 @@ mod tests {
             let (shutdown, signal) = oneshot::channel();
             let server = tokio::spawn(serve(
                 listener,
-                Vec::new(),
                 engine,
                 reads,
                 Arc::clone(&supervisor),
@@ -3244,21 +3233,24 @@ mod tests {
         ]) as Arc<dyn Provider>;
         let executor_provider = ScriptedProvider::scripted(vec![done_reply("job done")]);
 
+        let view = View {
+            registry: Arc::new(Registry::new(512)),
+            projects: BTreeMap::from([(
+                "arc".to_owned(),
+                ProjectSpec {
+                    sources: Vec::new(),
+                    grants: vec![arc_core::tool::workspace::Grant::new(
+                        &root,
+                        arc_core::tool::workspace::Mode::ReadWrite,
+                    )],
+                    command_prefix: Vec::new(),
+                    description: String::new(),
+                },
+            )]),
+            ..View::default()
+        };
         let engine = Arc::new(
-            Engine::new(Store::new(log, projection), Registry::new(512))
-                .with_projects(BTreeMap::from([(
-                    "arc".to_owned(),
-                    ProjectSpec {
-                        sources: Vec::new(),
-                        grants: vec![arc_core::tool::workspace::Grant::new(
-                            &root,
-                            arc_core::tool::workspace::Mode::ReadWrite,
-                        )],
-                        command_prefix: Vec::new(),
-                        description: String::new(),
-                    },
-                )]))
-                .with_notifier(notifier.clone()),
+            Engine::with_view(Store::new(log, projection), view).with_notifier(notifier.clone()),
         );
         let chat_runner = Runner {
             role: SessionRole::Chat,
@@ -3295,7 +3287,6 @@ mod tests {
         let (shutdown, signal) = oneshot::channel();
         let server = tokio::spawn(serve(
             listener,
-            Vec::new(),
             Arc::clone(&engine),
             reads,
             Arc::clone(&supervisor),

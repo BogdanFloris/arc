@@ -8,7 +8,7 @@ use arc_core::provider::openai::OpenAiCompat;
 use arc_core::provider::sidecar::Sidecar;
 use arc_core::provider::{Provider, Thinking, gemini, role_label};
 use arc_core::secrets::Secrets;
-use arc_core::session::{ModelChoice, Runner};
+use arc_core::session::Runner;
 use arc_proto::v1::SessionRole;
 
 use crate::config::{Config, RoleConfig, RoleProvider};
@@ -25,48 +25,92 @@ pub struct Roles {
     archivist: Vec<(String, Runner)>,
 }
 
+/// Whether a choice beyond the first may be missing from the menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MissingChoice {
+    /// Startup keeps serving the choices it can build.
+    Tolerate,
+    /// A reload rejects the candidate when any configured choice fails.
+    Reject,
+}
+
+/// Roles and presets that could not be prepared. `keys` holds config names.
+#[derive(Debug)]
+pub struct Unavailable {
+    keys: Vec<String>,
+    source: anyhow::Error,
+}
+
+impl Unavailable {
+    /// Dotted config keys of the roles and presets that failed; no values.
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not prepare {}", self.keys.join(", "))
+    }
+}
+
+impl std::error::Error for Unavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 impl Roles {
     pub fn resolve(
         config: &Config,
         sidecar_endpoint: &str,
         secrets: &Secrets,
         identity: Option<String>,
-    ) -> Result<Self> {
-        let mut built = Built::new(sidecar_endpoint, secrets);
+        missing: MissingChoice,
+    ) -> Result<Self, Unavailable> {
+        let mut built = Built::new(sidecar_endpoint, secrets, missing);
+        let chat = built.role(
+            SessionRole::Chat,
+            config.roles.assistant.as_ref(),
+            config,
+            identity,
+        )?;
+        let executor = built.role(
+            SessionRole::Executor,
+            config.roles.executor.as_ref(),
+            config,
+            None,
+        )?;
+        let archivist = built.role(
+            SessionRole::Archivist,
+            config.roles.archivist.as_ref(),
+            config,
+            None,
+        )?;
+        built.finish()?;
         Ok(Self {
-            chat: built.role(
-                SessionRole::Chat,
-                config.roles.assistant.as_ref(),
-                config,
-                identity,
-            )?,
-            executor: built.role(
-                SessionRole::Executor,
-                config.roles.executor.as_ref(),
-                config,
-                None,
-            )?,
-            archivist: built.role(
-                SessionRole::Archivist,
-                config.roles.archivist.as_ref(),
-                config,
-                None,
-            )?,
+            chat,
+            executor,
+            archivist,
         })
     }
 
+    #[cfg(test)]
     pub fn chat(&self) -> &Runner {
         &self.chat[0].1
     }
 
+    #[cfg(test)]
     pub fn executor(&self) -> &Runner {
         &self.executor[0].1
     }
 
+    #[cfg(test)]
     pub fn archivist(&self) -> &Runner {
         &self.archivist[0].1
     }
 
+    #[cfg(test)]
     pub fn all(&self) -> [&Runner; 3] {
         [self.chat(), self.executor(), self.archivist()]
     }
@@ -78,32 +122,14 @@ impl Roles {
             (SessionRole::Archivist, self.archivist.clone()),
         ])
     }
-
-    pub fn choices(&self) -> BTreeMap<SessionRole, Vec<ModelChoice>> {
-        self.menus()
-            .into_iter()
-            .map(|(role, menu)| {
-                (
-                    role,
-                    menu.into_iter()
-                        .map(|(name, runner)| ModelChoice {
-                            name,
-                            provider: runner.provider.name().to_owned(),
-                            model: runner.model,
-                            thinking: runner.thinking,
-                            editing: runner.editing,
-                        })
-                        .collect(),
-                )
-            })
-            .collect()
-    }
 }
 
 struct Built<'a> {
     sidecar_endpoint: &'a str,
     secrets: &'a Secrets,
+    missing: MissingChoice,
     providers: HashMap<Client, Arc<dyn Provider>>,
+    failures: Vec<(String, anyhow::Error)>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -114,12 +140,28 @@ struct Client {
 }
 
 impl<'a> Built<'a> {
-    fn new(sidecar_endpoint: &'a str, secrets: &'a Secrets) -> Self {
+    fn new(sidecar_endpoint: &'a str, secrets: &'a Secrets, missing: MissingChoice) -> Self {
         Self {
             sidecar_endpoint,
             secrets,
+            missing,
             providers: HashMap::new(),
+            failures: Vec::new(),
         }
+    }
+
+    fn finish(self) -> Result<(), Unavailable> {
+        let mut keys = Vec::new();
+        let mut source = None;
+        for (key, error) in self.failures {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+            if source.is_none() {
+                source = Some(error);
+            }
+        }
+        source.map_or(Ok(()), |source| Err(Unavailable { keys, source }))
     }
 
     fn role(
@@ -128,7 +170,7 @@ impl<'a> Built<'a> {
         configured: Option<&RoleConfig>,
         config: &Config,
         system: Option<String>,
-    ) -> Result<Vec<(String, Runner)>> {
+    ) -> Result<Vec<(String, Runner)>, Unavailable> {
         let name = role_label(role);
         let Some(configured) = configured else {
             let runner = Runner {
@@ -144,7 +186,16 @@ impl<'a> Built<'a> {
             return Ok(vec![(runner.model.clone(), runner)]);
         };
         if configured.choices.is_empty() {
-            let runner = self.runner(role, name, configured, config, system)?;
+            let runner = match self.runner(role, name, configured, config, system) {
+                Ok(runner) => runner,
+                Err(error) => {
+                    let key = format!("roles.{name}");
+                    return Err(Unavailable {
+                        keys: vec![key],
+                        source: error,
+                    });
+                }
+            };
             return Ok(vec![(runner.model.clone(), runner)]);
         }
         let mut menu = Vec::with_capacity(configured.choices.len());
@@ -155,13 +206,22 @@ impl<'a> Built<'a> {
                 .expect("config validation requires every choice to be a preset");
             match self.runner(role, choice, preset, config, system.clone()) {
                 Ok(runner) => menu.push((choice.clone(), runner)),
-                Err(error) if position == 0 => {
-                    return Err(
-                        error.context(format!("the `{name}` role's default choice `{choice}`"))
-                    );
-                }
                 Err(error) => {
-                    tracing::warn!(role = name, choice, error = %error, "a model choice is unavailable");
+                    let error = if position == 0 {
+                        error.context(format!("the `{name}` role's default choice `{choice}`"))
+                    } else {
+                        error
+                    };
+                    if position > 0 && self.missing == MissingChoice::Tolerate {
+                        tracing::warn!(
+                            role = name,
+                            choice,
+                            error = %error,
+                            "a model choice is unavailable"
+                        );
+                    } else {
+                        self.failures.push((format!("models.{choice}"), error));
+                    }
                 }
             }
         }
@@ -321,7 +381,7 @@ impl<'a> Built<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::Roles;
+    use super::{MissingChoice, Roles};
     use crate::config::Config;
     use arc_core::secrets::Secrets;
     use std::os::unix::fs::PermissionsExt as _;
@@ -337,14 +397,20 @@ mod tests {
         text: &str,
         dir: &std::path::Path,
         keys: &[(&str, &str)],
-    ) -> anyhow::Result<Roles> {
+    ) -> Result<Roles, super::Unavailable> {
         for (name, body) in keys {
             let path = dir.join(name);
             std::fs::write(&path, body).expect("write secret");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         }
         let config: Config = toml::from_str(text).expect("parses");
-        Roles::resolve(&config, SIDECAR, &Secrets::new(dir), None)
+        Roles::resolve(
+            &config,
+            SIDECAR,
+            &Secrets::new(dir),
+            None,
+            MissingChoice::Tolerate,
+        )
     }
 
     #[test]
@@ -356,6 +422,7 @@ mod tests {
             SIDECAR,
             &Secrets::new(dir.path()),
             Some("You are ARC.\n".to_owned()),
+            MissingChoice::Tolerate,
         )
         .expect("resolves");
 
@@ -395,7 +462,9 @@ choices = ["sol", "astra"]
         );
         assert_eq!(roles.executor().editing, arc_core::tool::Editing::Patch);
         assert_eq!(
-            roles.choices()[&arc_proto::v1::SessionRole::Executor][0].editing,
+            roles.menus()[&arc_proto::v1::SessionRole::Executor][0]
+                .1
+                .editing,
             arc_core::tool::Editing::Patch
         );
     }
@@ -465,7 +534,7 @@ key      = "codex"
 "#;
 
         let err = with_secrets(config, dir.path(), &[]).expect_err("no credential yet");
-        let chain = format!("{err:#}");
+        let chain = format!("{:#}", anyhow::Error::new(err));
         assert!(
             chain.contains("executor") && chain.contains("arcd login codex"),
             "{chain}"
@@ -533,7 +602,7 @@ key      = "codex"
             "the unavailable choice is left off the menu"
         );
         assert_eq!(
-            roles.choices()[&arc_proto::v1::SessionRole::Chat][0].name,
+            roles.menus()[&arc_proto::v1::SessionRole::Chat][0].0,
             Config::default().model(),
             "a role without choices is a one-entry menu named by its model"
         );
@@ -541,6 +610,7 @@ key      = "codex"
         let empty = tempfile::tempdir().expect("temp dir");
         let err =
             with_secrets(config, empty.path(), &[]).expect_err("the default's key is missing");
-        assert!(format!("{err:#}").contains("opencode-go"), "{err:#}");
+        let chain = format!("{:#}", anyhow::Error::new(err));
+        assert!(chain.contains("opencode-go"), "{chain}");
     }
 }

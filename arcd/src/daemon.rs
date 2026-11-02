@@ -6,15 +6,13 @@ use arc_core::log::Log;
 use arc_core::orphan;
 use arc_core::projection::{self, Projection, Reader};
 use arc_core::provider::role_label;
+use arc_core::runtime::View;
 use arc_core::secrets::Secrets;
-use arc_core::session::{Engine, ProjectSpec, Runner};
+use arc_core::session::{Engine, Runner};
 use arc_core::store::Store;
-use arc_core::tool::Registry;
-use arc_core::tool::builtin;
-use arc_core::tool::workspace::{self, Grant, Mode, Workspace};
-use arc_proto::v1::{Notification, ReviewChanged, notification};
+use arc_proto::v1::{Notification, ReviewChanged, SessionRole, notification};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -23,17 +21,25 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::config::{Config, ConsolidationConfig};
+use crate::config::Config;
 use crate::dirs::DataDirs;
 use crate::identity;
 use crate::jobs::Supervisor;
 use crate::llama::Sidecar;
-use crate::roles::Roles;
+use crate::reload::{self, Inputs};
 use crate::server;
 
-pub async fn run(config: Config, dirs: DataDirs) -> Result<()> {
-    let sidecar = if config.needs_sidecar() {
-        Some(Sidecar::start(&config.llama, &config.model()).await?)
+/// What the process learns once at startup and cannot reload.
+pub struct Launch {
+    pub config: Config,
+    pub path: PathBuf,
+    pub identity: Option<String>,
+    pub sidecar_endpoint: Option<String>,
+}
+
+pub async fn run(mut launch: Launch, dirs: DataDirs) -> Result<()> {
+    let sidecar = if launch.config.needs_sidecar() {
+        Some(Sidecar::start(&launch.config.llama, &launch.config.model()).await?)
     } else {
         info!("no local roles configured; llama-server disabled");
         None
@@ -44,20 +50,13 @@ pub async fn run(config: Config, dirs: DataDirs) -> Result<()> {
     } else {
         info!("no identity file, running without one");
     }
-    let identity_for_consolidation = identity.clone();
-    let secrets = Secrets::new(dirs.secrets());
-    let endpoint = sidecar.as_ref().map_or("", Sidecar::endpoint);
-    let roles = match Roles::resolve(&config, endpoint, &secrets, identity) {
-        Ok(roles) => roles,
-        Err(error) => {
-            if let Some(sidecar) = sidecar {
-                sidecar.stop().await;
-            }
-            return Err(error);
-        }
-    };
-    let served = match Daemon::start(config, dirs, roles, identity_for_consolidation) {
-        Ok(daemon) => daemon.serve().await,
+    launch.identity = identity;
+    launch.sidecar_endpoint = sidecar
+        .as_ref()
+        .map(|started| started.endpoint().to_owned());
+    let served = Daemon::start(launch, dirs).map(Daemon::serve);
+    let served = match served {
+        Ok(served) => served.await,
         Err(error) => Err(error),
     };
     if let Some(sidecar) = sidecar {
@@ -73,19 +72,20 @@ pub struct Daemon {
     dirs: DataDirs,
     engine: Arc<Engine>,
     reads: Arc<Reader>,
-    roles: Roles,
+    inputs: Inputs,
     notifier: broadcast::Sender<Notification>,
     identity: Option<String>,
 }
 
 impl Daemon {
     #[tracing::instrument(name = "daemon.start", skip_all, fields(data_dir = %dirs.root().display()))]
-    pub fn start(
-        config: Config,
-        dirs: DataDirs,
-        roles: Roles,
-        identity: Option<String>,
-    ) -> Result<Self> {
+    pub fn start(launch: Launch, dirs: DataDirs) -> Result<Self> {
+        let Launch {
+            config,
+            path,
+            identity,
+            sidecar_endpoint,
+        } = launch;
         dirs.create()
             .with_context(|| format!("preparing {}", dirs.root().display()))?;
 
@@ -125,42 +125,32 @@ impl Daemon {
             Archive::open(dirs.index())
                 .with_context(|| format!("opening {} read-only", dirs.index().display()))?,
         );
-        let (project_names, scratch) = dispatch_projects(&config);
-        let mut registry = Registry::new(config.max_tool_result_bytes);
-        for tool in builtin::tools(archive, project_names, scratch) {
-            registry.register(tool);
-        }
-        for tool in workspace::tools(Arc::new(Workspace::new())) {
-            registry.register(tool);
-        }
-
         let reads = Arc::new(
             Reader::open(dirs.index())
                 .with_context(|| format!("opening {} for reads", dirs.index().display()))?,
         );
 
-        let projects = config
-            .projects
-            .iter()
-            .map(|(name, project)| (name.clone(), project_spec(project)))
-            .collect();
+        let inputs = Inputs {
+            path,
+            secrets: Secrets::new(dirs.secrets()),
+            archive,
+            identity: identity.clone(),
+            sidecar_endpoint,
+        };
+        let view = reload::startup(&config, &inputs).map_err(anyhow::Error::new)?;
         let (notifier, _receiver) = broadcast::channel(NOTIFICATION_CAPACITY);
-        let compaction_runners = roles
-            .menus()
-            .remove(&arc_proto::v1::SessionRole::Archivist)
-            .expect("archivist role is configured");
-        let engine = Engine::new(store, registry)
-            .with_projects(projects)
-            .with_role_choices(roles.choices())
-            .with_compaction_runners(compaction_runners)
-            .with_notifier(notifier.clone());
+        let engine = Engine::with_view(store, view).with_notifier(notifier.clone());
+        let seeded = engine
+            .seed_boundaries()
+            .context("baselining the sessions that predate this process")?;
+        info!(sessions = seeded, "loaded sessions");
 
         Ok(Self {
             config,
             dirs,
             engine: Arc::new(engine),
             reads,
-            roles,
+            inputs,
             notifier,
             identity,
         })
@@ -172,15 +162,18 @@ impl Daemon {
             .with_context(|| format!("binding {}", self.config.bind))?;
         let bound = listener.local_addr().unwrap_or(self.config.bind);
 
-        for runner in self.roles.all() {
-            info!(
-                role = role_label(runner.role),
-                provider = runner.provider.name(),
-                model = runner.model,
-                thinking = runner.thinking.label(),
-                endpoint = runner.provider.endpoint(),
-                "role resolved"
-            );
+        let view = self.engine.runtime();
+        for (role, menu) in &view.menus {
+            for (name, runner) in menu {
+                info!(
+                    role = role_label(*role),
+                    choice = name,
+                    provider = runner.provider.name(),
+                    model = runner.model,
+                    thinking = runner.thinking.label(),
+                    "role resolved"
+                );
+            }
         }
         info!(
             bind = %bound,
@@ -188,60 +181,34 @@ impl Daemon {
             version = env!("CARGO_PKG_VERSION"),
             "arcd ready"
         );
+        if !view.consolidation.enabled {
+            info!("consolidation disabled");
+        }
 
-        let mut namespaces = vec!["global".to_owned()];
-        namespaces.extend(self.config.projects.keys().cloned());
-        let titles = title_task(
-            self.roles.archivist(),
-            Arc::clone(&self.engine),
-            Duration::from_secs(30),
-        );
+        let titles = title_task(Arc::clone(&self.engine));
         let consolidation = consolidation_task(
-            self.config.consolidation,
-            self.roles.archivist(),
             Arc::clone(&self.engine),
             self.identity.clone(),
-            namespaces,
             self.notifier.clone(),
         );
-
-        let project_roots = self
-            .config
-            .projects
-            .iter()
-            .map(|(name, project)| {
-                (
-                    name.clone(),
-                    crate::jobs::Project {
-                        root: project.root.clone(),
-                        command_prefix: Vec::new(),
-                    },
-                )
-            })
-            .collect();
-        let project_list = self
-            .config
-            .projects
-            .iter()
-            .map(|(name, project)| arc_proto::v1::ProjectInfo {
-                name: name.clone(),
-                description: project.description.clone(),
-                root: project.root.display().to_string(),
-            })
-            .collect();
         let supervisor = Arc::new(
-            Supervisor::new(Arc::clone(&self.engine), self.roles.menus())
-                .with_projects(project_roots)
+            Supervisor::new(Arc::clone(&self.engine))
                 .with_notifier(self.notifier.clone())
-                .with_identity(self.identity.clone())
-                .with_project_list(project_list),
+                .with_identity(self.identity.clone()),
         );
         // after orphan repair (already done in `start`), before serving
         supervisor.repair_restart_handbacks();
+        reload::warn_missing_selections(&self.reads, &view);
+        let watcher = tokio::spawn(reload::watch(
+            self.inputs,
+            Arc::clone(&self.engine),
+            Arc::clone(&self.reads),
+            self.notifier.clone(),
+            self.config.clone(),
+        ));
 
         server::serve(
             listener,
-            self.config.allowed_origins,
             self.engine,
             self.reads,
             Arc::clone(&supervisor),
@@ -251,9 +218,8 @@ impl Daemon {
         .await;
 
         titles.abort();
-        if let Some(task) = consolidation {
-            task.abort();
-        }
+        consolidation.abort();
+        watcher.abort();
         supervisor.shutdown().await;
 
         info!("stopped");
@@ -261,28 +227,51 @@ impl Daemon {
     }
 }
 
-fn title_task(archivist: &Runner, engine: Arc<Engine>, timeout: Duration) -> JoinHandle<()> {
-    let extractor = ModelExtractor::new(
+const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The role's effective runner in one published generation.
+fn archivist(engine: &Engine, view: &View) -> Option<Runner> {
+    let menu = view.menus.get(&SessionRole::Archivist)?;
+    let picked = engine
+        .selected_choice_in(view, SessionRole::Archivist)
+        .ok()
+        .flatten();
+    picked
+        .and_then(|name| menu.iter().find(|(choice, _)| *choice == name))
+        .or_else(|| menu.first())
+        .map(|(_, runner)| runner.clone())
+}
+
+fn title_extractor(engine: &Engine, view: &View) -> Option<ModelExtractor> {
+    let archivist = archivist(engine, view)?;
+    Some(ModelExtractor::new(
         Arc::clone(&archivist.provider),
         &archivist.model,
         archivist.thinking,
-        timeout,
+        TITLE_TIMEOUT,
         None,
         Vec::new(),
-    );
-    spawn_titles(engine, extractor)
+    ))
 }
 
-fn spawn_titles<E: Extractor + 'static>(engine: Arc<Engine>, extractor: E) -> JoinHandle<()> {
+fn title_task(engine: Arc<Engine>) -> JoinHandle<()> {
     let mut completed = engine.completed_turns();
     tokio::spawn(async move {
         let mut titles = consolidation::Titles::default();
-        if let Err(error) = titles.run(&engine, &extractor).await {
-            warn!(%error, "title recovery failed");
-        }
+        let mut recover = true;
         loop {
+            if recover {
+                let view = engine.runtime();
+                if let Some(extractor) = title_extractor(&engine, &view) {
+                    if let Err(error) = titles.run(&engine, &extractor).await {
+                        warn!(%error, "title recovery failed");
+                    }
+                } else {
+                    warn!("no archivist is configured; skipping title recovery");
+                }
+                recover = false;
+            }
             let mut pending = HashSet::new();
-            let mut recover = false;
             match completed.recv().await {
                 Ok(id) => {
                     pending.insert(id);
@@ -300,14 +289,16 @@ fn spawn_titles<E: Extractor + 'static>(engine: Arc<Engine>, extractor: E) -> Jo
                 }
             }
             if recover {
-                if let Err(error) = titles.run(&engine, &extractor).await {
-                    warn!(%error, "title recovery failed");
-                }
-            } else {
-                for session_id in pending {
-                    if let Err(error) = titles.run_session(&engine, &extractor, &session_id).await {
-                        warn!(%error, %session_id, "title generation failed");
-                    }
+                continue;
+            }
+            for session_id in pending {
+                let view = engine.runtime();
+                let Some(extractor) = title_extractor(&engine, &view) else {
+                    warn!(%session_id, "no archivist is configured; skipping a title");
+                    continue;
+                };
+                if let Err(error) = titles.run_session(&engine, &extractor, &session_id).await {
+                    warn!(%error, %session_id, "title generation failed");
                 }
             }
         }
@@ -317,46 +308,51 @@ fn spawn_titles<E: Extractor + 'static>(engine: Arc<Engine>, extractor: E) -> Jo
 const CONSOLIDATION_TICK: Duration = Duration::from_secs(60);
 
 fn consolidation_task(
-    config: ConsolidationConfig,
-    archivist: &Runner,
     engine: Arc<Engine>,
     identity: Option<String>,
-    namespaces: Vec<String>,
     notifier: broadcast::Sender<Notification>,
-) -> Option<JoinHandle<()>> {
-    if !config.enabled {
-        info!("consolidation disabled");
-        return None;
-    }
-    let idle = Duration::from_secs(config.idle_seconds);
-    let extractor = ModelExtractor::new(
-        Arc::clone(&archivist.provider),
-        &archivist.model,
-        archivist.thinking,
-        Duration::from_secs(config.timeout_seconds),
-        identity,
-        namespaces,
-    );
-    info!(
-        idle_seconds = config.idle_seconds,
-        timeout_seconds = config.timeout_seconds,
-        prompt_version = PROMPT_VERSION,
-        "consolidation enabled"
-    );
-    Some(tokio::spawn(async move {
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         let mut tick = tokio::time::interval(CONSOLIDATION_TICK);
         // a slow pass must not make the missed ticks fire back to back
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut strikes = Strikes::default();
+        let mut announced = None;
         loop {
             tick.tick().await;
-            let Some(cutoff) = idle_cutoff_micros(idle) else {
+            let view = engine.runtime();
+            let timing = view.consolidation;
+            if !timing.enabled {
+                continue;
+            }
+            if announced != Some(timing) {
+                info!(
+                    idle_seconds = timing.idle.as_secs(),
+                    timeout_seconds = timing.timeout.as_secs(),
+                    prompt_version = PROMPT_VERSION,
+                    "consolidation enabled"
+                );
+                announced = Some(timing);
+            }
+            let Some(archivist) = archivist(&engine, &view) else {
+                warn!("no archivist is configured; skipping this consolidation tick");
+                continue;
+            };
+            let Some(cutoff) = idle_cutoff_micros(timing.idle) else {
                 warn!("no usable clock reading; skipping this consolidation tick");
                 continue;
             };
+            let extractor = ModelExtractor::new(
+                Arc::clone(&archivist.provider),
+                &archivist.model,
+                archivist.thinking,
+                timing.timeout,
+                identity.clone(),
+                view.namespaces.clone(),
+            );
             tick_once(&engine, &extractor, cutoff, &mut strikes, &notifier).await;
         }
-    }))
+    })
 }
 
 async fn tick_once<E: Extractor>(
@@ -437,31 +433,6 @@ fn idle_cutoff_micros(idle: Duration) -> Option<i64> {
     Some(now.saturating_sub(idle))
 }
 
-fn dispatch_projects(config: &Config) -> (Vec<(String, String)>, Option<String>) {
-    let names = config
-        .projects
-        .iter()
-        .map(|(name, project)| (name.clone(), project.description.clone()))
-        .collect();
-    let scratch = config
-        .projects
-        .contains_key("scratch")
-        .then(|| "scratch".to_owned());
-    (names, scratch)
-}
-
-fn project_spec(project: &crate::config::ProjectConfig) -> ProjectSpec {
-    ProjectSpec {
-        sources: vec![
-            arc_core::tool::ToolSource::Builtin,
-            arc_core::tool::ToolSource::Workspace,
-        ],
-        grants: vec![Grant::new(project.root.clone(), Mode::ReadWrite)],
-        command_prefix: Vec::new(),
-        description: project.description.clone(),
-    }
-}
-
 fn open_index(path: &Path) -> Result<Projection> {
     let opening = || format!("opening the index at {}", path.display());
     match Projection::open(path) {
@@ -518,15 +489,29 @@ mod tests {
     use crate::config::ProjectConfig;
     use crate::dirs::DataDirs;
 
+    /// The archivist menu a standalone pass picks its runner from.
+    fn with_archivist(engine: &Engine, provider: &Arc<arc_core::testkit::ScriptedProvider>) {
+        let mut view = (*engine.runtime()).clone();
+        let mut menus = view.menus.clone();
+        menus.insert(
+            SessionRole::Archivist,
+            vec![(
+                "test-archivist".to_owned(),
+                arc_core::testkit::runner_with_role(provider, SessionRole::Archivist),
+            )],
+        );
+        view.set_menus(menus);
+        engine.publish(view);
+    }
+
     // port 1 refuses every connection: startup must not reach a provider
-    fn unreachable_roles() -> Roles {
-        Roles::resolve(
-            &Config::default(),
-            "http://127.0.0.1:1",
-            &Secrets::new(Path::new("/nonexistent")),
-            None,
-        )
-        .expect("no roles configured")
+    fn launch(config: Config) -> Launch {
+        Launch {
+            config,
+            path: PathBuf::from("data/arc.toml"),
+            identity: None,
+            sidecar_endpoint: Some("http://127.0.0.1:1".to_owned()),
+        }
     }
 
     #[tokio::test]
@@ -572,8 +557,8 @@ mod tests {
         .expect("age the version");
         drop(conn);
 
-        let daemon = Daemon::start(Config::default(), dirs, unreachable_roles(), None)
-            .expect("start over a stale index");
+        let daemon =
+            Daemon::start(launch(Config::default()), dirs).expect("start over a stale index");
 
         let sessions = daemon.engine.sessions().expect("sessions");
         assert_eq!(sessions.len(), 1);
@@ -607,7 +592,7 @@ mod tests {
     async fn completed_hosted_exchange_titles_in_background_and_keeps_memory_idle() {
         use arc_core::provider::CompletionDelta;
         use arc_core::testkit::{
-            ScriptedProvider, Step, channel, done_reply, engine, replay_events, runner,
+            ScriptedProvider, Step, channel, done_reply, engine, replay_events,
         };
 
         let mut hosted = vec![Ok(CompletionDelta::ServerCall {
@@ -626,11 +611,8 @@ mod tests {
             notify: Arc::clone(&release),
             after: done_reply("Hosted search fix"),
         }]);
-        let task = title_task(
-            &runner(&title_provider),
-            Arc::clone(&engine),
-            Duration::from_secs(3),
-        );
+        with_archivist(&engine, &title_provider);
+        let task = title_task(Arc::clone(&engine));
         let (tx, _rx) = channel();
         let reply = engine
             .send_message(&run, None, "find the search fix", tx)
@@ -669,7 +651,7 @@ mod tests {
 
     #[tokio::test]
     async fn title_worker_discards_stale_results_and_processes_the_new_completion() {
-        use arc_core::testkit::{ScriptedProvider, Step, channel, done_reply, engine, runner};
+        use arc_core::testkit::{ScriptedProvider, Step, channel, done_reply, engine};
         let provider = ScriptedProvider::scripted(vec![done_reply("first"), done_reply("second")]);
         let dir = TempDir::new().expect("temp dir");
         let (engine, run) = engine(&provider, &dir);
@@ -683,11 +665,8 @@ mod tests {
             },
             Step::Immediate(done_reply("Current")),
         ]);
-        let task = title_task(
-            &runner(&title_provider),
-            Arc::clone(&engine),
-            Duration::from_secs(3),
-        );
+        with_archivist(&engine, &title_provider);
+        let task = title_task(Arc::clone(&engine));
         let (tx, _rx) = channel();
         let reply = engine
             .send_message(&run, None, "first task", tx)
@@ -778,8 +757,7 @@ mod tests {
         seed_idle_session(&mut log, "s-a", 1_000_000);
         seed_idle_session(&mut log, "s-b", 2_000_000);
         drop(log);
-        let daemon =
-            Daemon::start(Config::default(), dirs, unreachable_roles(), None).expect("start");
+        let daemon = Daemon::start(launch(Config::default()), dirs).expect("start");
 
         let extractor = AlwaysFailing(std::sync::Mutex::new(Vec::new()));
         let mut strikes = Strikes::default();
@@ -841,8 +819,7 @@ mod tests {
         let mut log = Log::open(dirs.log()).expect("open log");
         seed_idle_session(&mut log, "s-a", 1_000_000);
         drop(log);
-        let daemon =
-            Daemon::start(Config::default(), dirs, unreachable_roles(), None).expect("start");
+        let daemon = Daemon::start(launch(Config::default()), dirs).expect("start");
         let mut notifications = daemon.notifier.subscribe();
 
         let extractor = Scripted(vec![created_record("m-1")]);
@@ -883,11 +860,13 @@ mod tests {
         );
         let dirs = DataDirs::new(&temp.path().join("data"));
         let log_dir = dirs.log().to_path_buf();
-        let daemon = Daemon::start(config, dirs, unreachable_roles(), None).expect("start");
+        let daemon = Daemon::start(launch(config), dirs).expect("start");
 
+        let view = daemon.engine.runtime();
+        let runner = view.menus[&SessionRole::Chat][0].1.clone();
         let session_id = daemon
             .engine
-            .create_bound_session(daemon.roles.chat(), "arc", SessionRole::Chat, None)
+            .create_bound_session_in(&view, &runner, "arc", SessionRole::Chat, None)
             .expect("create a bound session");
 
         let log = Log::open(&log_dir).expect("reopen log");

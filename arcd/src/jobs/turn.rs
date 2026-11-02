@@ -1,7 +1,9 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use arc_core::footprint::{self, Mark};
 use arc_core::provider::Usage;
+use arc_core::runtime::View;
 use arc_core::session::{
     DispatchedJob, EngineEvent, Error as SessionError, Inbound, Reply, Runner,
 };
@@ -17,7 +19,8 @@ use super::handback::{
 };
 use super::status::notify_job_changed;
 use super::{
-    Shared, TurnEvent, notify_session_activity, route_cancels, route_continues, spawn_dispatched,
+    Shared, TurnEvent, bound_root, notify_session_activity, route_cancels, route_continues,
+    runner_for, spawn_dispatched,
 };
 
 pub(super) const EVENT_BUFFER: usize = 64;
@@ -49,6 +52,7 @@ enum EndReason {
 
 pub(super) async fn run_task(
     shared: Shared,
+    view: Arc<View>,
     runner: Runner,
     task: Task,
     mut inbox_rx: mpsc::UnboundedReceiver<Inbound>,
@@ -70,11 +74,13 @@ pub(super) async fn run_task(
         source,
         attachments,
     };
+    let mut view = view;
+    let mut runner = runner;
     let mut first = true;
 
     loop {
         let mark = if dispatched {
-            footprint_mark(&shared, &job).await
+            footprint_mark(&shared, &view, &job).await
         } else {
             None
         };
@@ -87,6 +93,7 @@ pub(super) async fn run_task(
             };
             run_turn(
                 &shared,
+                &view,
                 &runner,
                 &session_id,
                 &inbound,
@@ -119,7 +126,7 @@ pub(super) async fn run_task(
         // before any stop is acted on: the turn that crossed a budget still
         // reports what it did
         if dispatched {
-            let footprint = footprint_since(&shared, &job, mark, reply.seq).await;
+            let footprint = footprint_since(&shared, &view, &job, mark, reply.seq).await;
             if !first && inbound.source == Source::User {
                 handback_user_reply(&shared, &job, footprint.as_deref());
             } else {
@@ -171,6 +178,32 @@ pub(super) async fn run_task(
                 notify_job_changed(shared.notifier.as_ref(), &shared.engine, info);
             }
         }
+        // a queued turn begins from one snapshot: the view and its runner together
+        let fresh = shared.engine.runtime();
+        let identity = if next.source == Source::User || !dispatched {
+            shared.identity.as_deref()
+        } else {
+            None
+        };
+        match runner_for(&shared, &fresh, &session_id, identity) {
+            Ok(next_runner) => {
+                view = fresh;
+                runner = next_runner;
+            }
+            Err(error) => {
+                warn!(%session_id, %error, "the next turn cannot use the pinned model");
+                end_task(
+                    &shared,
+                    &job,
+                    dispatched,
+                    &mut inbox_rx,
+                    start,
+                    EndReason::Failed,
+                );
+                end_attached(&mut attached, &session_id, Some(Err(error))).await;
+                return;
+            }
+        }
         inbound = next;
         first = false;
     }
@@ -214,20 +247,25 @@ async fn end_attached(
     }
 }
 
-async fn footprint_mark(shared: &Shared, job: &DispatchedJob) -> Option<Mark> {
-    let project = shared.projects.get(&job.project)?;
-    footprint::mark(&project.root, &project.command_prefix).await
+async fn footprint_mark(shared: &Shared, view: &View, job: &DispatchedJob) -> Option<Mark> {
+    let project = view.projects.get(&job.project)?;
+    let root = bound_root(shared, view, &job.session_id, &job.project)?;
+    footprint::mark(&root, &project.command_prefix).await
 }
 
 async fn footprint_since(
     shared: &Shared,
+    view: &View,
     job: &DispatchedJob,
     mark: Option<Mark>,
     reply_seq: u64,
 ) -> Option<String> {
-    let observation = match (shared.projects.get(&job.project), mark) {
+    let observation = match (view.projects.get(&job.project), mark) {
         (Some(project), Some(mark)) => {
-            footprint::since(&mark, &project.root, &project.command_prefix).await
+            match bound_root(shared, view, &job.session_id, &job.project) {
+                Some(root) => footprint::since(&mark, &root, &project.command_prefix).await,
+                None => None,
+            }
         }
         _ => None,
     };
@@ -421,6 +459,7 @@ async fn deliver(events: &mpsc::Sender<TurnEvent>, session_id: &str, event: Turn
 
 async fn run_turn(
     shared: &Shared,
+    view: &Arc<View>,
     runner: &Runner,
     session_id: &str,
     inbound: &Inbound,
@@ -428,7 +467,8 @@ async fn run_turn(
     channels: &mut Channels<'_>,
 ) -> TurnOutcome {
     let (events, mut rx) = mpsc::channel(EVENT_BUFFER);
-    let send = shared.engine.send_message_from_with_attachments(
+    let send = shared.engine.send_message_from_with_attachments_in(
+        Arc::clone(view),
         runner,
         Some(session_id),
         &inbound.content,
@@ -1059,5 +1099,122 @@ mod tests {
             job_info::State::Finished as i32,
             "a pending tool call is activity, not silence"
         );
+    }
+    /// A turn holds the generation it started with; the next queued turn
+    /// resolves its view and runner together from the newer one.
+    #[tokio::test]
+    async fn a_queued_turn_uses_the_view_and_runner_it_resolves_together() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let old_provider = ScriptedProvider::scripted_steps(vec![Step::Gated {
+            before: vec![Ok(CompletionDelta::Text("old".to_owned()))],
+            notify: Arc::clone(&gate),
+            after: done_reply(" answer"),
+        }]);
+        let new_provider =
+            ScriptedProvider::scripted_steps(vec![Step::Immediate(done_reply("new"))]);
+
+        let engine = engine_for_project(&dir, &root);
+        let supervisor = Supervisor::for_test(Arc::clone(&engine), BTreeMap::new())
+            .with_chat(runner(&old_provider));
+
+        let SendOutcome::Started { session_id, events } = supervisor
+            .send(None, "first", Source::User, Vec::new(), true)
+            .expect("send the turn")
+        else {
+            panic!("a new session starts its turn");
+        };
+        let events = events.expect("an attached turn");
+
+        assert!(steer(&supervisor, &session_id, "second"));
+        // the same pin, served by a different provider after a reload
+        supervisor.publish_chat(runner(&new_provider));
+        gate.notify_one();
+
+        wait_until_stopped(&supervisor, &session_id).await;
+
+        assert_eq!(
+            old_provider.requests().len(),
+            1,
+            "the running turn kept the generation it began with"
+        );
+        assert_eq!(
+            new_provider.requests().len(),
+            1,
+            "the queued turn resolved its runner from the newer generation"
+        );
+        assert_eq!(
+            child_user_messages(dir.path(), &session_id),
+            [
+                (Role::User, "first".to_owned()),
+                (Role::Assistant, "old answer".to_owned()),
+                (Role::User, "second".to_owned()),
+                (Role::Assistant, "new".to_owned()),
+            ]
+        );
+        assert!(events.is_closed(), "the display saw the task end");
+
+        supervisor.shutdown().await;
+    }
+
+    /// A repointed pin fails the queued turn instead of riding the old runner.
+    #[tokio::test]
+    async fn a_queued_turn_fails_when_its_resolved_model_is_gone() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let old_provider = ScriptedProvider::scripted_steps(vec![Step::Gated {
+            before: vec![Ok(CompletionDelta::Text("old".to_owned()))],
+            notify: Arc::clone(&gate),
+            after: done_reply(" answer"),
+        }]);
+        let replacement = ScriptedProvider::scripted(vec![]);
+
+        let engine = engine_for_project(&dir, &root);
+        let supervisor = Supervisor::for_test(Arc::clone(&engine), BTreeMap::new())
+            .with_chat(runner(&old_provider));
+
+        let SendOutcome::Started { session_id, events } = supervisor
+            .send(None, "first", Source::User, Vec::new(), true)
+            .expect("send the turn")
+        else {
+            panic!("a new session starts its turn");
+        };
+        let events = events.expect("an attached turn");
+
+        assert!(steer(&supervisor, &session_id, "second"));
+        let mut repointed = runner(&replacement);
+        repointed.model = "other-model".to_owned();
+        supervisor.publish_chat(repointed);
+        gate.notify_one();
+
+        wait_until_stopped(&supervisor, &session_id).await;
+
+        assert_eq!(
+            old_provider.requests().len(),
+            1,
+            "the old provider served only the turn that already had it"
+        );
+        assert!(
+            replacement.requests().is_empty(),
+            "a pin that no longer resolves never falls back to another model"
+        );
+        assert_eq!(
+            child_user_messages(dir.path(), &session_id),
+            [
+                (Role::User, "first".to_owned()),
+                (Role::Assistant, "old answer".to_owned()),
+            ],
+            "the queued turn failed without appending a message or a notice"
+        );
+        // the display already took the first turn's ending and was detached
+        assert!(events.is_closed(), "the failed task closed its display");
+
+        supervisor.shutdown().await;
     }
 }

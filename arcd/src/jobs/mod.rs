@@ -5,18 +5,19 @@ mod status;
 mod tests_common;
 mod turn;
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_core::provider::role_label;
+use arc_core::runtime::View;
 use arc_core::session::{
     ContinuedJob, DispatchedJob, Engine, EngineEvent, Error as SessionError, Inbound, Reply, Runner,
 };
-use arc_proto::v1::{
-    ImageAttachment, JobInfo, Notification, ProjectInfo, SessionRole, Source, job_info,
-};
+use arc_proto::v1::{ImageAttachment, JobInfo, Notification, SessionRole, Source, job_info};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -28,12 +29,14 @@ use turn::{EVENT_BUFFER, Task, run_task};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct Project {
     pub root: PathBuf,
     pub command_prefix: Vec<String>,
 }
 
+#[cfg(test)]
 impl From<PathBuf> for Project {
     fn from(root: PathBuf) -> Self {
         Self {
@@ -70,9 +73,6 @@ pub enum SendOutcome {
 #[derive(Clone)]
 pub(crate) struct Shared {
     engine: Arc<Engine>,
-    // every configured choice per role; the engine's recorded selection picks
-    menus: BTreeMap<SessionRole, Vec<(String, Runner)>>,
-    projects: BTreeMap<String, Project>,
     identity: Option<String>,
     live: Arc<LiveMap>,
     statuses: Arc<JobStatuses>,
@@ -83,16 +83,13 @@ pub(crate) struct Shared {
 
 pub struct Supervisor {
     shared: Shared,
-    project_list: Vec<ProjectInfo>,
 }
 
 impl Supervisor {
-    pub fn new(engine: Arc<Engine>, menus: BTreeMap<SessionRole, Vec<(String, Runner)>>) -> Self {
+    pub fn new(engine: Arc<Engine>) -> Self {
         Self {
             shared: Shared {
                 engine,
-                menus,
-                projects: BTreeMap::new(),
                 identity: None,
                 live: Arc::new(Mutex::new(HashMap::new())),
                 statuses: Arc::new(JobStatuses::new()),
@@ -100,14 +97,7 @@ impl Supervisor {
                 handles: Arc::new(Mutex::new(Vec::new())),
                 autonomy: Arc::new(Autonomy::new()),
             },
-            project_list: Vec::new(),
         }
-    }
-
-    #[must_use]
-    pub fn with_projects(mut self, projects: BTreeMap<String, Project>) -> Self {
-        self.shared.projects = projects;
-        self
     }
 
     #[must_use]
@@ -116,34 +106,71 @@ impl Supervisor {
         self
     }
 
+    /// Test fixtures only: a project is a name, a root, and a command prefix.
     #[cfg(test)]
-    pub fn with_chat(mut self, runner: Runner) -> Self {
-        self.shared
-            .menus
-            .insert(SessionRole::Chat, vec![(runner.model.clone(), runner)]);
+    pub fn with_projects(self, projects: BTreeMap<String, Project>) -> Self {
+        let mut view = (*self.shared.engine.runtime()).clone();
+        for (name, project) in projects {
+            let spec = view.projects.entry(name).or_default();
+            spec.grants = vec![arc_core::tool::workspace::Grant::new(
+                project.root,
+                arc_core::tool::workspace::Mode::ReadWrite,
+            )];
+            spec.command_prefix = project.command_prefix;
+        }
+        self.publish(view);
         self
     }
 
     #[cfg(test)]
+    pub fn with_chat(self, runner: Runner) -> Self {
+        let view = Self::chat_view(&self.shared, runner);
+        self.publish(view);
+        self
+    }
+
+    /// Replaces the chat menu the way a reload does: publish, never re-baseline.
+    #[cfg(test)]
+    pub fn publish_chat(&self, runner: Runner) {
+        let view = Self::chat_view(&self.shared, runner);
+        self.shared.engine.publish(view);
+    }
+
+    #[cfg(test)]
+    fn chat_view(shared: &Shared, runner: Runner) -> View {
+        let mut view = (*shared.engine.runtime()).clone();
+        let mut menus = view.menus.clone();
+        menus.insert(SessionRole::Chat, vec![(runner.model.clone(), runner)]);
+        view.set_menus(menus);
+        view
+    }
+
+    /// Fixtures build the view after their sessions exist; rebaseline those.
+    #[cfg(test)]
+    fn publish(&self, view: View) {
+        let engine = &self.shared.engine;
+        engine.publish(view);
+        engine
+            .seed_boundaries()
+            .expect("baseline the fixture's sessions");
+    }
+
+    #[cfg(test)]
     pub fn for_test(engine: Arc<Engine>, runners: BTreeMap<SessionRole, Runner>) -> Self {
-        Self::new(
-            engine,
-            runners
-                .into_iter()
-                .map(|(role, runner)| (role, vec![(runner.model.clone(), runner)]))
-                .collect(),
-        )
+        let supervisor = Self::new(engine);
+        let mut view = (*supervisor.shared.engine.runtime()).clone();
+        let mut menus = view.menus.clone();
+        for (role, runner) in runners {
+            menus.insert(role, vec![(runner.model.clone(), runner)]);
+        }
+        view.set_menus(menus);
+        supervisor.publish(view);
+        supervisor
     }
 
     #[must_use]
     pub fn with_identity(mut self, identity: Option<String>) -> Self {
         self.shared.identity = identity;
-        self
-    }
-
-    #[must_use]
-    pub fn with_project_list(mut self, projects: Vec<ProjectInfo>) -> Self {
-        self.project_list = projects;
         self
     }
 
@@ -205,16 +232,16 @@ impl Supervisor {
     }
 
     pub(crate) fn turn_runner(&self, session_id: &str) -> Result<Runner, SessionError> {
-        turn_runner(&self.shared, session_id)
+        turn_runner(&self.shared, &self.shared.engine.runtime(), session_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn role_runner(&self, role: SessionRole) -> Option<Runner> {
-        selected_runner(&self.shared, role)
-            .or_else(|| selected_runner(&self.shared, SessionRole::Chat))
+        role_runner(&self.shared, &self.shared.engine.runtime(), role)
     }
 
-    pub(crate) fn project_list(&self) -> &[ProjectInfo] {
-        &self.project_list
+    pub(crate) fn role_runner_in(&self, view: &View, role: SessionRole) -> Option<Runner> {
+        role_runner(&self.shared, view, role)
     }
 
     pub(crate) fn status_runner(
@@ -223,18 +250,7 @@ impl Supervisor {
         provider: &str,
         model: &str,
     ) -> Option<Runner> {
-        let mut matches = self
-            .shared
-            .menus
-            .get(&role)?
-            .iter()
-            .map(|(_, runner)| runner)
-            .filter(|runner| runner.provider.name() == provider && runner.model == model);
-        let runner = matches.next()?;
-        if matches.any(|other| !Arc::ptr_eq(&runner.provider, &other.provider)) {
-            return None;
-        }
-        Some(runner.clone())
+        status_runner(&self.shared.engine.runtime(), role, provider, model)
     }
 
     pub fn repair_restart_handbacks(&self) {
@@ -292,9 +308,10 @@ fn send_into(
         return Err(SessionError::EmptyMessage);
     }
     arc_core::attachment::validate(&mut attachments)?;
+    let view = shared.engine.runtime();
     let runner = match session_id {
-        Some(session_id) => turn_runner(shared, session_id)?,
-        None => chat_runner(shared)?,
+        Some(session_id) => turn_runner(shared, &view, session_id)?,
+        None => chat_runner(shared, &view)?,
     };
     if !attachments.is_empty() && !runner.provider.supports_images() {
         return Err(SessionError::AttachmentsUnsupported {
@@ -318,7 +335,9 @@ fn send_into(
 
     let session_id = match session_id {
         Some(session_id) => session_id.to_owned(),
-        None => shared.engine.create_session(&runner)?,
+        None => shared
+            .engine
+            .create_session_with_directory_in(&view, &runner, "", "")?,
     };
     if !autonomy_allows(shared, &session_id, content, source) {
         return Ok(SendOutcome::Queued { session_id });
@@ -345,7 +364,7 @@ fn send_into(
         attached: events,
         spent_tokens: 0,
     };
-    spawn_task(shared, &mut live, runner, task);
+    spawn_task(shared, &mut live, view, runner, task);
     Ok(SendOutcome::Started {
         session_id,
         events: receiver,
@@ -409,33 +428,65 @@ fn autonomy_allows(shared: &Shared, session_id: &str, content: &str, source: Sou
     false
 }
 
-fn selected_runner(shared: &Shared, role: SessionRole) -> Option<Runner> {
-    let menu = shared.menus.get(&role)?;
-    let picked = shared.engine.selected_choice(role).ok().flatten();
+fn selected_runner(shared: &Shared, view: &View, role: SessionRole) -> Option<Runner> {
+    let menu = view.menus.get(&role)?;
+    let picked = shared.engine.selected_choice_in(view, role).ok().flatten();
     picked
         .and_then(|name| menu.iter().find(|(choice, _)| *choice == name))
         .or_else(|| menu.first())
         .map(|(_, runner)| runner.clone())
 }
 
-fn chat_runner(shared: &Shared) -> Result<Runner, SessionError> {
-    selected_runner(shared, SessionRole::Chat).ok_or_else(|| SessionError::NoRunner {
+fn role_runner(shared: &Shared, view: &View, role: SessionRole) -> Option<Runner> {
+    selected_runner(shared, view, role).or_else(|| selected_runner(shared, view, SessionRole::Chat))
+}
+
+fn status_runner(view: &View, role: SessionRole, provider: &str, model: &str) -> Option<Runner> {
+    let mut matches = view
+        .menus
+        .get(&role)?
+        .iter()
+        .map(|(_, runner)| runner)
+        .filter(|runner| runner.provider.name() == provider && runner.model == model);
+    let runner = matches.next()?;
+    if matches.any(|other| !Arc::ptr_eq(&runner.provider, &other.provider)) {
+        return None;
+    }
+    Some(runner.clone())
+}
+
+fn chat_runner(shared: &Shared, view: &View) -> Result<Runner, SessionError> {
+    selected_runner(shared, view, SessionRole::Chat).ok_or_else(|| SessionError::NoRunner {
         role: role_label(SessionRole::Chat).to_owned(),
     })
 }
 
-fn turn_runner(shared: &Shared, session_id: &str) -> Result<Runner, SessionError> {
+fn turn_runner(shared: &Shared, view: &View, session_id: &str) -> Result<Runner, SessionError> {
+    runner_for(shared, view, session_id, shared.identity.as_deref())
+}
+
+/// A dispatched job starts without a personality preamble: no user is present.
+fn job_runner(shared: &Shared, view: &View, session_id: &str) -> Result<Runner, SessionError> {
+    runner_for(shared, view, session_id, None)
+}
+
+pub(super) fn runner_for(
+    shared: &Shared,
+    view: &View,
+    session_id: &str,
+    identity: Option<&str>,
+) -> Result<Runner, SessionError> {
     let Some(role) = shared.engine.session_role(session_id)? else {
-        return chat_runner(shared);
+        return chat_runner(shared, view);
     };
     if role == SessionRole::Unspecified {
-        return chat_runner(shared);
+        return chat_runner(shared, view);
     }
     let choice = shared.engine.session_choice(session_id)?;
-    let identity = shared.engine.session_identity(session_id)?;
-    let menu = shared.menus.get(&role).or_else(|| {
+    let pinned = shared.engine.session_identity(session_id)?;
+    let menu = view.menus.get(&role).or_else(|| {
         (choice.is_none())
-            .then(|| shared.menus.get(&SessionRole::Chat))
+            .then(|| view.menus.get(&SessionRole::Chat))
             .flatten()
     });
     let candidates = || menu.into_iter().flat_map(|menu| menu.iter());
@@ -443,7 +494,7 @@ fn turn_runner(shared: &Shared, session_id: &str) -> Result<Runner, SessionError
         candidates()
             .find(|(name, runner)| {
                 name == &choice
-                    && identity.as_ref().is_none_or(|(provider, model)| {
+                    && pinned.as_ref().is_none_or(|(provider, model)| {
                         provider.is_empty()
                             || (runner.provider.name(), runner.model.as_str())
                                 == (provider.as_str(), model.as_str())
@@ -454,13 +505,11 @@ fn turn_runner(shared: &Shared, session_id: &str) -> Result<Runner, SessionError
                 session_id: session_id.to_owned(),
                 choice,
             })?
-    } else if let Some((provider, model)) = identity {
+    } else if let Some((provider, model)) = pinned {
         if provider.is_empty() && model.is_empty() {
-            selected_runner(shared, role)
-                .or_else(|| selected_runner(shared, SessionRole::Chat))
-                .ok_or_else(|| SessionError::NoRunner {
-                    role: role_label(role).to_owned(),
-                })?
+            role_runner(shared, view, role).ok_or_else(|| SessionError::NoRunner {
+                role: role_label(role).to_owned(),
+            })?
         } else {
             let mut matches = candidates()
                 .filter(|(_, runner)| runner.provider.name() == provider && runner.model == model);
@@ -483,22 +532,39 @@ fn turn_runner(shared: &Shared, session_id: &str) -> Result<Runner, SessionError
         });
     };
     if let Some(project) = shared.engine.session_project(session_id)? {
-        if let Some(configured) = shared.projects.get(&project) {
-            let description = shared.engine.project_description(&project).unwrap_or("");
+        if let Some(root) = bound_root(shared, view, session_id, &project) {
+            let description = view
+                .projects
+                .get(&project)
+                .map_or("", |spec| spec.description.as_str());
             runner.system = Some(prompt::project_context(
                 &project,
                 description,
-                &configured.root,
-                shared.identity.as_deref(),
+                &root,
+                identity,
             ));
         }
     } else if let Some(directory) = shared.engine.session_working_directory(session_id)? {
         runner.system = Some(prompt::directory_context(
             std::path::Path::new(&directory),
-            shared.identity.as_deref(),
+            identity,
         ));
     }
     Ok(runner)
+}
+
+/// An existing session keeps the directory it recorded, not the project's new root.
+fn bound_root(shared: &Shared, view: &View, session_id: &str, project: &str) -> Option<PathBuf> {
+    let recorded = shared
+        .engine
+        .session_working_directory(session_id)
+        .ok()
+        .flatten()
+        .filter(|directory| !directory.is_empty());
+    recorded.map_or_else(
+        || view.root(project).map(std::path::Path::to_path_buf),
+        |directory| Some(PathBuf::from(directory)),
+    )
 }
 
 fn spawn_dispatched(shared: &Shared, jobs: Vec<DispatchedJob>) {
@@ -531,24 +597,14 @@ fn cancel_live(live: &LiveMap, session_id: &str) -> bool {
 }
 
 fn spawn_job(shared: &Shared, job: DispatchedJob, initial_spent_tokens: u64) -> bool {
-    let mut runner = match turn_runner(shared, &job.session_id) {
+    let view = shared.engine.runtime();
+    let runner = match job_runner(shared, &view, &job.session_id) {
         Ok(runner) => runner,
         Err(error) => {
             warn!(session_id = %job.session_id, %error, "job cannot use its recorded model");
             return false;
         }
     };
-    if let Some(project) = shared.projects.get(&job.project) {
-        runner.system = Some(prompt::project_context(
-            &job.project,
-            shared
-                .engine
-                .project_description(&job.project)
-                .unwrap_or(""),
-            &project.root,
-            None,
-        ));
-    }
     let mut live = shared.live.lock().expect("live");
     if live.contains_key(&job.session_id) {
         warn!(
@@ -567,13 +623,14 @@ fn spawn_job(shared: &Shared, job: DispatchedJob, initial_spent_tokens: u64) -> 
         attached: None,
         spent_tokens: initial_spent_tokens,
     };
-    spawn_task(shared, &mut live, runner, task);
+    spawn_task(shared, &mut live, view, runner, task);
     true
 }
 
 fn spawn_task(
     shared: &Shared,
     live: &mut HashMap<String, LiveSession>,
+    view: Arc<View>,
     runner: Runner,
     task: Task,
 ) {
@@ -589,7 +646,15 @@ fn spawn_task(
         },
     );
     notify_session_activity(shared, &task.job.session_id, true);
-    let handle = spawn_watched(shared.clone(), runner, task, inbox_rx, cancel_rx, drop_rx);
+    let handle = spawn_watched(
+        shared.clone(),
+        view,
+        runner,
+        task,
+        inbox_rx,
+        cancel_rx,
+        drop_rx,
+    );
     let mut handles = shared.handles.lock().expect("handles");
     // reap finished wrappers so a long-lived daemon's history stays bounded
     handles.retain(|held| !held.is_finished());
@@ -598,6 +663,7 @@ fn spawn_task(
 
 fn spawn_watched(
     shared: Shared,
+    view: Arc<View>,
     runner: Runner,
     task: Task,
     inbox_rx: mpsc::UnboundedReceiver<Inbound>,
@@ -610,6 +676,7 @@ fn spawn_watched(
     tokio::spawn(async move {
         let inner = tokio::spawn(run_task(
             shared.clone(),
+            view,
             runner,
             task,
             inbox_rx,
@@ -733,30 +800,19 @@ mod tests {
             ("first".to_owned(), first.clone()),
             ("second".to_owned(), second),
         ];
-        let choices = menu
-            .iter()
-            .map(|(name, runner)| arc_core::session::ModelChoice {
-                name: name.clone(),
-                provider: runner.provider.name().to_owned(),
-                model: runner.model.clone(),
-                thinking: runner.thinking,
-                editing: arc_core::tool::Editing::Replacement,
-            })
-            .collect();
-        let engine = Arc::new(
-            Engine::new(
-                Store::new(
-                    Log::open(dir.path()).expect("log"),
-                    Projection::in_memory().expect("projection"),
-                ),
-                Registry::new(512),
-            )
-            .with_role_choices(BTreeMap::from([(SessionRole::Chat, choices)])),
-        );
-        let supervisor = Supervisor::new(
-            Arc::clone(&engine),
-            BTreeMap::from([(SessionRole::Chat, menu)]),
-        );
+        let view = View {
+            registry: Arc::new(Registry::new(512)),
+            ..View::default()
+        }
+        .with_menus(BTreeMap::from([(SessionRole::Chat, menu)]));
+        let engine = Arc::new(Engine::with_view(
+            Store::new(
+                Log::open(dir.path()).expect("log"),
+                Projection::in_memory().expect("projection"),
+            ),
+            view,
+        ));
+        let supervisor = Supervisor::new(Arc::clone(&engine));
         let first_id = engine.create_session(&first).expect("first session");
         engine
             .select_model(SessionRole::Chat, "second")
@@ -806,32 +862,32 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let provider = ScriptedProvider::scripted(vec![]);
         let first = runner(&provider);
-        let engine = Arc::new(
-            Engine::new(
-                Store::new(
-                    Log::open(dir.path()).expect("log"),
-                    Projection::in_memory().expect("projection"),
-                ),
-                Registry::new(512),
-            )
-            .with_role_choices(BTreeMap::from([(
-                SessionRole::Chat,
-                vec![arc_core::session::ModelChoice {
-                    name: "old".to_owned(),
-                    provider: first.provider.name().to_owned(),
-                    model: first.model.clone(),
-                    thinking: first.thinking,
-                    editing: arc_core::tool::Editing::Replacement,
-                }],
-            )])),
-        );
+        let view = View {
+            registry: Arc::new(Registry::new(512)),
+            ..View::default()
+        }
+        .with_menus(BTreeMap::from([(
+            SessionRole::Chat,
+            vec![("old".to_owned(), first.clone())],
+        )]));
+        let engine = Arc::new(Engine::with_view(
+            Store::new(
+                Log::open(dir.path()).expect("log"),
+                Projection::in_memory().expect("projection"),
+            ),
+            view,
+        ));
         let session_id = engine
             .create_session_with_choice(&first, "old")
             .expect("session");
-        let supervisor = Supervisor::new(
-            Arc::clone(&engine),
-            BTreeMap::from([(SessionRole::Chat, vec![("new".to_owned(), first)])]),
-        );
+        // the reload that drops the recorded preset
+        let mut view = (*engine.runtime()).clone();
+        view.set_menus(BTreeMap::from([(
+            SessionRole::Chat,
+            vec![("new".to_owned(), first)],
+        )]));
+        engine.publish(view);
+        let supervisor = Supervisor::new(Arc::clone(&engine));
         assert!(
             matches!(
                 supervisor.turn_runner(&session_id),
@@ -858,13 +914,13 @@ mod tests {
         let engine = Arc::new(session);
         let mut high = first.clone();
         high.thinking = Thinking::High;
-        let supervisor = Supervisor::new(
-            Arc::clone(&engine),
-            BTreeMap::from([(
-                SessionRole::Chat,
-                vec![("default".to_owned(), first), ("high".to_owned(), high)],
-            )]),
-        );
+        let mut view = (*engine.runtime()).clone();
+        view.set_menus(BTreeMap::from([(
+            SessionRole::Chat,
+            vec![("default".to_owned(), first), ("high".to_owned(), high)],
+        )]));
+        engine.publish(view);
+        let supervisor = Supervisor::new(Arc::clone(&engine));
         assert!(matches!(
             supervisor.turn_runner(&id),
             Err(SessionError::AmbiguousChoice { .. })

@@ -17,6 +17,7 @@ mod jobs;
 mod llama;
 mod login;
 mod rebuild;
+mod reload;
 mod roles;
 mod server;
 mod telemetry;
@@ -62,7 +63,15 @@ async fn dispatch(cli: Cli) -> Result<()> {
     telemetry::init(dirs.traces())?;
 
     match cli.command {
-        Command::Run => daemon::run(config, dirs).await,
+        Command::Run => {
+            let launch = daemon::Launch {
+                config,
+                path: cli.config.clone(),
+                identity: None,
+                sidecar_endpoint: None,
+            };
+            daemon::run(launch, dirs).await
+        }
         Command::Rebuild => rebuild::run(&dirs),
         Command::Login => login::codex(&config, &dirs).await,
     }

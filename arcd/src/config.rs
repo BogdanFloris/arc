@@ -2,9 +2,46 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result};
 use arc_core::provider::Thinking;
 use serde::{Deserialize, Serialize};
+
+/// A configuration rule that failed. `keys` is safe to log; the message is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invalid {
+    keys: Vec<String>,
+    message: String,
+}
+
+impl Invalid {
+    fn at(key: impl Into<String>, message: impl std::fmt::Display) -> Self {
+        Self {
+            keys: vec![key.into()],
+            message: message.to_string(),
+        }
+    }
+
+    /// Dotted config key paths; unlike the message they never carry a value.
+    pub fn keys(&self) -> &[String] {
+        &self.keys
+    }
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+macro_rules! require {
+    ($condition:expr, $key:expr, $($message:tt)*) => {
+        if !$condition {
+            return Err(Invalid::at($key, format!($($message)*)));
+        }
+    };
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
@@ -100,9 +137,14 @@ impl RolesConfig {
 }
 
 impl RoleConfig {
-    fn validate(&self, name: &str, models: &BTreeMap<String, RoleConfig>) -> Result<()> {
+    fn validate(
+        &self,
+        name: &str,
+        key: &str,
+        models: &BTreeMap<String, RoleConfig>,
+    ) -> Result<(), Invalid> {
         if !self.choices.is_empty() {
-            ensure!(
+            require!(
                 self.provider.is_none()
                     && self.model.is_none()
                     && self.endpoint.is_none()
@@ -110,50 +152,62 @@ impl RoleConfig {
                     && self.context_window.is_none()
                     && self.thinking == Thinking::Default
                     && self.editing.is_none(),
+                key,
                 "role `{name}` lists choices, so it declares nothing else inline; the presets carry it"
             );
             for choice in &self.choices {
-                ensure!(
+                require!(
                     models.contains_key(choice),
+                    key,
                     "role `{name}` chooses `{choice}`, which is not a `[models.{choice}]` preset"
                 );
-                ensure!(
+                require!(
                     self.choices.iter().filter(|it| *it == choice).count() == 1,
+                    key,
                     "role `{name}` lists `{choice}` twice"
                 );
             }
             return Ok(());
         }
         let Some(provider) = self.provider else {
-            bail!("role `{name}` needs a provider, or a list of choices");
+            return Err(Invalid::at(
+                key,
+                format!("role `{name}` needs a provider, or a list of choices"),
+            ));
         };
         match provider {
             RoleProvider::Local => {
-                ensure!(
+                require!(
                     self.endpoint.is_none(),
+                    key,
                     "role `{name}` runs on the sidecar, which owns its own endpoint"
                 );
-                ensure!(
+                require!(
                     self.key.is_none(),
+                    key,
                     "role `{name}` runs on the sidecar, which takes no key"
                 );
             }
-            RoleProvider::OpenAiCompat => ensure!(
+            RoleProvider::OpenAiCompat => require!(
                 self.endpoint.is_some(),
+                key,
                 "role `{name}` needs an endpoint: openai_compat has no default"
             ),
-            RoleProvider::Gemini => ensure!(
+            RoleProvider::Gemini => require!(
                 self.key.is_some(),
+                key,
                 "role `{name}` needs a key: gemini has no unauthenticated endpoint"
             ),
-            RoleProvider::Codex => ensure!(
+            RoleProvider::Codex => require!(
                 self.key.is_some(),
+                key,
                 "role `{name}` needs a key naming the credential file `arcd login codex` writes"
             ),
         }
         if !matches!(provider, RoleProvider::Local) {
-            ensure!(
+            require!(
                 self.model.as_ref().is_some_and(|model| !model.is_empty()),
+                key,
                 "role `{name}` needs a model: only the sidecar can name its own"
             );
         }
@@ -161,16 +215,22 @@ impl RoleConfig {
             (_, Thinking::Default)
             | (RoleProvider::Gemini | RoleProvider::OpenAiCompat | RoleProvider::Codex, _)
             | (RoleProvider::Local, Thinking::Minimal) => {}
-            (RoleProvider::Local, level) => bail!(
-                "role `{name}`: the sidecar reads `/no_think` out of the prompt and has no `{}` level; \
-                 use `minimal` or leave it unset",
-                level.label()
-            ),
+            (RoleProvider::Local, level) => {
+                return Err(Invalid::at(
+                    key,
+                    format!(
+                        "role `{name}`: the sidecar reads `/no_think` out of the prompt and has no `{}` level; \
+                         use `minimal` or leave it unset",
+                        level.label()
+                    ),
+                ));
+            }
         }
         if let Some(endpoint) = &self.endpoint {
             let trimmed = endpoint.trim_end_matches('/');
-            ensure!(
+            require!(
                 !trimmed.ends_with("/v1"),
+                key,
                 "role `{name}`: endpoint {endpoint} must not end in `/v1` — arcd appends the version and the path, \
                  so a published base URL of `https://host/x/v1` is configured as `https://host/x`"
             );
@@ -180,9 +240,10 @@ impl RoleConfig {
 }
 
 impl ProjectConfig {
-    fn validate(&self, name: &str) -> Result<()> {
-        ensure!(
+    fn validate(&self, name: &str) -> Result<(), Invalid> {
+        require!(
             self.root.is_absolute(),
+            format!("projects.{name}"),
             "project `{name}`: root {} must be an absolute path, and `~` is not expanded",
             self.root.display()
         );
@@ -221,9 +282,10 @@ impl Default for CompactionConfig {
 }
 
 impl CompactionConfig {
-    fn validate(self) -> Result<()> {
-        ensure!(
+    fn validate(self) -> Result<(), Invalid> {
+        require!(
             self.fraction > 0.0 && self.fraction <= 1.0,
+            "compaction.fraction",
             "compaction fraction {} must be in (0, 1]",
             self.fraction
         );
@@ -293,6 +355,21 @@ impl Config {
         })
     }
 
+    /// Settings the process fixes at startup; a reload never applies them.
+    pub fn restart_only_changes(&self, applied: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.data_dir != applied.data_dir {
+            changed.push("data_dir");
+        }
+        if self.bind != applied.bind {
+            changed.push("bind");
+        }
+        if self.llama != applied.llama {
+            changed.push("llama");
+        }
+        changed
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -309,12 +386,23 @@ impl Config {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Validation alone, so a reload can name keys without building clients.
+    /// Validation alone, so a reload can name keys without building clients.
+    pub fn validate_for_reload(&self) -> Result<(), Invalid> {
+        self.validate()
+    }
+
+    fn validate(&self) -> Result<(), Invalid> {
         self.compaction.validate()?;
         for origin in &self.allowed_origins {
-            let parsed = url::Url::parse(origin)
-                .with_context(|| format!("invalid allowed origin `{origin}`"))?;
-            ensure!(
+            let parsed = url::Url::parse(origin);
+            let Ok(parsed) = parsed else {
+                return Err(Invalid::at(
+                    "allowed_origins",
+                    format!("allowed origin `{origin}` is not a URL"),
+                ));
+            };
+            require!(
                 matches!(parsed.scheme(), "http" | "https")
                     && parsed.host().is_some()
                     && parsed.username().is_empty()
@@ -323,18 +411,24 @@ impl Config {
                     && parsed.query().is_none()
                     && parsed.fragment().is_none()
                     && parsed.origin().ascii_serialization() == *origin,
+                "allowed_origins",
                 "allowed origin `{origin}` must be an exact http(s) scheme/host/port origin"
             );
         }
         for (name, preset) in &self.models {
-            ensure!(
+            require!(
                 preset.choices.is_empty(),
+                format!("models.{name}"),
                 "preset `models.{name}` cannot itself list choices"
             );
-            preset.validate(&format!("models.{name}"), &BTreeMap::new())?;
+            preset.validate(
+                &format!("models.{name}"),
+                &format!("models.{name}"),
+                &BTreeMap::new(),
+            )?;
         }
         for (name, role) in self.roles.configured() {
-            role.validate(name, &self.models)?;
+            role.validate(name, &format!("roles.{name}"), &self.models)?;
         }
         for (name, project) in &self.projects {
             project.validate(name)?;
