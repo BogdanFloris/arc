@@ -7,7 +7,7 @@ use arc_proto::v1::SessionRole;
 use crate::session::{ModelChoice, ProjectSpec, Runner};
 use crate::tool::Registry;
 
-/// One prepared configuration generation, read instead of a startup copy.
+/// One prepared configuration generation; nothing here is durable.
 #[derive(Clone, Default)]
 pub struct View {
     pub registry: Arc<Registry>,
@@ -28,7 +28,7 @@ pub struct Consolidation {
 }
 
 impl View {
-    /// The only place role menus become choices and compaction runners.
+    /// Menus become choices and compaction runners here only.
     #[must_use]
     pub fn with_menus(mut self, menus: BTreeMap<SessionRole, Vec<(String, Runner)>>) -> Self {
         self.set_menus(menus);
@@ -111,7 +111,7 @@ impl Handle {
         Arc::clone(&self.0.view.read().expect("runtime view lock poisoned"))
     }
 
-    /// Swaps in a complete generation; readers holding the old one keep it.
+    /// Swaps in a complete generation; old readers keep theirs.
     pub fn publish(&self, view: View) -> Arc<View> {
         let view = Arc::new(view);
         *self.0.view.write().expect("runtime view lock poisoned") = Arc::clone(&view);
@@ -138,7 +138,7 @@ impl std::fmt::Debug for Handle {
     }
 }
 
-/// What a session's next turn could do at its last model call. Not durable.
+/// What the next turn could do; not durable.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Boundary {
     projects: BTreeMap<String, ProjectBoundary>,
@@ -168,7 +168,6 @@ struct ChoiceBoundary {
 }
 
 impl Boundary {
-    /// Each role's effective pick, as the engine resolves it.
     pub fn of(view: &View, defaults: &BTreeMap<SessionRole, String>) -> Self {
         Self {
             projects: view
@@ -213,7 +212,7 @@ impl Boundary {
         }
     }
 
-    /// The net change since this boundary, worded for the session it affects.
+    /// The net change since this boundary, for one session.
     pub fn notice(
         &self,
         now: &Boundary,

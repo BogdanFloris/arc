@@ -106,7 +106,7 @@ impl Supervisor {
         self
     }
 
-    /// Test fixtures only: a project is a name, a root, and a command prefix.
+    /// Test fixture: a project is a name, root, and prefix.
     #[cfg(test)]
     pub fn with_projects(self, projects: BTreeMap<String, Project>) -> Self {
         let mut view = (*self.shared.engine.runtime()).clone();
@@ -129,7 +129,7 @@ impl Supervisor {
         self
     }
 
-    /// Replaces the chat menu the way a reload does: publish, never re-baseline.
+    /// Publishes like a reload, without re-baselining.
     #[cfg(test)]
     pub fn publish_chat(&self, runner: Runner) {
         let view = Self::chat_view(&self.shared, runner);
@@ -145,7 +145,7 @@ impl Supervisor {
         view
     }
 
-    /// Fixtures build the view after their sessions exist; rebaseline those.
+    /// Fixture sessions exist before the view; rebaseline them.
     #[cfg(test)]
     fn publish(&self, view: View) {
         let engine = &self.shared.engine;
@@ -465,7 +465,7 @@ fn turn_runner(shared: &Shared, view: &View, session_id: &str) -> Result<Runner,
     runner_for(shared, view, session_id, shared.identity.as_deref())
 }
 
-/// A dispatched job starts without a personality preamble: no user is present.
+/// Dispatched jobs get no preamble; no user is present.
 fn job_runner(shared: &Shared, view: &View, session_id: &str) -> Result<Runner, SessionError> {
     runner_for(shared, view, session_id, None)
 }
@@ -533,7 +533,7 @@ pub(super) fn runner_for(
     };
     if let Some(project) = shared.engine.session_project(session_id)? {
         if let Some(root) = bound_root(shared, view, session_id, &project) {
-            // a project the config dropped keeps its directory, not its context
+            // a dropped project keeps its directory, not its context
             runner.system = Some(match view.projects.get(&project) {
                 Some(spec) => prompt::project_context(&project, &spec.description, &root, identity),
                 None => prompt::directory_context(&root, identity),
@@ -548,7 +548,7 @@ pub(super) fn runner_for(
     Ok(runner)
 }
 
-/// An existing session keeps the directory it recorded, not the project's new root.
+/// An existing session keeps its recorded directory.
 fn bound_root(shared: &Shared, view: &View, session_id: &str, project: &str) -> Option<PathBuf> {
     let recorded = shared
         .engine

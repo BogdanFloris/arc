@@ -25,16 +25,14 @@ pub struct Roles {
     archivist: Vec<(String, Runner)>,
 }
 
-/// Whether a choice beyond the first may be missing from the menu.
+/// Whether a missing choice may drop off the menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MissingChoice {
-    /// Startup keeps serving the choices it can build.
     Tolerate,
-    /// A reload rejects the candidate when any configured choice fails.
     Reject,
 }
 
-/// Roles and presets that could not be prepared. `keys` holds config names.
+/// Roles and presets that could not be prepared.
 #[derive(Debug)]
 pub struct Unavailable {
     keys: Vec<String>,
@@ -42,7 +40,7 @@ pub struct Unavailable {
 }
 
 impl Unavailable {
-    /// Dotted config keys of the roles and presets that failed; no values.
+    /// Dotted config keys; no values.
     pub fn keys(&self) -> &[String] {
         &self.keys
     }

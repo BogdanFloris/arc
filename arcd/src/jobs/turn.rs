@@ -178,7 +178,7 @@ pub(super) async fn run_task(
                 notify_job_changed(shared.notifier.as_ref(), &shared.engine, info);
             }
         }
-        // a queued turn begins from one snapshot: the view and its runner together
+        // a queued turn resolves its view and runner together
         let fresh = shared.engine.runtime();
         let identity = if next.source == Source::User || !dispatched {
             shared.identity.as_deref()
@@ -1100,8 +1100,6 @@ mod tests {
             "a pending tool call is activity, not silence"
         );
     }
-    /// A turn holds the generation it started with; the next queued turn
-    /// resolves its view and runner together from the newer one.
     #[tokio::test]
     async fn a_queued_turn_uses_the_view_and_runner_it_resolves_together() {
         let dir = TempDir::new().expect("temp dir");
@@ -1160,7 +1158,6 @@ mod tests {
         supervisor.shutdown().await;
     }
 
-    /// A repointed pin fails the queued turn instead of riding the old runner.
     #[tokio::test]
     async fn a_queued_turn_fails_when_its_resolved_model_is_gone() {
         let dir = TempDir::new().expect("temp dir");

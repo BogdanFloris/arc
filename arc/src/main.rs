@@ -210,7 +210,7 @@ fn agent_state(status: Status) -> AgentState {
     }
 }
 
-// recovery reloads the lists a restart could have changed under an open view
+// the lists a restart could have changed under an open view
 fn recovery_commands() -> [Command; 2] {
     [Command::ListJobs, Command::ListModels]
 }

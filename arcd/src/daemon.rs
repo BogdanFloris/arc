@@ -29,7 +29,7 @@ use crate::llama::Sidecar;
 use crate::reload::{self, Inputs};
 use crate::server;
 
-/// What the process learns once at startup and cannot reload.
+/// What startup learns once; a reload never changes it.
 pub struct Launch {
     pub config: Config,
     pub path: PathBuf,
@@ -229,7 +229,6 @@ impl Daemon {
 
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The role's effective runner in one published generation.
 fn archivist(engine: &Engine, view: &View) -> Option<Runner> {
     let menu = view.menus.get(&SessionRole::Archivist)?;
     let picked = engine
@@ -489,7 +488,6 @@ mod tests {
     use crate::config::ProjectConfig;
     use crate::dirs::DataDirs;
 
-    /// The archivist menu a standalone pass picks its runner from.
     fn with_archivist(engine: &Engine, provider: &Arc<arc_core::testkit::ScriptedProvider>) {
         let mut view = (*engine.runtime()).clone();
         let mut menus = view.menus.clone();

@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use arc_core::provider::Thinking;
 use serde::{Deserialize, Serialize};
 
-/// A configuration rule that failed. `keys` is safe to log; the message is not.
+/// A failed rule; only `keys` is safe to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invalid {
     keys: Vec<String>,
@@ -21,7 +21,7 @@ impl Invalid {
         }
     }
 
-    /// Dotted config key paths; unlike the message they never carry a value.
+    /// Dotted key paths; never a value.
     pub fn keys(&self) -> &[String] {
         &self.keys
     }
@@ -386,8 +386,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Validation alone, so a reload can name keys without building clients.
-    /// Validation alone, so a reload can name keys without building clients.
+    /// Validation only, so a reload can name keys without clients.
     pub fn validate_for_reload(&self) -> Result<(), Invalid> {
         self.validate()
     }

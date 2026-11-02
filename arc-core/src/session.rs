@@ -102,7 +102,7 @@ pub struct ModelChoice {
 
 #[derive(Default)]
 struct Boundaries {
-    // each session's last reported boundary, process-local and not durable
+    // each session's last reported boundary; process-local, not durable
     seen: HashMap<String, Arc<Boundary>>,
 }
 
@@ -316,12 +316,11 @@ impl Engine {
         self.runtime.snapshot()
     }
 
-    /// The one published runtime generation.
     pub fn publish(&self, view: crate::runtime::View) -> Arc<crate::runtime::View> {
         self.runtime.publish(view)
     }
 
-    /// Baselines every session that existed before this process started.
+    /// Baselines sessions that existed before this process started.
     pub fn seed_boundaries(&self) -> Result<usize, Error> {
         let boundary = self.boundary_of(&self.runtime())?;
         let sessions: Vec<String> = self.sessions()?.into_iter().map(|id| id.id).collect();
@@ -1392,7 +1391,7 @@ impl Engine {
             return Ok(None);
         }
         let project = self.with_store(|store| store.projection().session_project(session_id))?;
-        // a created session keeps the directory it recorded, not a moved project root
+        // a created session keeps its recorded directory
         if let Some(directory) =
             self.with_store(|store| store.projection().session_working_directory(session_id))?
         {
@@ -2142,7 +2141,7 @@ impl Engine {
         let mut results = Vec::with_capacity(calls.len());
         let mut cancelled = false;
         for call in &calls {
-            // a stale schema may still name a namespace; the serving snapshot decides
+            // the serving snapshot decides, not a stale schema
             let serving = self.runtime();
             let namespaces =
                 (!serving.namespaces.is_empty()).then(|| Arc::new(serving.namespaces.clone()));
@@ -2451,7 +2450,7 @@ impl Engine {
         Ok(defaults)
     }
 
-    /// One SYSTEM message per published change, at the session's next model call.
+    /// One SYSTEM message per boundary, carrying the net change.
     fn append_boundary_notice(
         &self,
         view: &View,

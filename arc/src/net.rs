@@ -73,7 +73,7 @@ impl Retry {
         self.next = (self.next * 2).min(RETRY_MAX);
     }
 
-    // true when a lost connection is back, so the app must resync
+    // true when a lost connection is back
     fn recovered(&mut self) -> bool {
         let lost = self.due.take().is_some();
         self.next = RETRY_MIN;
@@ -816,7 +816,7 @@ async fn drive_turn(
                     let _ = events.send(NetEvent::AttachmentsAccepted(attachments.clone()));
                 }
             }
-            // refused before acceptance: nothing landed, so the text returns
+            // refused, so nothing landed and the text returns
             TurnEvent::Failed { code, msg } if !accepted => {
                 send_unconfirmed(
                     events,
@@ -846,8 +846,7 @@ fn failure(error: Error) -> (String, String) {
     }
 }
 
-// no acknowledgement proves nothing either way: this request's own text and
-// pictures go back to the composer, and nothing is replayed
+// an unproven send returns to the composer; nothing is replayed
 fn send_unconfirmed(
     events: &mpsc::UnboundedSender<NetEvent>,
     session_id: Option<String>,
@@ -968,7 +967,6 @@ mod tests {
         }
     }
 
-    // every browsing connection opens the same way: subscribe, then the three seeds
     async fn serve_subscription(ws: &mut WebSocketStream<tokio::net::TcpStream>) {
         assert!(
             matches!(
@@ -1742,7 +1740,6 @@ mod tests {
         );
     }
 
-    // a restart while the terminal sits idle still comes back on its own
     #[tokio::test]
     async fn an_idle_daemon_restart_reconnects_without_a_command() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

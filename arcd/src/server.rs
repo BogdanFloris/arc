@@ -105,7 +105,7 @@ async fn connection(
     notifier: broadcast::Sender<Notification>,
     mut closing: watch::Receiver<bool>,
 ) {
-    // a handshake reads the origins serving now; an open socket keeps its own
+    // a handshake reads current origins; open sockets keep theirs
     let allowed_origins = engine.runtime().allowed_origins.clone();
     let mut ws = match tokio_tungstenite::accept_hdr_async(
         stream,

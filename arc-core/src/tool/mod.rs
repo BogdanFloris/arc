@@ -17,7 +17,7 @@ pub struct TurnContext {
     pub turn_id: String,
     pub grants: Option<Arc<Grants>>,
     pub command_prefix: Vec<String>,
-    /// The serving snapshot's writable namespaces; the tool's own list is the fallback.
+    /// Serving namespaces; the tool's own list is the fallback.
     pub namespaces: Option<Arc<Vec<String>>>,
 }
 

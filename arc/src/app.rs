@@ -146,7 +146,7 @@ pub enum NetEvent {
         reason: String,
     },
     Reconnected,
-    /// A send whose outcome no acknowledgement settled; its text comes back.
+    /// A send no acknowledgement settled; its text returns.
     SendUnconfirmed {
         session_id: Option<String>,
         content: String,
@@ -466,9 +466,7 @@ pub struct App {
     pub status: Status,
     pub last_error: Option<String>,
     pub yank_note: Option<String>,
-    /// Count of turns this client is inside; `Status::Streaming` iff > 0.
-    /// `Accepted` increments, `StreamEnd`/error decrements — two sockets can
-    /// each hold one at once, and a lost connection ends all of them.
+    /// Turns this client is inside; `Status::Streaming` iff above zero.
     live_streams: u32,
     suspended_turns: HashMap<String, SuspendedTurn>,
     /// A message typed while streaming but before the session id is known
@@ -489,18 +487,13 @@ pub struct App {
     refetch_in_flight: bool,
     /// A reconnect landed mid-turn; reconcile once the stream ends.
     resync_pending: bool,
-    /// The stream's own socket dropped mid-turn; the next history rebuild
-    /// says so instead of letting the cut reply look finished.
+    /// The stream socket dropped; the rebuild reports the cut.
     interrupted: bool,
-    /// Sends this view emitted and no acknowledgement has settled yet.
     pending_sends: u32,
-    /// Whether the subscription socket is up; a lost one is visible.
     connected: bool,
-    /// The lost connection's job table; the next reply replaces it.
     stale_jobs: Option<u64>,
     job_epoch: u64,
     job_epochs: HashMap<String, u64>,
-    /// The reconnect refetch reloads the transcript under the reader.
     preserve_scroll: bool,
     previous_session: Option<String>,
     picker_filter_stash: Option<String>,
@@ -691,8 +684,7 @@ impl App {
         self.transcript.push(block.into());
     }
 
-    /// A failure arriving under a reply that still streams goes above it, so
-    /// the rest of that reply stays one block.
+    /// A fault during a streaming reply goes above it.
     fn push_fault(&mut self, mut fault: Block) {
         set_details(&mut fault, self.show_details);
         let streaming_reply = self.live_streams > 0
@@ -2862,7 +2854,6 @@ impl App {
         } else {
             event
         };
-        // a send made from a view the user has since left reports there
         let suspended_report = match &event {
             NetEvent::SendUnconfirmed {
                 session_id: Some(id),
@@ -2940,8 +2931,7 @@ impl App {
                 if self.session_id.as_deref() != Some(session_id.as_str()) {
                     return None;
                 }
-                // the answer arrived; a reply we cannot apply must not leave
-                // the composer waiting on it
+                // an unapplied reply must not leave the composer waiting
                 self.refetch_in_flight = false;
                 if self.status == Status::Streaming {
                     // the live stream owns the transcript; reconcile at its end
@@ -3319,8 +3309,7 @@ impl App {
                     );
                 }
                 let stale = self.stale_jobs.take();
-                // a restart empties the daemon's job table: the reply is the
-                // whole truth, apart from pushes that raced the fetch
+                // a restart empties the job table; raced pushes survive
                 if stale.is_some() {
                     self.ambient.retain(|job| {
                         raced(&self.job_epochs, stale, &job.session_id)
@@ -3566,8 +3555,7 @@ impl App {
         }
     }
 
-    /// Text the daemon never received goes back above a newer draft, so
-    /// neither one is lost.
+    /// Unsent text goes above a newer draft; neither is lost.
     fn restore_unsent(&mut self, content: &str, attachments: Vec<ImageAttachment>) {
         if !content.is_empty() {
             if self.input.is_empty() {
@@ -3584,8 +3572,6 @@ impl App {
         }
     }
 
-    /// Both held messages come back in the order they were written: the
-    /// second one first, so the first lands above it.
     fn restore_unsent_create(&mut self) -> bool {
         if let Some((held, held_attachments)) = self.pending_live.take() {
             self.restore_unsent(&held, held_attachments);
@@ -3624,8 +3610,7 @@ impl App {
         };
     }
 
-    // a fresh socket reloads durable history; a live stream keeps its own
-    // transcript and is reconciled once it ends
+    // a live stream keeps its transcript until it ends
     fn resync(&mut self) -> Option<Command> {
         if self.live_streams > 0 || self.pending_sends > 0 || self.status == Status::Streaming {
             self.resync_pending = true;
@@ -3905,7 +3890,7 @@ fn dedupe_sources(sources: Vec<(String, String)>) -> Vec<(String, String)> {
     out
 }
 
-// true unless the reply is a fresh fetch that predates this job's last push
+// a push newer than the fetch wins
 fn raced(epochs: &HashMap<String, u64>, stale: Option<u64>, session_id: &str) -> bool {
     match stale {
         Some(epoch) => epochs.get(session_id).is_some_and(|at| *at > epoch),

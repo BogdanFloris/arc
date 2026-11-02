@@ -27,11 +27,10 @@ pub struct Inputs {
     pub secrets: Secrets,
     pub archive: Arc<Archive>,
     pub identity: Option<String>,
-    /// The endpoint of the sidecar this process started, if it started one.
     pub sidecar_endpoint: Option<String>,
 }
 
-/// Why an attempt published nothing. `describe` is safe to log; the cause is not.
+/// Why an attempt published nothing; only `describe` is safe.
 pub enum Reject {
     Read(std::io::ErrorKind),
     Encoding,
@@ -43,7 +42,7 @@ pub enum Reject {
 }
 
 impl Reject {
-    /// A category and key names: never a value, a URL, or a parser message.
+    /// A category and key names: never a value or a parser message.
     pub fn describe(&self) -> String {
         match self {
             Self::Read(kind) => format!("reading the file failed ({kind})"),
@@ -88,13 +87,12 @@ impl std::error::Error for Reject {
     }
 }
 
-/// The view a process starts from. A choice that cannot be built drops off the
-/// menu; the daemon still starts on the choices that work.
+/// The startup view; a choice that cannot be built drops off.
 pub fn startup(config: &Config, inputs: &Inputs) -> Result<View, Reject> {
     prepare(config, inputs, None, MissingChoice::Tolerate)
 }
 
-/// The view a reload would publish. Every configured choice must prepare.
+/// The reload view; every configured choice must prepare.
 pub fn candidate(config: &Config, inputs: &Inputs, applied: &Config) -> Result<View, Reject> {
     prepare(config, inputs, Some(applied), MissingChoice::Reject)
 }
@@ -203,7 +201,6 @@ pub fn project_list(view: &View) -> ProjectList {
     }
 }
 
-/// Names a recorded selection the published menu no longer offers, once.
 pub fn warn_missing_selections(reads: &Reader, view: &View) {
     for (role, menu) in &view.choices {
         let Some(first) = menu.first() else {
@@ -223,7 +220,7 @@ pub fn warn_missing_selections(reads: &Reader, view: &View) {
     }
 }
 
-/// Follows the config file and publishes complete generations.
+/// Follows the file; only complete generations publish.
 pub async fn watch(
     inputs: Inputs,
     engine: Arc<Engine>,
@@ -270,7 +267,7 @@ pub async fn watch(
             }
         };
         if last_read.is_none() && applied_content(&bytes, &applied) {
-            // an edit can land between the startup read and this watcher
+            // an edit can land before the watcher starts
             last_read = Some(bytes);
             continue;
         }
@@ -336,7 +333,7 @@ pub async fn watch(
     }
 }
 
-/// The file already holds what startup loaded, so it is not a pending edit.
+/// Startup's content is not a pending edit.
 fn applied_content(bytes: &[u8], applied: &Config) -> bool {
     std::str::from_utf8(bytes)
         .ok()
@@ -356,7 +353,6 @@ fn attempt(bytes: &[u8], inputs: &Inputs, applied: &Config) -> Result<(Config, V
     Ok((config, view))
 }
 
-/// Dotted names of the top-level entries that differ.
 fn changed_keys(applied: &Config, candidate: &Config) -> Vec<String> {
     let (Ok(before), Ok(after)) = (
         toml::Value::try_from(applied),
@@ -415,7 +411,6 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// The one read problem already reported, so a poll does not repeat it.
 #[derive(Default)]
 struct Standing(Option<String>);
 
@@ -708,7 +703,6 @@ mod tests {
         ));
         let generation = engine.runtime_handle().generation();
 
-        // invalid TOML
         std::fs::write(fixture.dir.path().join("arc.toml"), "roles = [\n").expect("write");
         settle(&engine, generation).await;
 
@@ -720,7 +714,6 @@ mod tests {
         .expect("write");
         settle(&engine, generation).await;
 
-        // a missing file is not a reload to defaults
         std::fs::remove_file(fixture.dir.path().join("arc.toml")).expect("remove");
         settle(&engine, generation).await;
         assert_eq!(
@@ -730,7 +723,6 @@ mod tests {
         );
         assert!(engine.runtime().projects.is_empty());
 
-        // valid content returns and reloads normally
         std::fs::write(
             fixture.dir.path().join("arc.toml"),
             format!("{ROLES}[projects.arc]\nroot = \"/tmp\"\ndescription = \"ARC\"\n"),
@@ -845,8 +837,7 @@ mod tests {
         .into_owned()
     }
 
-    /// A process-wide sink, so the watcher's log lines are visible from any
-    /// thread it runs on. A thread-local subscriber only sees its own thread.
+    /// Thread-local subscribers miss the watcher's thread.
     fn warnings() -> Arc<std::sync::Mutex<Vec<u8>>> {
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -926,7 +917,7 @@ mod tests {
         watcher.abort();
     }
 
-    /// Advances the watcher's poll and settle timers without moving the file.
+    /// Advances the watcher's timers without touching the file.
     async fn settle(engine: &Engine, generation: u64) {
         for _ in 0..60 {
             tokio::time::advance(Duration::from_millis(200)).await;
