@@ -146,6 +146,7 @@ pub enum NetEvent {
     Disconnected {
         reason: String,
     },
+    Reconnected,
     ReviewItems(Vec<ReviewEntry>),
     MemoryItems(Vec<ReviewEntry>),
     ReviewChanged(u32),
@@ -380,7 +381,7 @@ pub enum Block {
 pub enum Status {
     Idle,
     Streaming,
-    Disconnected,
+    Reconnecting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,8 +459,8 @@ pub struct App {
     pub last_error: Option<String>,
     pub yank_note: Option<String>,
     /// Count of turns this client is inside; `Status::Streaming` iff > 0.
-    /// `Accepted` increments, `StreamEnd`/error decrements, `Disconnected`
-    /// resets — two sockets can each hold one at once.
+    /// `Accepted` increments, `StreamEnd`/error decrements — two sockets can
+    /// each hold one at once, and a lost connection ends all of them.
     live_streams: u32,
     suspended_turns: HashMap<String, SuspendedTurn>,
     /// A message typed while streaming but before the session id is known
@@ -478,6 +479,13 @@ pub struct App {
     pub ambient: Vec<JobInfo>,
     strip_since: Instant,
     refetch_in_flight: bool,
+    /// A reconnect landed mid-turn; reconcile once the stream ends.
+    resync_pending: bool,
+    /// The stream's own socket dropped mid-turn; the next history rebuild
+    /// says so instead of letting the cut reply look finished.
+    interrupted: bool,
+    /// The reconnect refetch reloads the transcript under the reader.
+    preserve_scroll: bool,
     previous_session: Option<String>,
     picker_filter_stash: Option<String>,
     search_stash: Option<String>,
@@ -626,6 +634,9 @@ impl App {
             ambient: Vec::new(),
             strip_since: Instant::now(),
             refetch_in_flight: false,
+            resync_pending: false,
+            interrupted: false,
+            preserve_scroll: false,
             previous_session: None,
             picker_filter_stash: None,
             search_stash: None,
@@ -2651,6 +2662,9 @@ impl App {
         self.search = None;
         self.last_error = None;
         self.refetch_in_flight = false;
+        self.resync_pending = false;
+        self.interrupted = false;
+        self.preserve_scroll = false;
         let session_id = session_id?;
         if let Some(turn) = self.suspended_turns.remove(&session_id) {
             self.transcript = turn.transcript;
@@ -2761,6 +2775,7 @@ impl App {
     ) -> Command {
         self.status = Status::Streaming;
         self.last_error = None;
+        self.interrupted = false;
         self.turn_started = Some(Instant::now());
         self.streamed_chars = 0;
         if !attachments.is_empty() {
@@ -2801,7 +2816,7 @@ impl App {
             event
         };
         // any live event proves the socket is back; only another disconnect says otherwise
-        if self.status == Status::Disconnected
+        if self.status == Status::Reconnecting
             && !matches!(
                 event,
                 NetEvent::Disconnected { .. }
@@ -2898,6 +2913,9 @@ impl App {
                                 )
                             });
                     self.transcript = rebuilt;
+                    if std::mem::take(&mut self.preserve_scroll) {
+                        self.restore_anchor = self.scroll_back > 0;
+                    }
                     self.scroll_back = 0;
                     self.refetch_in_flight = false;
                     self.search = kept_search.and_then(|(query, selected_block)| {
@@ -2916,6 +2934,14 @@ impl App {
                     });
                     if self.mode == Mode::Visual && !appended_only {
                         self.mode = Mode::Normal;
+                    }
+                    if std::mem::take(&mut self.interrupted) {
+                        self.push_block(Block::Fault {
+                            code: "interrupted".to_owned(),
+                            msg:
+                                "the connection dropped mid-turn; this is what the daemon recorded"
+                                    .to_owned(),
+                        });
                     }
                 }
                 None
@@ -3043,6 +3069,9 @@ impl App {
                     self.push_block(Block::Sources(sources));
                 }
                 self.turn_over();
+                if self.resync_pending {
+                    return self.resync();
+                }
                 None
             }
             NetEvent::Failed { code, msg } => {
@@ -3060,8 +3089,14 @@ impl App {
                 self.pop_empty_reply();
                 self.turn_started = None;
                 self.last_error = Some(code.clone());
+                if code == "disconnected" {
+                    self.interrupted = true;
+                }
                 self.push_block(Block::Fault { code, msg });
                 self.turn_over();
+                if self.resync_pending {
+                    return self.resync();
+                }
                 None
             }
             NetEvent::RequestFailed { code, msg } => {
@@ -3342,7 +3377,7 @@ impl App {
                 self.yank_note = Some("compacted".to_owned());
                 Some(Command::History { session_id })
             }
-            NetEvent::Disconnected { reason } => {
+            NetEvent::Disconnected { .. } => {
                 let pending_removal = self.memory_browser.removing.take();
                 self.memory_browser.pending_delete = false;
                 if self.overlay == Overlay::Memory || pending_removal.is_some() {
@@ -3367,19 +3402,20 @@ impl App {
                 for mut attachments in self.sending_attachments.drain(..) {
                     self.pending_attachments.append(&mut attachments);
                 }
-                self.turn_started = None;
                 self.refetch_in_flight = false;
-                self.last_error = Some("disconnected".to_owned());
-                self.push_block(Block::Fault {
-                    code: "disconnected".to_owned(),
-                    msg: reason,
-                });
-                self.status = if self.live_streams > 0 {
-                    Status::Streaming
-                } else {
-                    Status::Disconnected
-                };
+                // a turn streams on its own socket; losing the subscription
+                // only stops notifications
+                if self.live_streams == 0 {
+                    self.status = Status::Reconnecting;
+                }
                 None
+            }
+            NetEvent::Reconnected => {
+                self.last_error = None;
+                if self.live_streams == 0 {
+                    self.status = Status::Idle;
+                }
+                self.resync()
             }
         }
     }
@@ -3401,6 +3437,20 @@ impl App {
         } else {
             Status::Idle
         };
+    }
+
+    // a fresh socket reloads durable history; a live stream keeps its own
+    // transcript and is reconciled once it ends
+    fn resync(&mut self) -> Option<Command> {
+        if self.live_streams > 0 {
+            self.resync_pending = true;
+            return None;
+        }
+        self.resync_pending = false;
+        self.preserve_scroll = true;
+        let session_id = self.session_id.clone()?;
+        self.refetch_in_flight = true;
+        Some(Command::History { session_id })
     }
 
     fn stream_thought(&mut self, text: String) {
@@ -5100,21 +5150,185 @@ mod tests {
     }
 
     #[test]
-    fn disconnecting_faults_the_transcript_with_no_retry() {
+    fn an_idle_disconnect_reconnects_quietly_and_keeps_the_draft() {
         let mut app = App::new();
-        typed(&mut app, "one");
-        app.on_key(key(KeyCode::Enter));
+        app.session_id = Some("s-1".to_owned());
+        app.set_blocks(vec![Block::You("earlier".to_owned())]);
+        typed(&mut app, "half a thought");
 
-        let retry = app.on_net(NetEvent::Disconnected {
-            reason: "the daemon closed the connection".to_owned(),
+        assert_eq!(
+            app.on_net(NetEvent::Disconnected {
+                reason: "the daemon closed the connection".to_owned(),
+            }),
+            None,
+            "recovery is the connection task's job; nothing is queued here"
+        );
+        assert_eq!(app.status, Status::Reconnecting);
+        assert_eq!(
+            app.block_contents(),
+            [Block::You("earlier".to_owned())],
+            "an idle drop adds no fault to the transcript"
+        );
+        assert_eq!(app.input, "half a thought", "the draft survives");
+
+        assert_eq!(
+            app.on_net(NetEvent::Reconnected),
+            Some(Command::History {
+                session_id: "s-1".to_owned()
+            }),
+            "recovery reloads durable history, and sends nothing"
+        );
+        assert_eq!(app.status, Status::Idle);
+        assert!(app.refetch_in_flight);
+    }
+
+    #[test]
+    fn a_subscription_loss_leaves_a_live_turn_streaming() {
+        let mut app = App::new();
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        app.on_net(NetEvent::Delta("half an ans".to_owned()));
+
+        assert_eq!(
+            app.on_net(NetEvent::Disconnected {
+                reason: "the subscription socket closed".to_owned(),
+            }),
+            None
+        );
+        assert_eq!(
+            app.status,
+            Status::Streaming,
+            "the turn streams on its own socket; only notifications stopped"
+        );
+        assert_eq!(app.live_streams, 1);
+        assert!(
+            !app.block_contents()
+                .iter()
+                .any(|block| matches!(block, Block::Fault { .. })),
+            "a lost subscription is not a turn failure"
+        );
+
+        assert_eq!(
+            app.on_net(NetEvent::Reconnected),
+            None,
+            "the live stream keeps the transcript until it ends"
+        );
+        assert!(app.resync_pending);
+        app.on_net(NetEvent::Delta("wer".to_owned()));
+        assert_eq!(
+            app.block_contents().last(),
+            Some(&Block::Arc {
+                text: "half an answer".to_owned(),
+                partial: false
+            })
+        );
+
+        assert_eq!(
+            app.on_net(NetEvent::End {
+                partial: false,
+                input_tokens: 0,
+                output_tokens: 0,
+                step_capped: false,
+                grounding_json: String::new(),
+                queued: false,
+            }),
+            Some(Command::History {
+                session_id: "s-1".to_owned()
+            }),
+            "the transcript is reconciled once the stream ends"
+        );
+        assert_eq!(app.status, Status::Idle);
+    }
+
+    #[test]
+    fn a_lost_stream_is_reconciled_from_history_not_continued() {
+        let mut app = App::new();
+        app.set_blocks(vec![Block::You("hello".to_owned())]);
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        app.on_net(NetEvent::Delta("half an ans".to_owned()));
+        assert_eq!(app.status, Status::Streaming);
+
+        assert_eq!(
+            app.on_net(NetEvent::Failed {
+                code: "disconnected".to_owned(),
+                msg: "the daemon closed the connection".to_owned(),
+            }),
+            None
+        );
+        assert_eq!(app.live_streams, 0, "the cut stream is over");
+        assert_eq!(app.status, Status::Idle);
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the subscription socket closed".to_owned(),
+        });
+        assert_eq!(app.status, Status::Reconnecting);
+        assert_eq!(
+            app.on_net(NetEvent::Reconnected),
+            Some(Command::History {
+                session_id: "s-1".to_owned()
+            })
+        );
+        app.on_net(NetEvent::History {
+            session_id: "s-1".to_owned(),
+            entries: vec![
+                prose_entry(arc_proto::v1::Role::User as i32, "hello", false),
+                prose_entry(
+                    arc_proto::v1::Role::Assistant as i32,
+                    "the whole answer",
+                    false,
+                ),
+            ],
+            parent_session: String::new(),
+            fork_point: 0,
+            branches: Vec::new(),
         });
 
+        assert_eq!(
+            app.block_contents(),
+            [
+                Block::You("hello".to_owned()),
+                Block::Arc {
+                    text: "the whole answer".to_owned(),
+                    partial: false
+                },
+                Block::Fault {
+                    code: "interrupted".to_owned(),
+                    msg: "the connection dropped mid-turn; this is what the daemon recorded"
+                        .to_owned()
+                },
+            ],
+            "the cut stream is gone, the durable reply stands, and the cut is named"
+        );
+        assert_eq!(app.status, Status::Idle);
+    }
+
+    #[test]
+    fn an_unconfirmed_first_send_stays_uncertain_across_a_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.set_launch_dir(Some(dir.path().to_path_buf()));
+        typed(&mut app, "the first message");
         assert!(matches!(
-            app.transcript.last().map(|entry| &entry.block),
-            Some(Block::Fault { code, .. }) if code == "disconnected"
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::CreateSession { .. })
         ));
-        assert_eq!(retry, None, "there is no local queue left to retry");
-        assert_eq!(app.status, Status::Disconnected);
+        assert!(app.pending_first.is_some());
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the daemon closed the connection".to_owned(),
+        });
+        assert_eq!(
+            app.on_net(NetEvent::Reconnected),
+            None,
+            "no session id is known, so nothing is reloaded"
+        );
+        assert!(
+            app.pending_first.is_some(),
+            "the unconfirmed send is neither dropped nor repeated"
+        );
     }
 
     #[test]

@@ -743,7 +743,7 @@ fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
                 theme::DIM,
             ));
         }
-        Status::Disconnected => words.push(Span::styled(" disconnected", theme::DIM)),
+        Status::Reconnecting => words.push(Span::styled(" reconnecting", theme::DIM)),
         Status::Idle => {
             if let Some(code) = &app.last_error {
                 words.push(Span::styled(format!(" {code}"), theme::ERROR));
@@ -2586,6 +2586,64 @@ mod tests {
         assert!(narrow.contains("output line 80"));
         app.on_key(key(KeyCode::Char('q')));
         assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn a_reconnecting_rule_stays_quiet_and_reloads_in_place() {
+        use crate::app::{NetEvent, Status};
+
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        for n in 0..30 {
+            app.push_block(Block::You(format!("line {n}")));
+        }
+        typed(&mut app, "draft");
+        app.on_key(key(KeyCode::Esc));
+        rendered_at(&mut app, 76, 12);
+        app.scroll_back = 6;
+        rendered_at(&mut app, 76, 12);
+        let anchor = app.viewport_anchor;
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the daemon restarted".to_owned(),
+        });
+        let frame = plain_text(&rendered_at(&mut app, 76, 12));
+        println!("RECONNECTING\n{frame}");
+        assert!(frame.contains("reconnecting"), "{frame}");
+        assert!(!frame.contains("disconnected"), "{frame}");
+        assert!(
+            !frame.contains("! "),
+            "an idle drop adds no fault:\n{frame}"
+        );
+        assert!(frame.contains("draft"), "the draft stays visible:\n{frame}");
+        assert_eq!(app.status, Status::Reconnecting);
+
+        app.on_net(NetEvent::Reconnected);
+        app.on_net(NetEvent::History {
+            session_id: "s-1".to_owned(),
+            entries: (0..30)
+                .map(|n| arc_proto::v1::HistoryEntry {
+                    entry: Some(arc_proto::v1::history_entry::Entry::Message(
+                        arc_proto::v1::HistoryMessage {
+                            role: arc_proto::v1::Role::User as i32,
+                            content: format!("line {n}"),
+                            ..Default::default()
+                        },
+                    )),
+                    seq: 0,
+                })
+                .collect(),
+            parent_session: String::new(),
+            fork_point: 0,
+            branches: Vec::new(),
+        });
+        rendered_at(&mut app, 76, 12);
+        assert_eq!(
+            app.viewport_anchor, anchor,
+            "the reload keeps the reader where they were"
+        );
+        assert_eq!(app.status, Status::Idle);
+        assert_eq!(app.input, "draft", "the draft survives recovery");
     }
 
     #[test]

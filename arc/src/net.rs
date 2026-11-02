@@ -52,6 +52,53 @@ fn branch_label(branch: &arc_proto::v1::BranchPointer) -> String {
     }
 }
 
+const RETRY_MIN: std::time::Duration = std::time::Duration::from_millis(250);
+const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct Retry {
+    next: std::time::Duration,
+    due: Option<tokio::time::Instant>,
+}
+
+impl Retry {
+    fn new() -> Self {
+        Self {
+            next: RETRY_MIN,
+            due: None,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.due = Some(tokio::time::Instant::now() + self.next);
+        self.next = (self.next * 2).min(RETRY_MAX);
+    }
+
+    // true when a lost connection is back, so the app must resync
+    fn recovered(&mut self) -> bool {
+        let lost = self.due.take().is_some();
+        self.next = RETRY_MIN;
+        lost
+    }
+}
+
+enum Wake {
+    Command(Option<Command>),
+    Retry,
+}
+
+fn reconnected(retry: &mut Retry, events: &mpsc::UnboundedSender<NetEvent>) {
+    if retry.recovered() {
+        let _ = events.send(NetEvent::Reconnected);
+    }
+}
+
+async fn wait_for(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
+}
+
 // with no request in flight, a pushed frame just sits unread in the socket;
 // selecting over commands and the client's own frame read is what makes
 // notifications arrive without a poll timer
@@ -61,16 +108,40 @@ pub async fn run(
     events: mpsc::UnboundedSender<NetEvent>,
 ) {
     let mut client: Option<Client> = None;
+    let mut retry = Retry::new();
 
     loop {
         let Some(mut connected) = client.take() else {
-            let Some(command) = commands.recv().await else {
-                return;
+            let due = retry.due;
+            let wake = tokio::select! {
+                command = commands.recv() => Wake::Command(command),
+                () = wait_for(due) => Wake::Retry,
             };
-            client = match connect(&url, &events).await {
-                Some(fresh) => handle_or_send(fresh, command, &url, &events).await,
-                None => None,
-            };
+            match wake {
+                Wake::Command(None) => return,
+                Wake::Command(Some(command)) => match connect(&url, &events).await {
+                    Ok(fresh) => {
+                        reconnected(&mut retry, &events);
+                        client = handle_or_send(fresh, command, &url, &events).await;
+                    }
+                    Err(error) => {
+                        let _ = events.send(NetEvent::Disconnected {
+                            reason: error.to_string(),
+                        });
+                    }
+                },
+                Wake::Retry => match connect(&url, &events).await {
+                    Ok(fresh) => {
+                        tracing::debug!("reconnected after a lost connection");
+                        reconnected(&mut retry, &events);
+                        client = Some(fresh);
+                    }
+                    Err(error) => tracing::debug!(%error, "reconnect attempt failed"),
+                },
+            }
+            if client.is_none() {
+                retry.arm();
+            }
             continue;
         };
 
@@ -116,6 +187,9 @@ pub async fn run(
                 }
             },
         };
+        if client.is_none() {
+            retry.arm();
+        }
     }
 }
 
@@ -321,22 +395,9 @@ pub async fn run_control(
     }
 }
 
-async fn connect(url: &str, events: &mpsc::UnboundedSender<NetEvent>) -> Option<Client> {
-    let mut client = match Client::connect(url).await {
-        Ok(client) => client,
-        Err(error) => {
-            let _ = events.send(NetEvent::Disconnected {
-                reason: error.to_string(),
-            });
-            return None;
-        }
-    };
-    if let Err(error) = client.subscribe().await {
-        let _ = events.send(NetEvent::Disconnected {
-            reason: error.to_string(),
-        });
-        return None;
-    }
+async fn connect(url: &str, events: &mpsc::UnboundedSender<NetEvent>) -> Result<Client, Error> {
+    let mut client = Client::connect(url).await?;
+    client.subscribe().await?;
     if let Ok(event) = memory_changes(&mut client).await {
         let _ = events.send(event);
     }
@@ -349,7 +410,7 @@ async fn connect(url: &str, events: &mpsc::UnboundedSender<NetEvent>) -> Option<
     if let Ok(projects) = client.projects().await {
         let _ = events.send(NetEvent::ProjectsSeeded(projects));
     }
-    Some(client)
+    Ok(client)
 }
 
 fn review_changed(notification: &Notification) -> bool {
@@ -380,6 +441,9 @@ fn dispatch(notification: Notification, events: &mpsc::UnboundedSender<NetEvent>
         }
         Some(notification::Event::ModelsChanged(list)) => {
             let _ = events.send(NetEvent::ModelItems(list.choices));
+        }
+        Some(notification::Event::ProjectsChanged(list)) => {
+            let _ = events.send(NetEvent::ProjectsSeeded(list.projects));
         }
         Some(notification::Event::SessionActivity(_)) | None => {}
     }
@@ -497,7 +561,6 @@ async fn handle(
             let _ = events.send(NetEvent::Disconnected {
                 reason: error.to_string(),
             });
-            // dropping the client forces a reconnect on the next command
             None
         }
     }
@@ -867,6 +930,53 @@ mod tests {
             NetEvent::Turn { event, .. } => map_turn_event(event),
             event => event,
         }
+    }
+
+    // every browsing connection opens the same way: subscribe, then the three seeds
+    async fn serve_subscription(ws: &mut WebSocketStream<tokio::net::TcpStream>) {
+        assert!(
+            matches!(
+                expect_frame(ws).await.msg,
+                Some(client_frame::Msg::Subscribe(_))
+            ),
+            "a browsing connection subscribes before anything else"
+        );
+        let changes = expect_frame(ws).await;
+        assert!(matches!(
+            changes.msg,
+            Some(client_frame::Msg::ListMemoryChanges(_))
+        ));
+        reply(
+            ws,
+            changes.request_id,
+            server_frame::Msg::MemoryChanges(MemoryChanges {
+                changes: vec![],
+                revision: 0,
+            }),
+        )
+        .await;
+        let review = expect_frame(ws).await;
+        assert!(matches!(
+            review.msg,
+            Some(client_frame::Msg::MemoryReviewList(_))
+        ));
+        reply(
+            ws,
+            review.request_id,
+            server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
+        )
+        .await;
+        let projects = expect_frame(ws).await;
+        assert!(matches!(
+            projects.msg,
+            Some(client_frame::Msg::ListProjects(_))
+        ));
+        reply(
+            ws,
+            projects.request_id,
+            server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1396,46 +1506,7 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream)
                 .await
                 .expect("handshake 1");
-            assert!(matches!(
-                expect_frame(&mut ws).await.msg,
-                Some(client_frame::Msg::Subscribe(_))
-            ));
-            let changes = expect_frame(&mut ws).await;
-            assert!(matches!(
-                changes.msg,
-                Some(client_frame::Msg::ListMemoryChanges(_))
-            ));
-            reply(
-                &mut ws,
-                changes.request_id,
-                server_frame::Msg::MemoryChanges(MemoryChanges {
-                    changes: vec![],
-                    revision: 0,
-                }),
-            )
-            .await;
-            let review = expect_frame(&mut ws).await;
-            assert!(matches!(
-                review.msg,
-                Some(client_frame::Msg::MemoryReviewList(_))
-            ));
-            reply(
-                &mut ws,
-                review.request_id,
-                server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
-            )
-            .await;
-            let projects = expect_frame(&mut ws).await;
-            assert!(matches!(
-                projects.msg,
-                Some(client_frame::Msg::ListProjects(_))
-            ));
-            reply(
-                &mut ws,
-                projects.request_id,
-                server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
-            )
-            .await;
+            serve_subscription(&mut ws).await;
             let list = expect_frame(&mut ws).await;
             assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
             reply(
@@ -1451,49 +1522,7 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream)
                 .await
                 .expect("handshake 2");
-            assert!(
-                matches!(
-                    expect_frame(&mut ws).await.msg,
-                    Some(client_frame::Msg::Subscribe(_))
-                ),
-                "the reconnect re-subscribes before the command runs"
-            );
-            let changes = expect_frame(&mut ws).await;
-            assert!(matches!(
-                changes.msg,
-                Some(client_frame::Msg::ListMemoryChanges(_))
-            ));
-            reply(
-                &mut ws,
-                changes.request_id,
-                server_frame::Msg::MemoryChanges(MemoryChanges {
-                    changes: vec![],
-                    revision: 0,
-                }),
-            )
-            .await;
-            let review = expect_frame(&mut ws).await;
-            assert!(matches!(
-                review.msg,
-                Some(client_frame::Msg::MemoryReviewList(_))
-            ));
-            reply(
-                &mut ws,
-                review.request_id,
-                server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
-            )
-            .await;
-            let projects = expect_frame(&mut ws).await;
-            assert!(matches!(
-                projects.msg,
-                Some(client_frame::Msg::ListProjects(_))
-            ));
-            reply(
-                &mut ws,
-                projects.request_id,
-                server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
-            )
-            .await;
+            serve_subscription(&mut ws).await;
             let jobs = expect_frame(&mut ws).await;
             assert!(matches!(jobs.msg, Some(client_frame::Msg::ListJobs(_))));
             reply(
@@ -1556,9 +1585,369 @@ mod tests {
         );
         assert_eq!(
             next_event(&mut events).await,
+            NetEvent::Reconnected,
+            "recovery is announced once the subscription is back"
+        );
+        assert_eq!(
+            next_event(&mut events).await,
             NetEvent::JobItems(vec![job]),
             "a browsing command, not a send, drove the reconnect"
         );
+
+        tokio::time::timeout(PATIENCE, server)
+            .await
+            .expect("server finishes within PATIENCE")
+            .expect("server task");
+    }
+
+    // a restart while the terminal sits idle still comes back on its own
+    #[tokio::test]
+    async fn an_idle_daemon_restart_reconnects_without_a_command() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake 1");
+            serve_subscription(&mut ws).await;
+            let list = expect_frame(&mut ws).await;
+            assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
+            reply(
+                &mut ws,
+                list.request_id,
+                server_frame::Msg::SessionList(SessionList { sessions: vec![] }),
+            )
+            .await;
+            ws.close(None).await.expect("close conn 1");
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("accept 2");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake 2");
+            serve_subscription(&mut ws).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), ws.next())
+                    .await
+                    .is_err(),
+                "recovery resubscribes and asks for nothing else"
+            );
+        });
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(run(url, command_rx, event_tx));
+
+        commands.send(Command::List).expect("net task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(vec![])
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
+        assert!(
+            matches!(next_event(&mut events).await, NetEvent::Disconnected { .. }),
+            "the restart surfaces as a lost socket"
+        );
+
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            },
+            "the retry re-dials and reseeds without a command"
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(vec![])
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), events.recv())
+                .await
+                .is_err(),
+            "recovery says nothing the app did not ask for"
+        );
+
+        tokio::time::timeout(PATIENCE, server)
+            .await
+            .expect("server finishes within PATIENCE")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_keeps_retrying_after_a_failed_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake 1");
+            serve_subscription(&mut ws).await;
+            let list = expect_frame(&mut ws).await;
+            assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
+            reply(
+                &mut ws,
+                list.request_id,
+                server_frame::Msg::SessionList(SessionList { sessions: vec![] }),
+            )
+            .await;
+            ws.close(None).await.expect("close conn 1");
+            drop(ws);
+
+            let (refused, _) = listener.accept().await.expect("accept 2");
+            drop(refused);
+
+            let (stream, _) = listener.accept().await.expect("accept 3");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake 3");
+            serve_subscription(&mut ws).await;
+        });
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(run(url, command_rx, event_tx));
+
+        commands.send(Command::List).expect("net task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(vec![])
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
+        assert!(matches!(
+            next_event(&mut events).await,
+            NetEvent::Disconnected { .. }
+        ));
+
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            },
+            "a refused attempt is not the end of the retries"
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert!(
+            matches!(next_event(&mut events).await, NetEvent::ProjectsSeeded(_)),
+            "the retry that handshakes recovers"
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
+
+        tokio::time::timeout(PATIENCE, server)
+            .await
+            .expect("server finishes within PATIENCE")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_never_resends_a_dropped_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept subscription");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            serve_subscription(&mut ws).await;
+
+            let (stream, _) = listener.accept().await.expect("accept send");
+            let mut send = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let frame = expect_frame(&mut send).await;
+            assert!(matches!(frame.msg, Some(client_frame::Msg::SendMessage(_))));
+            send.close(None).await.expect("close the send socket");
+            drop(send);
+
+            ws.close(None).await.expect("close the subscription");
+            drop(ws);
+
+            let (stream, _) = listener.accept().await.expect("accept reconnect");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            serve_subscription(&mut ws).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), ws.next())
+                    .await
+                    .is_err(),
+                "an unconfirmed send is never replayed by recovery"
+            );
+        });
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(run(url, command_rx, event_tx));
+
+        commands
+            .send(Command::Send {
+                session_id: Some("s-1".to_owned()),
+                content: "one".to_owned(),
+                attachments: Vec::new(),
+            })
+            .expect("net task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(vec![])
+        );
+
+        let mut failed = false;
+        let mut lost = false;
+        while !(failed && lost) {
+            match next_event(&mut events).await {
+                NetEvent::Failed { code, .. } => {
+                    assert_eq!(code, "disconnected");
+                    failed = true;
+                }
+                NetEvent::Disconnected { .. } => lost = true,
+                other => panic!("nothing may claim the send landed: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert!(matches!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(_)
+        ));
+        assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), events.recv())
+                .await
+                .is_err(),
+            "the dropped send produces no second turn"
+        );
+
+        tokio::time::timeout(PATIENCE, server)
+            .await
+            .expect("server finishes within PATIENCE")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn a_projects_changed_notification_reseeds_the_project_list() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let subscription = expect_frame(&mut ws).await;
+            assert!(matches!(
+                subscription.msg,
+                Some(client_frame::Msg::Subscribe(_))
+            ));
+            let changes = expect_frame(&mut ws).await;
+            reply(
+                &mut ws,
+                changes.request_id,
+                server_frame::Msg::MemoryChanges(MemoryChanges {
+                    changes: vec![],
+                    revision: 0,
+                }),
+            )
+            .await;
+            let review = expect_frame(&mut ws).await;
+            reply(
+                &mut ws,
+                review.request_id,
+                server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
+            )
+            .await;
+            let projects = expect_frame(&mut ws).await;
+            reply(
+                &mut ws,
+                projects.request_id,
+                server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
+            )
+            .await;
+            let list = expect_frame(&mut ws).await;
+            assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
+            reply(
+                &mut ws,
+                list.request_id,
+                server_frame::Msg::SessionList(SessionList { sessions: vec![] }),
+            )
+            .await;
+            reply(
+                &mut ws,
+                subscription.request_id,
+                server_frame::Msg::Notification(Notification {
+                    event: Some(notification::Event::ProjectsChanged(ProjectList {
+                        projects: vec![arc_proto::v1::ProjectInfo {
+                            name: "arc".to_owned(),
+                            description: "harness".to_owned(),
+                            root: "/home/bogdan/arc".to_owned(),
+                        }],
+                    })),
+                }),
+            )
+            .await;
+        });
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(run(url, command_rx, event_tx));
+
+        commands.send(Command::List).expect("net task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(vec![])
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
+        let NetEvent::ProjectsSeeded(projects) = next_event(&mut events).await else {
+            panic!("a runtime reload reseeds the projects")
+        };
+        assert_eq!(projects[0].name, "arc");
+        assert_eq!(projects[0].root, "/home/bogdan/arc");
 
         tokio::time::timeout(PATIENCE, server)
             .await

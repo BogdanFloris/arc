@@ -157,6 +157,13 @@ async fn run(
                     if needs_session_metadata(&app, &event) {
                         metadata_commands.send(()).expect("metadata task alive");
                     }
+                    if matches!(&event, NetEvent::Reconnected) {
+                        metadata_commands.send(()).expect("metadata task alive");
+                        let _ = status_session.send(app.session_id.clone());
+                        for command in recovery_commands() {
+                            let _ = commands.send(command);
+                        }
+                    }
                     app.on_net(event)
                 },
                 None => anyhow::bail!("the connection task died"),
@@ -198,9 +205,14 @@ fn display_clock() -> tokio::time::Interval {
 fn agent_state(status: Status) -> AgentState {
     match status {
         Status::Streaming => AgentState::Working,
-        Status::Disconnected => AgentState::Blocked,
+        Status::Reconnecting => AgentState::Blocked,
         Status::Idle => AgentState::Idle,
     }
+}
+
+// recovery reloads the lists a restart could have changed under an open view
+fn recovery_commands() -> [Command; 2] {
+    [Command::ListJobs, Command::ListModels]
 }
 
 fn needs_session_metadata(app: &App, event: &NetEvent) -> bool {
@@ -303,6 +315,13 @@ mod tests {
             &App::new(),
             &NetEvent::Delta("text".into())
         ));
+    }
+
+    #[test]
+    fn recovery_reloads_the_lists_a_restart_changes() {
+        let commands = recovery_commands();
+        assert!(commands.contains(&Command::ListJobs));
+        assert!(commands.contains(&Command::ListModels));
     }
 
     #[test]
