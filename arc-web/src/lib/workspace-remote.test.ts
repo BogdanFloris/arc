@@ -536,6 +536,71 @@ describe('remote Workspace', () => {
     expect(workspace.visibleSessions).toMatchObject([{ id: 'new' }]);
     workspace.dispose();
   });
+
+  it('adds and removes new-conversation projects from a live notice without reconnecting', async () => {
+    const client = new FakeClient();
+    client.projects = [{ name: 'arc' }];
+    const factory = vi.fn(() => client as never);
+    const workspace = new Workspace(store(), factory, host);
+    workspace.initialize(); await tick();
+    workspace.newConversation();
+    workspace.selectNewProject('arc');
+    workspace.setDraft('unsent draft');
+    expect(workspace.projectOptions).toEqual(['arc']);
+    client.notification!({ event: { case: 'projectsChanged', value: { projects: [{ name: 'arc' }, { name: 'scratch' }] } } } as never);
+    await tick();
+    expect(workspace.projectOptions).toEqual(['arc', 'scratch']);
+    expect(workspace.newProject).toBe('arc');
+    expect(workspace.draft).toBe('unsent draft');
+    expect(factory).toHaveBeenCalledTimes(1);
+    client.notification!({ event: { case: 'projectsChanged', value: { projects: [{ name: 'scratch' }] } } } as never);
+    await tick();
+    expect(workspace.projectOptions).toEqual(['scratch']);
+    expect(workspace.newProject).toBe('');
+    expect(workspace.draft).toBe('unsent draft');
+    await workspace.send();
+    expect(client.creates).toEqual([{ project: '', choice: 'default' }]);
+    expect(client.sends).toEqual(['unsent draft']);
+    workspace.dispose();
+  });
+
+  it('keeps an open conversation and its draft when the project leaves the configuration', async () => {
+    const client = new FakeClient([{ id: 's1', title: 'Session', project: 'arc', source: 2 }], makeHistory('from history'));
+    client.projects = [{ name: 'arc' }, { name: 'scratch' }];
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    workspace.selectedProject = 'arc';
+    workspace.setDraft('half-written');
+    const historyCalls = client.historyCalls.length;
+    client.notification!({ event: { case: 'projectsChanged', value: { projects: [{ name: 'scratch' }] } } } as never);
+    await tick();
+    expect(workspace.selectedProject).toBe('');
+    expect(workspace.activeSessionId).toBe('s1');
+    expect(workspace.activeSession?.project).toBe('arc');
+    expect(workspace.draft).toBe('half-written');
+    expect(workspace.messages).toMatchObject([{ content: 'from history' }]);
+    expect(workspace.visibleSessions).toMatchObject([{ id: 's1' }]);
+    expect(client.historyCalls).toHaveLength(historyCalls);
+    workspace.dispose();
+  });
+
+  it('falls back to the configured default model when the staged preset is gone', async () => {
+    const client = new FakeClient();
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    workspace.newConversation();
+    workspace.chooseModel('other');
+    expect(workspace.newModelChoice).toBe('other');
+    client.notification!({ event: { case: 'modelsChanged', value: { choices: [client.models[1]] } } } as never);
+    await tick();
+    expect(workspace.newModelChoice).toBe('other');
+    client.notification!({ event: { case: 'modelsChanged', value: { choices: [client.models[0]] } } } as never);
+    await tick();
+    expect(workspace.newModelChoice).toBe('default');
+    expect(workspace.availableModels.map((model) => model.name)).toEqual(['default']);
+    workspace.dispose();
+  });
+
   it('loads remote sessions and authoritative history', async () => {
     const client = new FakeClient();
     const workspace = new Workspace(null, () => client as never, host);

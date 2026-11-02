@@ -1,7 +1,7 @@
 import { ArcClient, ArcConnectionError, ArcRequestError } from './arc/client';
 import { conversationSessions, historyMessages, jobSummaries, toolState } from './arc/history';
 import { SessionRole, Source, Role, MemoryRecordSchema, type MemoryRecord } from './arc/gen/events_pb';
-import { SessionInfoSchema, type JobInfo, type Notification, type ServerFrame, type SessionInfo, type ModelChoice, type SessionStatus } from './arc/gen/wire_pb';
+import { SessionInfoSchema, type JobInfo, type Notification, type ServerFrame, type SessionInfo, type ModelChoice, type ProjectInfo, type SessionStatus } from './arc/gen/wire_pb';
 import { MemoryChanges } from './memory.svelte';
 import { create, equals } from '@bufbuild/protobuf';
 import { byteLength } from './grounding';
@@ -731,11 +731,8 @@ export class Workspace {
         this.notice = '';
       }
       this.remoteSessions = sessions;
-      this.configuredProjects = projects.map((project) => project.name).sort();
-      this.modelChoices = models;
-      if (!this.newModelChoice) this.newModelChoice = models.find((model) => model.role === SessionRole.CHAT && model.selected)?.name
-        ?? models.find((model) => model.role === SessionRole.CHAT)?.name ?? '';
-      if (this.selectedProject && !this.configuredProjects.includes(this.selectedProject)) this.selectedProject = '';
+      this.applyProjects(projects);
+      this.applyModels(models);
       this.liveJobs = jobs;
       this.sessions = conversationSessions(sessions, { showAbandoned: true });
       this.jobs = jobSummaries(jobs);
@@ -754,6 +751,25 @@ export class Workspace {
       if (initial) throw error;
       if (generation === this.generation && this.client === client) this.notice = `Could not refresh sessions. ${error instanceof Error ? error.message : ''}`;
     }
+  }
+
+  private applyProjects(projects: ProjectInfo[]) {
+    this.configuredProjects = projects.map((project) => project.name).sort();
+    if (this.selectedProject && !this.configuredProjects.includes(this.selectedProject)) this.selectedProject = '';
+    if (!this.newProject || this.configuredProjects.includes(this.newProject)) return;
+    this.newProject = '';
+    const choice = this.choices[this.activeHostId];
+    if (!choice) return;
+    this.choices[this.activeHostId] = { ...choice, project: '' };
+    this.persist();
+  }
+
+  private applyModels(models: ModelChoice[]) {
+    this.modelChoices = models;
+    const offered = models.some((model) => model.role === SessionRole.CHAT && model.name === this.newModelChoice);
+    if (offered) return;
+    this.newModelChoice = models.find((model) => model.role === SessionRole.CHAT && model.selected)?.name
+      ?? models.find((model) => model.role === SessionRole.CHAT)?.name ?? '';
   }
 
   private async loadHistory(id: string, completedTurn?: Turn) {
@@ -808,7 +824,11 @@ export class Workspace {
       return;
     }
     if (notification.event.case === 'modelsChanged') {
-      this.modelChoices = notification.event.value.choices;
+      this.applyModels(notification.event.value.choices);
+      return;
+    }
+    if (notification.event.case === 'projectsChanged') {
+      this.applyProjects(notification.event.value.projects);
       return;
     }
     if (notification.event.case === 'sessionActivity') {
