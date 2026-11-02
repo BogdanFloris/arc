@@ -856,12 +856,10 @@ fn send_unconfirmed(
     code: String,
     msg: String,
 ) {
-    if !attachments.is_empty() {
-        let _ = events.send(NetEvent::AttachmentsFailed(attachments.to_vec()));
-    }
     let _ = events.send(NetEvent::SendUnconfirmed {
         session_id,
         content: content.to_owned(),
+        attachments: attachments.to_vec(),
         code,
         msg,
     });
@@ -1695,6 +1693,7 @@ mod tests {
             NetEvent::SendUnconfirmed {
                 session_id: Some("s-1".to_owned()),
                 content: "one".to_owned(),
+                attachments: Vec::new(),
                 code: "busy".to_owned(),
                 msg: "the session is already streaming".to_owned(),
             },
@@ -1729,15 +1728,18 @@ mod tests {
                 attachments: vec![picture.clone()],
             })
             .expect("control task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::AttachmentsFailed(vec![picture]),
-            "the picture comes back when the steer never left"
+        let returned = next_event(&mut events).await;
+        assert!(
+            matches!(
+                returned,
+                NetEvent::SendUnconfirmed {
+                    ref attachments,
+                    ref code,
+                    ..
+                } if attachments == std::slice::from_ref(&picture) && code == "disconnected"
+            ),
+            "the picture comes back with the steer that never left: {returned:?}"
         );
-        assert!(matches!(
-            next_event(&mut events).await,
-            NetEvent::SendUnconfirmed { code, .. } if code == "disconnected"
-        ));
     }
 
     // a restart while the terminal sits idle still comes back on its own
@@ -1746,6 +1748,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("ws://{}", listener.local_addr().expect("local addr"));
 
+        let (release, wait) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept 1");
             let mut ws = tokio_tungstenite::accept_async(stream)
@@ -1774,6 +1777,7 @@ mod tests {
                     .is_err(),
                 "recovery resubscribes and asks for nothing else"
             );
+            wait.await.expect("hold the recovery open");
         });
 
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -1813,12 +1817,10 @@ mod tests {
             NetEvent::ProjectsSeeded(vec![])
         );
         assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), events.recv())
-                .await
-                .is_err(),
-            "recovery says nothing the app did not ask for"
-        );
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+            panic!("recovery says nothing the app did not ask for: {event:?}");
+        }
+        release.send(()).expect("release the server");
 
         tokio::time::timeout(PATIENCE, server)
             .await
@@ -1912,6 +1914,7 @@ mod tests {
             data: b"\x89PNG\r\n\x1a\npicture".to_vec(),
         };
 
+        let (release, wait) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept subscription");
             let mut ws = tokio_tungstenite::accept_async(stream)
@@ -1942,6 +1945,7 @@ mod tests {
                     .is_err(),
                 "an unconfirmed send is never replayed by recovery"
             );
+            wait.await.expect("hold the recovery open");
         });
 
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -1971,21 +1975,20 @@ mod tests {
         let mut restored = 0;
         let mut unconfirmed = false;
         let mut lost = false;
-        while !(unconfirmed && lost && restored == 1) {
+        while !(unconfirmed && lost) {
             match next_event(&mut events).await {
-                NetEvent::AttachmentsFailed(attachments) => {
-                    assert_eq!(attachments, std::slice::from_ref(&picture));
-                    restored += 1;
-                }
                 NetEvent::SendUnconfirmed {
                     session_id,
                     content,
+                    attachments,
                     code,
                     msg,
                 } => {
                     assert_eq!(session_id.as_deref(), Some("s-1"));
                     assert_eq!(content, "one");
                     assert_eq!(code, "disconnected", "{msg}");
+                    assert_eq!(attachments, std::slice::from_ref(&picture));
+                    restored += 1;
                     unconfirmed = true;
                 }
                 NetEvent::Disconnected { .. } => lost = true,
@@ -2007,12 +2010,10 @@ mod tests {
             NetEvent::ProjectsSeeded(_)
         ));
         assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), events.recv())
-                .await
-                .is_err(),
-            "the dropped send produces no second turn"
-        );
+        if let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+            panic!("the dropped send produces no second attempt: {event:?}");
+        }
+        release.send(()).expect("release the server");
 
         tokio::time::timeout(PATIENCE, server)
             .await
