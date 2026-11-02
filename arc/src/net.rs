@@ -214,19 +214,15 @@ async fn handle_or_send(
                     &mut client,
                     session_id.as_deref(),
                     &content,
-                    attachments,
+                    attachments.clone(),
                     &events,
                 )
                 .await
             }
             .await;
             if let Err(error) = result {
-                let event = turn_failure(error);
-                let _ = events.send(NetEvent::Turn {
-                    session_id,
-                    acknowledged: false,
-                    event,
-                });
+                let (code, msg) = failure(error);
+                send_unconfirmed(&events, session_id, &content, &attachments, code, msg);
             }
         });
         Some(client)
@@ -302,23 +298,43 @@ pub async fn run_control(
             | Command::SetThinking { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
+        let steer = match &command {
+            Command::SendLive {
+                session_id,
+                content,
+                attachments,
+            } => Some((session_id.clone(), content.clone(), attachments.clone())),
+            _ => None,
+        };
+        let report = |code: String, msg: String, lost: bool| {
+            if let Some((session_id, content, attachments)) = &steer {
+                send_unconfirmed(
+                    &events,
+                    Some(session_id.clone()),
+                    content,
+                    attachments,
+                    code,
+                    msg,
+                );
+            } else if scope.is_some() {
+                let _ = events.send(NetEvent::Turn {
+                    session_id: scope.clone(),
+                    acknowledged: false,
+                    event: TurnEvent::Failed { code, msg },
+                });
+            } else if lost {
+                let _ = events.send(NetEvent::Disconnected { reason: msg });
+            } else {
+                let _ = events.send(NetEvent::RequestFailed { code, msg });
+            }
+        };
         let mut connected = match client.take() {
             Some(connected) => connected,
             None => match Client::connect(&url).await {
                 Ok(connected) => connected,
                 Err(error) => {
-                    let event = NetEvent::Disconnected {
-                        reason: error.to_string(),
-                    };
-                    let _ = events.send(if let Some(session_id) = scope {
-                        NetEvent::Turn {
-                            session_id: Some(session_id),
-                            acknowledged: false,
-                            event: turn_failure(error),
-                        }
-                    } else {
-                        event
-                    });
+                    let (code, msg) = failure(error);
+                    report(code, msg, true);
                     continue;
                 }
             },
@@ -366,30 +382,12 @@ pub async fn run_control(
             Ok(true) => client = Some(connected),
             Ok(false) => client = None,
             Err(Error::Server { code, msg }) => {
-                let _ = events.send(if let Some(session_id) = scope {
-                    NetEvent::Turn {
-                        session_id: Some(session_id),
-                        acknowledged: false,
-                        event: TurnEvent::Failed { code, msg },
-                    }
-                } else {
-                    NetEvent::RequestFailed { code, msg }
-                });
+                report(code, msg, false);
                 client = Some(connected);
             }
             Err(error) => {
-                let event = NetEvent::Disconnected {
-                    reason: error.to_string(),
-                };
-                let _ = events.send(if let Some(session_id) = scope {
-                    NetEvent::Turn {
-                        session_id: Some(session_id),
-                        acknowledged: false,
-                        event: turn_failure(error),
-                    }
-                } else {
-                    event
-                });
+                let (code, msg) = failure(error);
+                report(code, msg, true);
             }
         }
     }
@@ -774,7 +772,14 @@ async fn send(
             .send_message_with_attachments(session_id, content, attachments)
             .await?
     };
-    drive_turn(turn, events, tracked, session_id.map(str::to_owned)).await
+    drive_turn(
+        turn,
+        events,
+        tracked,
+        session_id.map(str::to_owned),
+        content,
+    )
+    .await
 }
 
 async fn drive_turn(
@@ -782,6 +787,7 @@ async fn drive_turn(
     events: &mpsc::UnboundedSender<NetEvent>,
     attachments: Vec<arc_proto::v1::ImageAttachment>,
     mut session_id: Option<String>,
+    content: &str,
 ) -> Result<bool, Error> {
     let mut accepted = false;
     loop {
@@ -789,11 +795,16 @@ async fn drive_turn(
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(error) => {
-                let _ = events.send(NetEvent::Turn {
-                    session_id,
-                    acknowledged: accepted,
-                    event: turn_failure(error),
-                });
+                let (code, msg) = failure(error);
+                if accepted {
+                    let _ = events.send(NetEvent::Turn {
+                        session_id,
+                        acknowledged: true,
+                        event: TurnEvent::Failed { code, msg },
+                    });
+                } else {
+                    send_unconfirmed(events, session_id, content, &attachments, code, msg);
+                }
                 return Ok(false);
             }
         };
@@ -805,8 +816,17 @@ async fn drive_turn(
                     let _ = events.send(NetEvent::AttachmentsAccepted(attachments.clone()));
                 }
             }
-            TurnEvent::Failed { .. } if !accepted && !attachments.is_empty() => {
-                let _ = events.send(NetEvent::AttachmentsFailed(attachments.clone()));
+            // refused before acceptance: nothing landed, so the text returns
+            TurnEvent::Failed { code, msg } if !accepted => {
+                send_unconfirmed(
+                    events,
+                    session_id.clone(),
+                    content,
+                    &attachments,
+                    code.clone(),
+                    msg.clone(),
+                );
+                return Ok(false);
             }
             _ => {}
         }
@@ -819,14 +839,32 @@ async fn drive_turn(
     Ok(true)
 }
 
-fn turn_failure(error: Error) -> TurnEvent {
+fn failure(error: Error) -> (String, String) {
     match error {
-        Error::Server { code, msg } => TurnEvent::Failed { code, msg },
-        error => TurnEvent::Failed {
-            code: "disconnected".to_owned(),
-            msg: error.to_string(),
-        },
+        Error::Server { code, msg } => (code, msg),
+        error => ("disconnected".to_owned(), error.to_string()),
     }
+}
+
+// no acknowledgement proves nothing either way: this request's own text and
+// pictures go back to the composer, and nothing is replayed
+fn send_unconfirmed(
+    events: &mpsc::UnboundedSender<NetEvent>,
+    session_id: Option<String>,
+    content: &str,
+    attachments: &[arc_proto::v1::ImageAttachment],
+    code: String,
+    msg: String,
+) {
+    if !attachments.is_empty() {
+        let _ = events.send(NetEvent::AttachmentsFailed(attachments.to_vec()));
+    }
+    let _ = events.send(NetEvent::SendUnconfirmed {
+        session_id,
+        content: content.to_owned(),
+        code,
+        msg,
+    });
 }
 
 pub(crate) fn map_turn_event(event: TurnEvent) -> NetEvent {
@@ -1600,6 +1638,108 @@ mod tests {
             .expect("server task");
     }
 
+    #[tokio::test]
+    async fn a_send_refused_before_acceptance_returns_its_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept subscription");
+            let mut subscription = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            serve_subscription(&mut subscription).await;
+
+            let (stream, _) = listener.accept().await.expect("accept send");
+            let mut send = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let frame = expect_frame(&mut send).await;
+            assert!(matches!(frame.msg, Some(client_frame::Msg::SendMessage(_))));
+            reply(
+                &mut send,
+                frame.request_id,
+                server_frame::Msg::Error(arc_proto::v1::Error {
+                    code: "busy".to_owned(),
+                    msg: "the session is already streaming".to_owned(),
+                }),
+            )
+            .await;
+        });
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(run(url, command_rx, event_tx));
+
+        commands
+            .send(Command::Send {
+                session_id: Some("s-1".to_owned()),
+                content: "one".to_owned(),
+                attachments: Vec::new(),
+            })
+            .expect("net task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::MemoryChanges {
+                changes: vec![],
+                revision: 0
+            }
+        );
+        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::ProjectsSeeded(vec![])
+        );
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::SendUnconfirmed {
+                session_id: Some("s-1".to_owned()),
+                content: "one".to_owned(),
+                code: "busy".to_owned(),
+                msg: "the session is already streaming".to_owned(),
+            },
+            "a refusal before acceptance never claims the turn started"
+        );
+
+        tokio::time::timeout(PATIENCE, server)
+            .await
+            .expect("server finishes within PATIENCE")
+            .expect("server task");
+    }
+
+    #[tokio::test]
+    async fn a_steer_that_never_reaches_the_daemon_returns_its_picture() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+        drop(listener);
+        let picture = arc_proto::v1::ImageAttachment {
+            name: "screen.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            data: b"\x89PNG\r\n\x1a\npicture".to_vec(),
+        };
+
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        tokio::spawn(run_control(url, command_rx, event_tx));
+
+        commands
+            .send(Command::SendLive {
+                session_id: "s-1".to_owned(),
+                content: "look at this".to_owned(),
+                attachments: vec![picture.clone()],
+            })
+            .expect("control task alive");
+        assert_eq!(
+            next_event(&mut events).await,
+            NetEvent::AttachmentsFailed(vec![picture]),
+            "the picture comes back when the steer never left"
+        );
+        assert!(matches!(
+            next_event(&mut events).await,
+            NetEvent::SendUnconfirmed { code, .. } if code == "disconnected"
+        ));
+    }
+
     // a restart while the terminal sits idle still comes back on its own
     #[tokio::test]
     async fn an_idle_daemon_restart_reconnects_without_a_command() {
@@ -1766,6 +1906,11 @@ mod tests {
     async fn a_reconnect_never_resends_a_dropped_send() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+        let picture = arc_proto::v1::ImageAttachment {
+            name: "screen.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            data: b"\x89PNG\r\n\x1a\npicture".to_vec(),
+        };
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept subscription");
@@ -1807,7 +1952,7 @@ mod tests {
             .send(Command::Send {
                 session_id: Some("s-1".to_owned()),
                 content: "one".to_owned(),
-                attachments: Vec::new(),
+                attachments: vec![picture.clone()],
             })
             .expect("net task alive");
         assert_eq!(
@@ -1823,18 +1968,31 @@ mod tests {
             NetEvent::ProjectsSeeded(vec![])
         );
 
-        let mut failed = false;
+        let mut restored = 0;
+        let mut unconfirmed = false;
         let mut lost = false;
-        while !(failed && lost) {
+        while !(unconfirmed && lost && restored == 1) {
             match next_event(&mut events).await {
-                NetEvent::Failed { code, .. } => {
-                    assert_eq!(code, "disconnected");
-                    failed = true;
+                NetEvent::AttachmentsFailed(attachments) => {
+                    assert_eq!(attachments, std::slice::from_ref(&picture));
+                    restored += 1;
+                }
+                NetEvent::SendUnconfirmed {
+                    session_id,
+                    content,
+                    code,
+                    msg,
+                } => {
+                    assert_eq!(session_id.as_deref(), Some("s-1"));
+                    assert_eq!(content, "one");
+                    assert_eq!(code, "disconnected", "{msg}");
+                    unconfirmed = true;
                 }
                 NetEvent::Disconnected { .. } => lost = true,
                 other => panic!("nothing may claim the send landed: {other:?}"),
             }
         }
+        assert_eq!(restored, 1, "a picture comes back exactly once");
 
         assert_eq!(
             next_event(&mut events).await,

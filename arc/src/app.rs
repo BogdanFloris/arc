@@ -147,6 +147,13 @@ pub enum NetEvent {
         reason: String,
     },
     Reconnected,
+    /// A send whose outcome no acknowledgement settled; its text returns.
+    SendUnconfirmed {
+        session_id: Option<String>,
+        content: String,
+        code: String,
+        msg: String,
+    },
     ReviewItems(Vec<ReviewEntry>),
     MemoryItems(Vec<ReviewEntry>),
     ReviewChanged(u32),
@@ -484,6 +491,12 @@ pub struct App {
     /// The stream's own socket dropped mid-turn; the next history rebuild
     /// says so instead of letting the cut reply look finished.
     interrupted: bool,
+    /// A dispatched `Command::Send` still has no acknowledgement.
+    awaiting_send: bool,
+    /// The lost connection's job table; the next reply replaces it.
+    stale_jobs: Option<u64>,
+    job_epoch: u64,
+    job_epochs: HashMap<String, u64>,
     /// The reconnect refetch reloads the transcript under the reader.
     preserve_scroll: bool,
     previous_session: Option<String>,
@@ -636,6 +649,10 @@ impl App {
             refetch_in_flight: false,
             resync_pending: false,
             interrupted: false,
+            awaiting_send: false,
+            stale_jobs: None,
+            job_epoch: 0,
+            job_epochs: HashMap::new(),
             preserve_scroll: false,
             previous_session: None,
             picker_filter_stash: None,
@@ -2664,6 +2681,7 @@ impl App {
         self.refetch_in_flight = false;
         self.resync_pending = false;
         self.interrupted = false;
+        self.awaiting_send = false;
         self.preserve_scroll = false;
         let session_id = session_id?;
         if let Some(turn) = self.suspended_turns.remove(&session_id) {
@@ -2776,6 +2794,7 @@ impl App {
         self.status = Status::Streaming;
         self.last_error = None;
         self.interrupted = false;
+        self.awaiting_send = true;
         self.turn_started = Some(Instant::now());
         self.streamed_chars = 0;
         if !attachments.is_empty() {
@@ -2888,61 +2907,65 @@ impl App {
                 fork_point,
                 branches,
             } => {
-                if self.session_id.as_deref() == Some(session_id.as_str())
-                    && self.status != Status::Streaming
-                {
-                    let mut rebuilt =
-                        history_blocks(entries, &parent_session, fork_point, &branches);
-                    for entry in &mut rebuilt {
-                        set_details(&mut entry.block, self.show_details);
-                    }
-                    // append-only rebuilds keep the selection valid
-                    let appended_only = rebuilt.len() >= self.transcript.len()
-                        && rebuilt
-                            .iter()
-                            .zip(&self.transcript)
-                            .all(|(a, b)| a.block == b.block);
-                    let kept_search =
-                        appended_only
-                            .then_some(self.search.as_ref())
-                            .flatten()
-                            .map(|search| {
-                                (
-                                    search.query.clone(),
-                                    search.matches.get(search.current).copied(),
-                                )
-                            });
-                    self.transcript = rebuilt;
-                    if std::mem::take(&mut self.preserve_scroll) {
-                        self.restore_anchor = self.scroll_back > 0;
-                    }
-                    self.scroll_back = 0;
-                    self.refetch_in_flight = false;
-                    self.search = kept_search.and_then(|(query, selected_block)| {
-                        let matches = self.search_matches(&query);
-                        if matches.is_empty() {
-                            return None;
-                        }
-                        let current = selected_block
-                            .and_then(|block| matches.iter().position(|&m| m == block))
-                            .unwrap_or(0);
-                        Some(Search {
-                            query,
-                            matches,
-                            current,
-                        })
-                    });
-                    if self.mode == Mode::Visual && !appended_only {
-                        self.mode = Mode::Normal;
-                    }
-                    if std::mem::take(&mut self.interrupted) {
-                        self.push_block(Block::Fault {
-                            code: "interrupted".to_owned(),
-                            msg:
-                                "the connection dropped mid-turn; this is what the daemon recorded"
-                                    .to_owned(),
+                if self.session_id.as_deref() != Some(session_id.as_str()) {
+                    return None;
+                }
+                // the answer arrived; a reply we cannot apply must not leave
+                // the composer waiting on it
+                self.refetch_in_flight = false;
+                if self.status == Status::Streaming {
+                    // the live stream owns the transcript; reconcile at its end
+                    self.resync_pending = true;
+                    return None;
+                }
+                let mut rebuilt = history_blocks(entries, &parent_session, fork_point, &branches);
+                for entry in &mut rebuilt {
+                    set_details(&mut entry.block, self.show_details);
+                }
+                // append-only rebuilds keep the selection valid
+                let appended_only = rebuilt.len() >= self.transcript.len()
+                    && rebuilt
+                        .iter()
+                        .zip(&self.transcript)
+                        .all(|(a, b)| a.block == b.block);
+                let kept_search =
+                    appended_only
+                        .then_some(self.search.as_ref())
+                        .flatten()
+                        .map(|search| {
+                            (
+                                search.query.clone(),
+                                search.matches.get(search.current).copied(),
+                            )
                         });
+                self.transcript = rebuilt;
+                if std::mem::take(&mut self.preserve_scroll) {
+                    self.restore_anchor = self.scroll_back > 0;
+                }
+                self.scroll_back = 0;
+                self.search = kept_search.and_then(|(query, selected_block)| {
+                    let matches = self.search_matches(&query);
+                    if matches.is_empty() {
+                        return None;
                     }
+                    let current = selected_block
+                        .and_then(|block| matches.iter().position(|&m| m == block))
+                        .unwrap_or(0);
+                    Some(Search {
+                        query,
+                        matches,
+                        current,
+                    })
+                });
+                if self.mode == Mode::Visual && !appended_only {
+                    self.mode = Mode::Normal;
+                }
+                if std::mem::take(&mut self.interrupted) {
+                    self.push_block(Block::Fault {
+                        code: "interrupted".to_owned(),
+                        msg: "the connection dropped mid-turn; this is what the daemon recorded"
+                            .to_owned(),
+                    });
                 }
                 None
             }
@@ -2952,6 +2975,7 @@ impl App {
                 // queuing handshake, its answer is the first stream's
                 let first_stream = self.live_streams == 0;
                 self.live_streams += 1;
+                self.awaiting_send = false;
                 self.status = Status::Streaming;
                 self.session_id = Some(session_id);
                 if first_stream {
@@ -3045,6 +3069,7 @@ impl App {
                     self.turn_over();
                     return None;
                 }
+                self.awaiting_send = false;
                 self.finalize_thinking();
                 if let Some(Block::Arc { partial: p, .. }) =
                     self.transcript.last_mut().map(|entry| &mut entry.block)
@@ -3076,6 +3101,7 @@ impl App {
             }
             NetEvent::Failed { code, msg } => {
                 self.pending_model = None;
+                self.awaiting_send = false;
                 self.live_streams = self.live_streams.saturating_sub(1);
                 if let Some((content, mut attachments)) = self.pending_first.take() {
                     if self.input.is_empty() {
@@ -3103,6 +3129,13 @@ impl App {
                 self.pending_thinking = None;
                 self.refetch_in_flight = false;
                 self.rollback_memory_removal();
+                self.awaiting_send = false;
+                let unsent = self.restore_unsent_create();
+                let msg = if unsent {
+                    format!("{msg}. This message was never sent; it is back in the composer.")
+                } else {
+                    msg
+                };
                 if let Some(view) = self.record_mut() {
                     view.pending_delete = false;
                     view.note = Some(format!("{code}: {msg}"));
@@ -3116,6 +3149,9 @@ impl App {
                 self.last_error = Some(code.clone());
                 self.push_block(Block::Fault { code, msg });
                 self.turn_over();
+                if self.resync_pending {
+                    return self.resync();
+                }
                 None
             }
             NetEvent::ReviewItems(items) => {
@@ -3263,16 +3299,44 @@ impl App {
                         Source::Model as i32,
                     );
                 }
-                if let Some(jobs) = self.jobs_mut() {
-                    let selected = jobs
-                        .items
-                        .get(jobs.selected)
-                        .map(|job| job.session_id.clone());
-                    for job in &jobs.items {
-                        if !items.iter().any(|item| item.session_id == job.session_id) {
-                            items.push(job.clone());
+                let stale = self.stale_jobs.take();
+                // a restart empties the daemon's job table: the reply is the
+                // whole truth, apart from pushes that raced the fetch
+                if stale.is_some() {
+                    self.ambient.retain(|job| {
+                        raced(&self.job_epochs, stale, &job.session_id)
+                            || items.iter().any(|item| item.session_id == job.session_id)
+                    });
+                }
+                for job in &items {
+                    match self
+                        .ambient
+                        .iter_mut()
+                        .find(|existing| existing.session_id == job.session_id)
+                    {
+                        Some(row) if !raced(&self.job_epochs, stale, &job.session_id) => {
+                            *row = job.clone();
                         }
+                        Some(_) => {}
+                        None => self.ambient.push(job.clone()),
                     }
+                }
+                let old: Vec<JobInfo> = self
+                    .jobs()
+                    .map(|jobs| jobs.items.clone())
+                    .unwrap_or_default();
+                let selected = self
+                    .jobs()
+                    .and_then(|jobs| jobs.items.get(jobs.selected))
+                    .map(|job| job.session_id.clone());
+                for job in &old {
+                    if !items.iter().any(|item| item.session_id == job.session_id)
+                        && raced(&self.job_epochs, stale, &job.session_id)
+                    {
+                        items.push(job.clone());
+                    }
+                }
+                if let Some(jobs) = self.jobs_mut() {
                     jobs.items = items;
                     jobs.selected = selected
                         .and_then(|id| jobs.items.iter().position(|job| job.session_id == id))
@@ -3290,6 +3354,9 @@ impl App {
                 None
             }
             NetEvent::JobChanged(job) => {
+                self.job_epoch += 1;
+                self.job_epochs
+                    .insert(job.session_id.clone(), self.job_epoch);
                 self.record_session_meta(
                     &job.session_id,
                     job.role,
@@ -3352,7 +3419,12 @@ impl App {
                     );
                 }
                 self.session_id = Some(session_id);
-                let (content, attachments) = self.pending_first.take()?;
+                let Some((content, attachments)) = self.pending_first.take() else {
+                    // the text already came back to the composer
+                    self.turn_over();
+                    self.yank_note = Some("session created; message not sent".to_owned());
+                    return None;
+                };
                 Some(self.send_with_attachments(content, attachments))
             }
             NetEvent::SessionForked { session_id } => {
@@ -3399,25 +3471,91 @@ impl App {
                 self.pending_thinking = None;
                 self.memory_loaded = false;
                 self.rollback_memory_removal();
-                for mut attachments in self.sending_attachments.drain(..) {
-                    self.pending_attachments.append(&mut attachments);
-                }
                 self.refetch_in_flight = false;
-                // a turn streams on its own socket; losing the subscription
-                // only stops notifications
-                if self.live_streams == 0 {
+                // the create's reply never arrived, and its text was never sent
+                if self.restore_unsent_create() {
+                    self.last_error = Some("new session unconfirmed".to_owned());
+                    self.push_block(Block::Fault {
+                        code: "unconfirmed".to_owned(),
+                        msg: "The new session may or may not exist, and this message was never \
+                              sent. It is back in the composer; nothing was resent."
+                            .to_owned(),
+                    });
+                }
+                // a live stream or an unacknowledged send keeps its own state
+                if self.live_streams == 0 && !self.awaiting_send {
                     self.status = Status::Reconnecting;
                 }
                 None
             }
             NetEvent::Reconnected => {
-                self.last_error = None;
-                if self.live_streams == 0 {
+                self.stale_jobs = Some(self.job_epoch);
+                if self.status == Status::Reconnecting {
                     self.status = Status::Idle;
                 }
                 self.resync()
             }
+            NetEvent::SendUnconfirmed {
+                session_id,
+                content,
+                code,
+                msg,
+            } => {
+                if session_id.is_some() && session_id != self.session_id {
+                    return None;
+                }
+                self.awaiting_send = false;
+                self.restore_unsent(&content, Vec::new());
+                let lost = code == "disconnected";
+                let notice = if lost {
+                    format!(
+                        "{msg}. The daemon may have recorded it; check history before sending \
+                         again. Nothing was resent."
+                    )
+                } else {
+                    format!("{msg}. It was not sent, and it is back in the composer.")
+                };
+                let fault = if lost {
+                    "not confirmed".to_owned()
+                } else {
+                    code
+                };
+                self.last_error = Some(fault.clone());
+                self.push_block(Block::Fault {
+                    code: fault,
+                    msg: notice,
+                });
+                self.turn_over();
+                if self.resync_pending {
+                    return self.resync();
+                }
+                None
+            }
         }
+    }
+
+    /// Text the daemon never received goes back above a newer draft, so
+    /// neither one is lost.
+    fn restore_unsent(&mut self, content: &str, attachments: Vec<ImageAttachment>) {
+        if self.input.is_empty() {
+            content.clone_into(&mut self.input);
+        } else {
+            self.input = format!("{content}\n\n{}", self.input);
+        }
+        self.cursor = self.input.len();
+        for attachment in attachments {
+            if !self.pending_attachments.contains(&attachment) {
+                self.pending_attachments.push(attachment);
+            }
+        }
+    }
+
+    fn restore_unsent_create(&mut self) -> bool {
+        let Some((content, attachments)) = self.pending_first.take() else {
+            return false;
+        };
+        self.restore_unsent(&content, attachments);
+        true
     }
 
     fn remove_sending_attachments(
@@ -3442,13 +3580,13 @@ impl App {
     // a fresh socket reloads durable history; a live stream keeps its own
     // transcript and is reconciled once it ends
     fn resync(&mut self) -> Option<Command> {
-        if self.live_streams > 0 {
+        if self.live_streams > 0 || self.status == Status::Streaming {
             self.resync_pending = true;
             return None;
         }
         self.resync_pending = false;
-        self.preserve_scroll = true;
         let session_id = self.session_id.clone()?;
+        self.preserve_scroll = true;
         self.refetch_in_flight = true;
         Some(Command::History { session_id })
     }
@@ -3718,6 +3856,14 @@ fn dedupe_sources(sources: Vec<(String, String)>) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+// true unless the reply is a fresh fetch that predates this job's last push
+fn raced(epochs: &HashMap<String, u64>, stale: Option<u64>, session_id: &str) -> bool {
+    match stale {
+        Some(epoch) => epochs.get(session_id).is_some_and(|at| *at > epoch),
+        None => true,
+    }
 }
 
 fn set_details(block: &mut Block, details: bool) {
@@ -5183,6 +5329,281 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_during_an_unaccepted_send_waits_for_that_send() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        typed(&mut app, "hello");
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::Send { .. })
+        ));
+        assert_eq!(app.status, Status::Streaming);
+        assert_eq!(app.live_streams, 0, "not accepted yet");
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the daemon closed the connection".to_owned(),
+        });
+        assert_eq!(
+            app.status,
+            Status::Streaming,
+            "a send in flight is not shown as an idle reconnect"
+        );
+        assert_eq!(
+            app.on_net(NetEvent::Reconnected),
+            None,
+            "history would land before the accept and erase the sent text"
+        );
+        assert!(app.resync_pending);
+
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        assert_eq!(
+            app.on_net(NetEvent::End {
+                partial: false,
+                input_tokens: 0,
+                output_tokens: 0,
+                step_capped: false,
+                grounding_json: String::new(),
+                queued: false,
+            }),
+            Some(Command::History {
+                session_id: "s-1".to_owned()
+            }),
+            "the deferred reload runs once the turn is over"
+        );
+        assert_eq!(app.status, Status::Idle);
+        app.on_net(NetEvent::History {
+            session_id: "s-1".to_owned(),
+            entries: vec![
+                prose_entry(arc_proto::v1::Role::User as i32, "hello", false),
+                prose_entry(arc_proto::v1::Role::Assistant as i32, "hi there", false),
+            ],
+            parent_session: String::new(),
+            fork_point: 0,
+            branches: Vec::new(),
+        });
+
+        typed(&mut app, "next");
+        assert!(
+            matches!(
+                app.on_key(key(KeyCode::Enter)),
+                Some(Command::Send { content, .. }) if content == "next"
+            ),
+            "a normal send follows recovery"
+        );
+    }
+
+    #[test]
+    fn a_history_reply_before_acceptance_keeps_the_optimistic_message() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        typed(&mut app, "hello");
+        app.on_key(key(KeyCode::Enter));
+        app.refetch_in_flight = true;
+
+        assert_eq!(
+            app.on_net(NetEvent::History {
+                session_id: "s-1".to_owned(),
+                entries: vec![prose_entry(
+                    arc_proto::v1::Role::Assistant as i32,
+                    "an older reply",
+                    false
+                )],
+                parent_session: String::new(),
+                fork_point: 0,
+                branches: Vec::new(),
+            }),
+            None
+        );
+        assert_eq!(
+            app.block_contents(),
+            [Block::You("hello".to_owned())],
+            "the message in flight stays visible"
+        );
+        assert!(
+            !app.refetch_in_flight,
+            "the composer is not left waiting on an answer it cannot apply"
+        );
+        assert!(app.resync_pending, "the reload is retried after the turn");
+
+        typed(&mut app, "and one more");
+        assert!(
+            matches!(
+                app.on_key(key(KeyCode::Enter)),
+                Some(Command::SendLive { content, .. }) if content == "and one more"
+            ),
+            "typing is not blocked by the dropped reply"
+        );
+    }
+
+    #[test]
+    fn a_history_reply_while_streaming_defers_the_reconcile() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        app.on_net(NetEvent::Delta("half an ans".to_owned()));
+        app.refetch_in_flight = true;
+
+        app.on_net(NetEvent::History {
+            session_id: "s-1".to_owned(),
+            entries: vec![prose_entry(
+                arc_proto::v1::Role::Assistant as i32,
+                "the whole answer",
+                false,
+            )],
+            parent_session: String::new(),
+            fork_point: 0,
+            branches: Vec::new(),
+        });
+        assert_eq!(
+            app.block_contents().last(),
+            Some(&Block::Arc {
+                text: "half an ans".to_owned(),
+                partial: false
+            }),
+            "the live stream keeps its own transcript"
+        );
+        assert!(!app.refetch_in_flight);
+        assert!(app.resync_pending);
+
+        assert_eq!(
+            app.on_net(NetEvent::End {
+                partial: false,
+                input_tokens: 0,
+                output_tokens: 0,
+                step_capped: false,
+                grounding_json: String::new(),
+                queued: false,
+            }),
+            Some(Command::History {
+                session_id: "s-1".to_owned()
+            })
+        );
+        app.on_net(NetEvent::History {
+            session_id: "s-1".to_owned(),
+            entries: vec![prose_entry(
+                arc_proto::v1::Role::Assistant as i32,
+                "the whole answer",
+                false,
+            )],
+            parent_session: String::new(),
+            fork_point: 0,
+            branches: Vec::new(),
+        });
+        assert_eq!(
+            app.block_contents().last(),
+            Some(&Block::Arc {
+                text: "the whole answer".to_owned(),
+                partial: false
+            }),
+            "the durable transcript replaces the live one once it ends"
+        );
+        typed(&mut app, "next");
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::Send { content, .. }) if content == "next"
+        ));
+    }
+
+    #[test]
+    fn a_subscription_loss_leaves_an_unacknowledged_picture_with_its_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screen.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\nbody").unwrap();
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        normal(&mut app, &format!(":attach {}", path.display()));
+        app.on_key(key(KeyCode::Enter));
+        app.mode = Mode::Insert;
+        typed(&mut app, "what is this?");
+        let Some(Command::Send { attachments, .. }) = app.on_key(key(KeyCode::Enter)) else {
+            panic!("the message carries the picture");
+        };
+        assert_eq!(app.sending_attachments.len(), 1);
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the subscription socket closed".to_owned(),
+        });
+        assert!(
+            app.pending_attachments().is_empty(),
+            "losing notifications says nothing about the turn socket"
+        );
+        assert_eq!(app.sending_attachments.len(), 1);
+
+        app.on_net(NetEvent::AttachmentsFailed(attachments.clone()));
+        assert_eq!(app.pending_attachments().len(), 1);
+        assert!(app.sending_attachments.is_empty());
+        app.on_net(NetEvent::AttachmentsFailed(attachments));
+        assert_eq!(
+            app.pending_attachments().len(),
+            1,
+            "the picture comes back exactly once"
+        );
+    }
+
+    #[test]
+    fn a_reconnect_drops_job_status_the_restart_forgot() {
+        let mut app = App::new();
+        app.session_id = Some("parent".to_owned());
+        let ghost = parented("s-job", "parent", job_info::State::Running);
+        app.on_net(NetEvent::JobChanged(ghost.clone()));
+        normal(&mut app, "J");
+        app.on_net(NetEvent::JobItems(vec![ghost]));
+        assert_eq!(app.running_job_count(), 1);
+        assert_eq!(app.jobs().expect("open picker").items.len(), 1);
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the daemon restarted".to_owned(),
+        });
+        app.on_net(NetEvent::Reconnected);
+        app.on_net(NetEvent::JobItems(Vec::new()));
+
+        assert_eq!(
+            app.running_job_count(),
+            0,
+            "the restart emptied the daemon's job table"
+        );
+        assert!(app.strip_job().is_none());
+        assert!(app.jobs().expect("open picker").items.is_empty());
+    }
+
+    #[test]
+    fn a_job_pushed_after_the_reconnect_survives_the_list() {
+        let mut app = App::new();
+        app.session_id = Some("parent".to_owned());
+        let ghost = parented("s-old", "parent", job_info::State::Running);
+        app.on_net(NetEvent::JobChanged(ghost));
+        normal(&mut app, "J");
+        app.on_net(NetEvent::JobItems(vec![parented(
+            "s-old",
+            "parent",
+            job_info::State::Running,
+        )]));
+
+        app.on_net(NetEvent::Disconnected {
+            reason: "the daemon restarted".to_owned(),
+        });
+        app.on_net(NetEvent::Reconnected);
+        let pushed = parented("s-new", "parent", job_info::State::Running);
+        app.on_net(NetEvent::JobChanged(pushed));
+        app.on_net(NetEvent::JobItems(Vec::new()));
+
+        assert_eq!(
+            app.strip_job().map(|job| job.session_id.as_str()),
+            Some("s-new"),
+            "a push that raced the fetch is newer than the reply"
+        );
+        assert_eq!(
+            app.jobs().expect("open picker").items.len(),
+            1,
+            "the racing push survives too, and only it"
+        );
+    }
+
+    #[test]
     fn a_subscription_loss_leaves_a_live_turn_streaming() {
         let mut app = App::new();
         app.on_net(NetEvent::Accepted {
@@ -5306,7 +5727,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_first_send_stays_uncertain_across_a_reconnect() {
+    fn an_unconfirmed_new_session_returns_its_text_without_replaying_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new();
         app.set_launch_dir(Some(dir.path().to_path_buf()));
@@ -5316,18 +5737,200 @@ mod tests {
             Some(Command::CreateSession { .. })
         ));
         assert!(app.pending_first.is_some());
+        assert_eq!(app.input, "");
 
         app.on_net(NetEvent::Disconnected {
             reason: "the daemon closed the connection".to_owned(),
         });
+        assert!(
+            app.pending_first.is_none(),
+            "the create's reply will never arrive"
+        );
+        assert_eq!(
+            app.input, "the first message",
+            "the text the daemon never received is back where it was typed"
+        );
+        assert!(
+            app.block_contents().iter().any(|block| matches!(
+                block,
+                Block::Fault { code, msg }
+                    if code == "unconfirmed" && msg.contains("may or may not exist")
+            )),
+            "the transcript says the session is uncertain"
+        );
+        assert_eq!(app.status, Status::Reconnecting);
+
         assert_eq!(
             app.on_net(NetEvent::Reconnected),
             None,
             "no session id is known, so nothing is reloaded"
         );
+        assert_eq!(app.status, Status::Idle);
+        assert_eq!(app.input, "the first message");
+        assert_eq!(
+            app.block_contents()
+                .iter()
+                .filter(|block| matches!(block, Block::You(_)))
+                .count(),
+            1,
+            "the optimistic line stays single: nothing is resent unasked"
+        );
+    }
+
+    #[test]
+    fn a_send_the_daemon_never_accepted_returns_to_the_composer() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        typed(&mut app, "the message");
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::Send { .. })
+        ));
+        assert_eq!(app.status, Status::Streaming);
+
+        assert_eq!(
+            app.on_net(NetEvent::SendUnconfirmed {
+                session_id: Some("s-1".to_owned()),
+                content: "the message".to_owned(),
+                code: "disconnected".to_owned(),
+                msg: "the daemon closed the connection".to_owned(),
+            }),
+            None,
+            "an unconfirmed send is never replayed"
+        );
+        assert_eq!(app.status, Status::Idle);
+        assert_eq!(
+            app.input, "the message",
+            "the text returns instead of being lost with the optimistic block"
+        );
+        assert_eq!(app.last_error.as_deref(), Some("not confirmed"));
         assert!(
-            app.pending_first.is_some(),
-            "the unconfirmed send is neither dropped nor repeated"
+            app.block_contents().iter().any(|block| matches!(
+                block,
+                Block::Fault { code, msg }
+                    if code == "not confirmed"
+                        && msg.contains("may have recorded it")
+                        && msg.contains("Nothing was resent.")
+            )),
+            "the outcome is named in the transcript without claiming it did not land"
+        );
+
+        typed(&mut app, " again");
+        assert!(
+            matches!(
+                app.on_key(key(KeyCode::Enter)),
+                Some(Command::Send { content, .. }) if content == "the message again"
+            ),
+            "a normal send follows once the text is back"
+        );
+    }
+
+    #[test]
+    fn a_steer_whose_outcome_is_unknown_returns_its_own_text() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        typed(&mut app, "no, use GPIO 4");
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::SendLive { .. })
+        ));
+        assert_eq!(app.input, "");
+
+        app.on_net(NetEvent::SendUnconfirmed {
+            session_id: Some("s-1".to_owned()),
+            content: "no, use GPIO 4".to_owned(),
+            code: "disconnected".to_owned(),
+            msg: "the daemon closed the connection".to_owned(),
+        });
+        assert_eq!(
+            app.input, "no, use GPIO 4",
+            "the steer's own text returns, not some earlier send's"
+        );
+        assert_eq!(
+            app.status,
+            Status::Streaming,
+            "the first turn is still streaming"
+        );
+    }
+
+    #[test]
+    fn unsent_text_lands_above_a_newer_draft() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        typed(&mut app, "the first message");
+        app.on_key(key(KeyCode::Enter));
+        typed(&mut app, "a newer thought");
+        app.on_net(NetEvent::SendUnconfirmed {
+            session_id: Some("s-1".to_owned()),
+            content: "the first message".to_owned(),
+            code: "disconnected".to_owned(),
+            msg: "the daemon closed the connection".to_owned(),
+        });
+        assert_eq!(
+            app.input, "the first message\n\na newer thought",
+            "neither the unsent text nor the newer draft is lost"
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_create_keeps_an_attachment_exactly_once() {
+        let mut app = App::new();
+        app.pending_project = Some("arc".to_owned());
+        app.pending_attachments.push(ImageAttachment {
+            name: "sketch.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            data: vec![1, 2, 3],
+        });
+        typed(&mut app, "the first message");
+        app.on_key(key(KeyCode::Enter));
+        assert!(
+            app.pending_attachments().is_empty(),
+            "the create carries it"
+        );
+        typed(&mut app, "a newer thought");
+
+        app.on_net(NetEvent::RequestFailed {
+            code: "internal".to_owned(),
+            msg: "the daemon refused the create".to_owned(),
+        });
+        assert_eq!(
+            app.input, "the first message\n\na newer thought",
+            "both drafts survive a refused create"
+        );
+        assert_eq!(app.pending_attachments().len(), 1);
+        assert_eq!(app.pending_attachments()[0].name, "sketch.png");
+        assert_eq!(app.status, Status::Idle);
+    }
+
+    #[test]
+    fn a_send_for_another_session_never_lands_in_the_open_composer() {
+        let mut app = App::new();
+        app.session_id = Some("s-1".to_owned());
+        typed(&mut app, "the message");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(NetEvent::Accepted {
+            session_id: "s-1".to_owned(),
+        });
+        app.on_net(NetEvent::End {
+            partial: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            step_capped: false,
+            grounding_json: String::new(),
+            queued: false,
+        });
+        app.on_net(NetEvent::SendUnconfirmed {
+            session_id: Some("s-2".to_owned()),
+            content: "another session's text".to_owned(),
+            code: "disconnected".to_owned(),
+            msg: "the daemon closed the connection".to_owned(),
+        });
+        assert_eq!(
+            app.input, "",
+            "another session's text stays out of this one"
         );
     }
 
@@ -6799,6 +7402,13 @@ mod tests {
             parent_session: String::new(),
             queued_steers: 0,
             last_call: String::new(),
+        }
+    }
+
+    fn parented(session_id: &str, parent: &str, state: arc_proto::v1::job_info::State) -> JobInfo {
+        JobInfo {
+            parent_session: parent.to_owned(),
+            ..job(session_id, state)
         }
     }
 
