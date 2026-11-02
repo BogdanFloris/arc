@@ -265,6 +265,8 @@ message Notification {
     // a role's model selection changed; the full menu with the new pick
     ModelList models_changed = 5;
     SessionActivity session_activity = 6;
+    // the configured projects changed; the full list, as ListProjects answers
+    ProjectList projects_changed = 7;
   }
 }
 
