@@ -1682,7 +1682,6 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn drive_turn(
         &self,
         view: &View,
@@ -2065,7 +2064,6 @@ impl Engine {
         Ok((ending, text, reasoning, calls, step_usage))
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn tool_step(
         &self,

@@ -368,8 +368,8 @@ fn role_change(
         };
         if previous.provider != choice.provider || previous.model != choice.model {
             lines.push(format!(
-                "The `{label}` role's `{}` preset now runs {}.",
-                choice.name, choice.model
+                "The `{label}` role's `{}` preset now runs {}/{}.",
+                choice.name, choice.provider, choice.model
             ));
         } else if previous.thinking != choice.thinking {
             lines.push(format!(
@@ -383,7 +383,7 @@ fn role_change(
             ));
         }
     }
-    if lines.is_empty() && before.default != after.default {
+    if before.default != after.default {
         lines.push(format!(
             "The `{label}` role's default model is now `{}`.",
             after.default
@@ -482,10 +482,13 @@ mod tests {
             .notice(&after, Some("arc"), false, SessionRole::Chat)
             .expect("a notice");
         assert!(
-            notice.contains("`sol` preset now runs gpt-other"),
+            notice.contains("`sol` preset now runs scripted/gpt-other"),
             "{notice}"
         );
-        assert!(!notice.contains("provider"), "{notice}");
+        assert!(
+            !notice.contains("http"),
+            "no endpoint reaches a notice: {notice}"
+        );
     }
 
     #[test]
@@ -607,6 +610,54 @@ mod tests {
             view.menus[&SessionRole::Archivist][0].0,
             "reader",
             "the map itself is kept for runner lookup"
+        );
+    }
+
+    #[test]
+    fn a_preset_report_names_the_provider_when_only_it_changed() {
+        let before = Boundary::of(&view(), &defaults("sol"));
+        let mut after_view = view();
+        let mut moved = choice("sol", "gpt-sol");
+        moved.provider = "other".to_owned();
+        after_view
+            .choices
+            .insert(SessionRole::Chat, vec![moved, choice("astra", "gpt-astra")]);
+        let after = Boundary::of(&after_view, &defaults("sol"));
+
+        let notice = before
+            .notice(&after, Some("arc"), false, SessionRole::Chat)
+            .expect("a notice");
+        assert!(
+            notice.contains("`sol` preset now runs other/gpt-sol"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn a_new_default_and_a_changed_preset_are_both_reported() {
+        let mut before_view = view();
+        before_view.choices.insert(
+            SessionRole::Chat,
+            vec![choice("sol", "gpt-sol"), choice("astra", "gpt-astra")],
+        );
+        let before = Boundary::of(&before_view, &defaults("sol"));
+        let mut after_view = before_view.clone();
+        after_view.choices.insert(
+            SessionRole::Chat,
+            vec![choice("sol", "gpt-sol"), choice("astra", "gpt-new")],
+        );
+        let after = Boundary::of(&after_view, &defaults("astra"));
+
+        let notice = before
+            .notice(&after, Some("arc"), false, SessionRole::Chat)
+            .expect("a notice");
+        assert!(
+            notice.contains("`astra` preset now runs scripted/gpt-new"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("default model is now `astra`"),
+            "a changed default is never dropped: {notice}"
         );
     }
 }
