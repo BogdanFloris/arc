@@ -210,6 +210,7 @@ mod tests {
             turn_id: String::new(),
             grants: Some(Arc::new(grants)),
             command_prefix: Vec::new(),
+            namespaces: None,
         }
     }
 

@@ -21,6 +21,7 @@ use crate::projection::{self, MessageRow, SessionSummary};
 use crate::provider::{
     self, CompletionDelta, CompletionRequest, Message, Provider, Stop, Thinking, ToolCall, Usage,
 };
+use crate::runtime::{Boundary, Handle, View};
 use crate::store::{self, Store, now_ts};
 use crate::tool::workspace::{Grant, Grants, Mode};
 use crate::tool::{ContinueRequest, DispatchOutcome, Intent, Registry, ToolSource, TurnContext};
@@ -72,6 +73,12 @@ pub struct ProjectSpec {
     pub description: String,
 }
 
+impl ProjectSpec {
+    pub fn root(&self) -> Option<&std::path::Path> {
+        self.grants.first().map(|grant| grant.root.as_path())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Runner {
     pub role: SessionRole,
@@ -93,12 +100,16 @@ pub struct ModelChoice {
     pub editing: crate::tool::Editing,
 }
 
+#[derive(Default)]
+struct Boundaries {
+    // each session's last reported boundary, process-local and not durable
+    seen: HashMap<String, Arc<Boundary>>,
+}
+
 pub struct Engine {
     store: StdMutex<Store>,
-    registry: Registry,
-    projects: BTreeMap<String, ProjectSpec>,
-    role_choices: BTreeMap<SessionRole, Vec<ModelChoice>>,
-    compaction_runners: Vec<(String, Runner)>,
+    runtime: Handle,
+    boundaries: StdMutex<Boundaries>,
     turns: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     live_turns: StdMutex<HashMap<String, LiveTurn>>,
     notifier: Option<broadcast::Sender<Notification>>,
@@ -276,17 +287,68 @@ pub enum Error {
 
 impl Engine {
     pub fn new(store: Store, registry: Registry) -> Self {
+        Self::with_view(
+            store,
+            crate::runtime::View {
+                registry: Arc::new(registry),
+                ..crate::runtime::View::default()
+            },
+        )
+    }
+
+    pub fn with_view(store: Store, view: crate::runtime::View) -> Self {
         Self {
             store: StdMutex::new(store),
-            registry,
-            projects: BTreeMap::new(),
-            role_choices: BTreeMap::new(),
-            compaction_runners: Vec::new(),
+            runtime: Handle::new(view),
+            boundaries: StdMutex::new(Boundaries::default()),
             turns: StdMutex::new(HashMap::new()),
             live_turns: StdMutex::new(HashMap::new()),
             notifier: None,
             completed_turns: broadcast::channel(256).0,
         }
+    }
+
+    pub fn runtime_handle(&self) -> Handle {
+        self.runtime.clone()
+    }
+
+    pub fn runtime(&self) -> Arc<crate::runtime::View> {
+        self.runtime.snapshot()
+    }
+
+    /// The one published runtime generation.
+    pub fn publish(&self, view: crate::runtime::View) -> Arc<crate::runtime::View> {
+        self.runtime.publish(view)
+    }
+
+    /// Baselines every session that existed before this process started.
+    pub fn seed_boundaries(&self) -> Result<usize, Error> {
+        let boundary = self.boundary_of(&self.runtime())?;
+        let sessions: Vec<String> = self.sessions()?.into_iter().map(|id| id.id).collect();
+        let mut boundaries = self.boundaries.lock().expect("boundary lock poisoned");
+        for session_id in &sessions {
+            boundaries
+                .seen
+                .insert(session_id.clone(), Arc::clone(&boundary));
+        }
+        Ok(sessions.len())
+    }
+
+    fn boundary_of(&self, view: &View) -> Result<Arc<Boundary>, Error> {
+        Ok(Arc::new(Boundary::of(
+            view,
+            &self.effective_defaults(view)?,
+        )))
+    }
+
+    fn mark_boundary(&self, view: &View, session_id: &str) -> Result<(), Error> {
+        let boundary = self.boundary_of(view)?;
+        self.boundaries
+            .lock()
+            .expect("boundary lock poisoned")
+            .seen
+            .insert(session_id.to_owned(), boundary);
+        Ok(())
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> T) -> T {
@@ -388,23 +450,20 @@ impl Engine {
     }
 
     #[must_use]
-    pub fn with_projects(mut self, projects: BTreeMap<String, ProjectSpec>) -> Self {
-        self.projects = projects;
+    pub fn with_projects(self, projects: BTreeMap<String, ProjectSpec>) -> Self {
+        self.runtime.update(|view| view.projects = projects);
         self
     }
 
     #[must_use]
-    pub fn with_role_choices(
-        mut self,
-        role_choices: BTreeMap<SessionRole, Vec<ModelChoice>>,
-    ) -> Self {
-        self.role_choices = role_choices;
+    pub fn with_role_choices(self, role_choices: BTreeMap<SessionRole, Vec<ModelChoice>>) -> Self {
+        self.runtime.update(|view| view.choices = role_choices);
         self
     }
 
     #[must_use]
-    pub fn with_compaction_runners(mut self, runners: Vec<(String, Runner)>) -> Self {
-        self.compaction_runners = runners;
+    pub fn with_compaction_runners(self, runners: Vec<(String, Runner)>) -> Self {
+        self.runtime.update(|view| view.compaction = runners);
         self
     }
 
@@ -436,8 +495,26 @@ impl Engine {
         Ok(self.current_choice(role)?.map(|choice| choice.name))
     }
 
+    pub fn selected_choice_in(
+        &self,
+        view: &View,
+        role: SessionRole,
+    ) -> Result<Option<String>, Error> {
+        Ok(self
+            .current_choice_in(view, role)?
+            .map(|choice| choice.name))
+    }
+
     fn current_choice(&self, role: SessionRole) -> Result<Option<ModelChoice>, Error> {
-        let Some(choices) = self.role_choices.get(&role) else {
+        self.current_choice_in(&self.runtime.snapshot(), role)
+    }
+
+    fn current_choice_in(
+        &self,
+        view: &View,
+        role: SessionRole,
+    ) -> Result<Option<ModelChoice>, Error> {
+        let Some(choices) = view.choices.get(&role) else {
             return Ok(None);
         };
         let selected = self.with_store(|store| store.projection().role_selection(role))?;
@@ -447,11 +524,16 @@ impl Engine {
             .cloned())
     }
 
-    fn choice_for(&self, role: SessionRole, choice: &str) -> Result<Option<ModelChoice>, Error> {
+    fn choice_for(
+        &self,
+        view: &View,
+        role: SessionRole,
+        choice: &str,
+    ) -> Result<Option<ModelChoice>, Error> {
         if choice.is_empty() {
-            return self.current_choice(role);
+            return self.current_choice_in(view, role);
         }
-        self.role_choices
+        view.choices
             .get(&role)
             .and_then(|menu| menu.iter().find(|entry| entry.name == choice))
             .cloned()
@@ -463,9 +545,13 @@ impl Engine {
     }
 
     pub fn model_list(&self) -> Result<ModelList, Error> {
+        self.model_list_in(&self.runtime.snapshot())
+    }
+
+    pub fn model_list_in(&self, view: &View) -> Result<ModelList, Error> {
         let mut choices = Vec::new();
-        for (role, menu) in &self.role_choices {
-            let selected = self.selected_choice(*role)?;
+        for (role, menu) in &view.choices {
+            let selected = self.selected_choice_in(view, *role)?;
             for choice in menu {
                 choices.push(WireModelChoice {
                     role: *role as i32,
@@ -482,8 +568,9 @@ impl Engine {
 
     #[tracing::instrument(name = "engine.select_model", skip_all, fields(role = provider::role_label(role), choice))]
     pub fn select_model(&self, role: SessionRole, choice: &str) -> Result<(), Error> {
-        let on_menu = self
-            .role_choices
+        let view = self.runtime.snapshot();
+        let on_menu = view
+            .choices
             .get(&role)
             .is_some_and(|menu| menu.iter().any(|entry| entry.name == choice));
         if !on_menu {
@@ -520,7 +607,19 @@ impl Engine {
         role: SessionRole,
         budget: Option<Budget>,
     ) -> Result<String, Error> {
+        self.create_bound_session_in(&self.runtime(), runner, project, role, budget)
+    }
+
+    pub fn create_bound_session_in(
+        &self,
+        view: &View,
+        runner: &Runner,
+        project: &str,
+        role: SessionRole,
+        budget: Option<Budget>,
+    ) -> Result<String, Error> {
         self.create_bound_session_with_intent(
+            view,
             runner,
             project,
             role,
@@ -550,7 +649,17 @@ impl Engine {
         choice: &str,
         directory: &str,
     ) -> Result<String, Error> {
-        let selected = self.choice_for(runner.role, choice)?;
+        self.create_session_with_directory_in(&self.runtime(), runner, choice, directory)
+    }
+
+    pub fn create_session_with_directory_in(
+        &self,
+        view: &View,
+        runner: &Runner,
+        choice: &str,
+        directory: &str,
+    ) -> Result<String, Error> {
+        let selected = self.choice_for(view, runner.role, choice)?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let editing = selected
             .as_ref()
@@ -566,7 +675,14 @@ impl Engine {
                 .to_string_lossy()
                 .into_owned()
         };
-        self.record_unbound_session(&session_id, runner, selected.as_ref(), editing, directory)?;
+        self.record_unbound_session(
+            view,
+            &session_id,
+            runner,
+            selected.as_ref(),
+            editing,
+            directory,
+        )?;
         Ok(session_id)
     }
 
@@ -629,6 +745,7 @@ impl Engine {
 
     fn record_unbound_session(
         &self,
+        view: &View,
         session_id: &str,
         runner: &Runner,
         selected: Option<&ModelChoice>,
@@ -656,6 +773,7 @@ impl Engine {
                 ..Default::default()
             }),
         )?;
+        self.mark_boundary(view, session_id)?;
         Ok(())
     }
 
@@ -675,7 +793,19 @@ impl Engine {
         role: SessionRole,
         choice: &str,
     ) -> Result<String, Error> {
+        self.create_direct_session_with_choice_in(&self.runtime(), runner, project, role, choice)
+    }
+
+    pub fn create_direct_session_with_choice_in(
+        &self,
+        view: &View,
+        runner: &Runner,
+        project: &str,
+        role: SessionRole,
+        choice: &str,
+    ) -> Result<String, Error> {
         self.create_bound_session_with_intent(
+            view,
             runner,
             project,
             role,
@@ -696,6 +826,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn create_bound_session_with_intent(
         &self,
+        view: &View,
         runner: &Runner,
         project: &str,
         role: SessionRole,
@@ -705,7 +836,7 @@ impl Engine {
         source: Source,
         choice: &str,
     ) -> Result<String, Error> {
-        let spec = self
+        let spec = view
             .projects
             .get(project)
             .ok_or_else(|| Error::UnknownProject {
@@ -718,7 +849,7 @@ impl Engine {
 
         let session_id = uuid::Uuid::new_v4().to_string();
         tracing::Span::current().record("session_id", session_id.as_str());
-        let selected = self.choice_for(role, choice)?;
+        let selected = self.choice_for(view, role, choice)?;
         let (provider, model) = selected.as_ref().map_or_else(
             || (runner.provider.name().to_owned(), runner.model.clone()),
             |pick| (pick.provider.clone(), pick.model.clone()),
@@ -752,6 +883,7 @@ impl Engine {
                 thinking: thinking.label().to_owned(),
             }),
         )?;
+        self.mark_boundary(view, &session_id)?;
         Ok(session_id)
     }
 
@@ -835,7 +967,9 @@ impl Engine {
                 session_id: parent_id,
             });
         }
+        let serving = self.runtime();
         let selected = self.choice_for(
+            &serving,
             SessionRole::try_from(role).unwrap_or(SessionRole::Unspecified),
             choice,
         )?;
@@ -892,6 +1026,7 @@ impl Engine {
                 thinking: thinking.label().to_owned(),
             }),
         )?;
+        self.mark_boundary(&serving, &session_id)?;
         Ok(session_id)
     }
 
@@ -926,6 +1061,8 @@ impl Engine {
         parent_session: &str,
         job_request: crate::tool::JobRequest,
     ) -> (ToolOutcome, String, Option<DispatchedJob>) {
+        // a dispatch is a new session, so it binds to the serving snapshot
+        let view = self.runtime();
         let role = job_request.role;
         let brief = job_request.brief;
         let budget = job_request.budget;
@@ -939,7 +1076,7 @@ impl Engine {
                         format!(
                             "ERROR: this session has no project of its own. Name one of \
                              the configured projects instead: {}.",
-                            self.projects.keys().cloned().collect::<Vec<_>>().join(", ")
+                            view.projects.keys().cloned().collect::<Vec<_>>().join(", ")
                         ),
                         None,
                     );
@@ -949,6 +1086,7 @@ impl Engine {
             job_request.project
         };
         match self.create_bound_session_with_intent(
+            &view,
             runner,
             &project,
             role,
@@ -1019,8 +1157,9 @@ impl Engine {
             Err(error) => return (ToolOutcome::Error, format!("ERROR: {error}"), None),
         };
         if let Some(choice) = recorded_choice {
-            let selected = self
-                .role_choices
+            let serving = self.runtime();
+            let selected = serving
+                .choices
                 .get(&role)
                 .and_then(|menu| menu.iter().find(|entry| entry.name == choice));
             if let Some(selected) = selected {
@@ -1151,12 +1290,6 @@ impl Engine {
         Ok(self.with_store(|store| store.projection().session_working_directory(session_id))?)
     }
 
-    pub fn project_description(&self, name: &str) -> Option<&str> {
-        self.projects
-            .get(name)
-            .map(|spec| spec.description.as_str())
-    }
-
     pub fn session_usage_tokens(&self, session_id: &str) -> Result<u64, Error> {
         Ok(self.with_store(|store| store.projection().session_token_total(session_id))?)
     }
@@ -1189,6 +1322,7 @@ impl Engine {
 
     fn tool_setup(
         &self,
+        view: &View,
         session_id: &str,
         new_session: bool,
         runner: &Runner,
@@ -1207,7 +1341,7 @@ impl Engine {
         let mut sources = vec![ToolSource::Builtin, ToolSource::Workspace];
         let command_prefix = project
             .as_deref()
-            .and_then(|name| self.projects.get(name))
+            .and_then(|name| view.projects.get(name))
             .map_or_else(Vec::new, |spec| spec.command_prefix.clone());
         {
             let editing = if new_session {
@@ -1248,28 +1382,32 @@ impl Engine {
         Ok((sources, command_prefix))
     }
 
-    fn grants(&self, session_id: &str, new_session: bool) -> Result<Option<Arc<Grants>>, Error> {
-        let project = (!new_session)
-            .then(|| self.with_store(|store| store.projection().session_project(session_id)))
-            .transpose()?
-            .flatten();
-        if let Some(spec) = project.as_deref().and_then(|name| self.projects.get(name)) {
+    fn grants(
+        &self,
+        view: &View,
+        session_id: &str,
+        new_session: bool,
+    ) -> Result<Option<Arc<Grants>>, Error> {
+        if new_session {
+            return Ok(None);
+        }
+        let project = self.with_store(|store| store.projection().session_project(session_id))?;
+        // a created session keeps the directory it recorded, not a moved project root
+        if let Some(directory) =
+            self.with_store(|store| store.projection().session_working_directory(session_id))?
+        {
+            return Ok(Some(Arc::new(Grants::from_recorded(vec![(
+                PathBuf::from(directory),
+                Mode::ReadWrite,
+            )]))));
+        }
+        if let Some(spec) = project.as_deref().and_then(|name| view.projects.get(name)) {
             return Ok(Some(Arc::new(Grants::new(spec.grants.clone()).map_err(
                 |source| Error::Grants {
                     project: project.unwrap(),
                     source,
                 },
             )?)));
-        }
-        if !new_session {
-            if let Some(directory) =
-                self.with_store(|store| store.projection().session_working_directory(session_id))?
-            {
-                return Ok(Some(Arc::new(Grants::from_recorded(vec![(
-                    PathBuf::from(directory),
-                    Mode::ReadWrite,
-                )]))));
-            }
         }
         let recorded = if new_session {
             Vec::new()
@@ -1373,6 +1511,29 @@ impl Engine {
         session_id: Option<&str>,
         content: &str,
         source: Source,
+        attachments: Vec<ImageAttachment>,
+        events: mpsc::Sender<EngineEvent>,
+    ) -> Result<Reply, Error> {
+        self.send_message_from_with_attachments_in(
+            self.runtime(),
+            runner,
+            session_id,
+            content,
+            source,
+            attachments,
+            events,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_message_from_with_attachments_in(
+        &self,
+        view: Arc<View>,
+        runner: &Runner,
+        session_id: Option<&str>,
+        content: &str,
+        source: Source,
         mut attachments: Vec<ImageAttachment>,
         events: mpsc::Sender<EngineEvent>,
     ) -> Result<Reply, Error> {
@@ -1390,6 +1551,7 @@ impl Engine {
             None => (uuid::Uuid::new_v4().to_string(), true),
         };
         self.run_session_turn(
+            view,
             runner,
             session_id,
             new_session,
@@ -1430,12 +1592,24 @@ impl Engine {
         session_id: &str,
         events: mpsc::Sender<EngineEvent>,
     ) -> Result<Reply, Error> {
-        self.run_session_turn(runner, session_id.to_owned(), false, None, events)
+        self.continue_session_in(self.runtime(), runner, session_id, events)
+            .await
+    }
+
+    pub async fn continue_session_in(
+        &self,
+        view: Arc<View>,
+        runner: &Runner,
+        session_id: &str,
+        events: mpsc::Sender<EngineEvent>,
+    ) -> Result<Reply, Error> {
+        self.run_session_turn(view, runner, session_id.to_owned(), false, None, events)
             .await
     }
 
     async fn run_session_turn(
         &self,
+        view: Arc<View>,
         runner: &Runner,
         session_id: String,
         new_session: bool,
@@ -1453,11 +1627,11 @@ impl Engine {
         if !new_session {
             self.enforce_pin(runner, &session_id)?;
         }
-        let (sources, command_prefix) = self.tool_setup(&session_id, new_session, runner)?;
-        let grants = self.grants(&session_id, new_session)?;
+        let (sources, command_prefix) = self.tool_setup(&view, &session_id, new_session, runner)?;
+        let grants = self.grants(&view, &session_id, new_session)?;
 
         if new_session {
-            let selected = self.role_choices.get(&runner.role).and_then(|menu| {
+            let selected = view.choices.get(&runner.role).and_then(|menu| {
                 menu.iter().find(|choice| {
                     choice.provider == runner.provider.name()
                         && choice.model == runner.model
@@ -1465,6 +1639,7 @@ impl Engine {
                 })
             });
             self.record_unbound_session(
+                &view,
                 &session_id,
                 runner,
                 selected,
@@ -1489,6 +1664,7 @@ impl Engine {
 
         let reply = self
             .drive_turn(
+                &view,
                 runner,
                 &session_id,
                 &turn_id,
@@ -1506,8 +1682,10 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn drive_turn(
         &self,
+        view: &View,
         runner: &Runner,
         session_id: &str,
         turn_id: &str,
@@ -1525,6 +1703,7 @@ impl Engine {
         let span = tracing::Span::current();
         let turn_start = std::time::Instant::now();
         let (mut transcript, system) = self.open_turn(runner, session_id)?;
+        self.append_boundary_notice(view, runner, session_id, turn_id, &mut transcript)?;
         let mut total_usage: Option<Usage> = None;
         let mut steps = 0;
         let mut memory = MemoryCounters::default();
@@ -1556,6 +1735,7 @@ impl Engine {
             // the last step offers no tools, so the model has to answer
             let last_step = steps >= max_tool_steps(runner.role);
             let request = self.completion_request(
+                view,
                 runner,
                 session_id,
                 system.clone(),
@@ -1600,6 +1780,7 @@ impl Engine {
                     span.record("tool_steps", steps);
                     let cancelled = self
                         .tool_step(
+                            view,
                             runner,
                             session_id,
                             turn_id,
@@ -1725,7 +1906,9 @@ impl Engine {
                 let cutoff = self.compaction_cutoff(session_id)?;
                 if cutoff > attempted_compaction {
                     attempted_compaction = cutoff;
-                    if self.compact(runner, session_id, turn_id).await? && completed_seq.is_none() {
+                    if self.compact_in(view, runner, session_id, turn_id).await?
+                        && completed_seq.is_none()
+                    {
                         let rows = self
                             .with_store(|store| store.projection().lineage_messages(session_id))?;
                         transcript = rebuild_transcript(&rows);
@@ -1883,8 +2066,10 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn tool_step(
         &self,
+        view: &View,
         runner: &Runner,
         session_id: &str,
         turn_id: &str,
@@ -1959,15 +2144,20 @@ impl Engine {
         let mut results = Vec::with_capacity(calls.len());
         let mut cancelled = false;
         for call in &calls {
+            // a stale schema may still name a namespace; the serving snapshot decides
+            let serving = self.runtime();
+            let namespaces =
+                (!serving.namespaces.is_empty()).then(|| Arc::new(serving.namespaces.clone()));
             let ctx = TurnContext {
                 session_id: session_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 grants: grants.cloned(),
                 command_prefix: command_prefix.to_vec(),
+                namespaces,
             };
             let mut expected_revision =
                 self.with_store(|store| store.projection().memory_revision())?;
-            let dispatch = self
+            let dispatch = view
                 .registry
                 .dispatch(&call.name, call.arguments.clone(), ctx, sources);
             // Dropping dispatch kills Bash's process group.
@@ -2253,6 +2443,80 @@ impl Engine {
         Ok(())
     }
 
+    fn effective_defaults(&self, view: &View) -> Result<BTreeMap<SessionRole, String>, Error> {
+        let mut defaults = BTreeMap::new();
+        for role in view.choices.keys() {
+            if let Some(choice) = self.current_choice_in(view, *role)? {
+                defaults.insert(*role, choice.name);
+            }
+        }
+        Ok(defaults)
+    }
+
+    /// One SYSTEM message per published change, at the session's next model call.
+    fn append_boundary_notice(
+        &self,
+        view: &View,
+        runner: &Runner,
+        session_id: &str,
+        turn_id: &str,
+        transcript: &mut Vec<Message>,
+    ) -> Result<(), Error> {
+        let now = self.boundary_of(view)?;
+        let previous = self
+            .boundaries
+            .lock()
+            .expect("boundary lock poisoned")
+            .seen
+            .get(session_id)
+            .cloned();
+        let Some(previous) = previous else {
+            self.remember(session_id, now);
+            return Ok(());
+        };
+        if previous == now {
+            return Ok(());
+        }
+        let (project, source) = self.with_store(|store| {
+            Ok::<_, Error>((
+                store.projection().session_project(session_id)?,
+                store.projection().session_source(session_id)?,
+            ))
+        })?;
+        let dispatch = source != Some(Source::Model as i32);
+        let Some(text) = previous.notice(&now, project.as_deref(), dispatch, runner.role) else {
+            self.remember(session_id, now);
+            return Ok(());
+        };
+        self.record(
+            Source::System,
+            session_event::Event::MessageAppended(MessageAppended {
+                session_id: session_id.to_owned(),
+                role: Role::User as i32,
+                content: text.clone(),
+                partial: false,
+                turn_id: turn_id.to_owned(),
+                ..Default::default()
+            }),
+        )?;
+        self.remember(session_id, now);
+        transcript.push(Message::Text {
+            role: Role::User,
+            content: label_authorship(Source::System as i32, text),
+            reasoning: None,
+        });
+        tracing::info!(session_id, "appended a configuration notice");
+        Ok(())
+    }
+
+    fn remember(&self, session_id: &str, boundary: Arc<Boundary>) {
+        self.boundaries
+            .lock()
+            .expect("boundary lock poisoned")
+            .seen
+            .insert(session_id.to_owned(), boundary);
+    }
+
     // arrival order: a message sent while the turn is between steps lands
     // in the transcript exactly where it was queued
     fn drain_inbox(
@@ -2348,6 +2612,17 @@ impl Engine {
         session_id: &str,
         turn_id: &str,
     ) -> Result<bool, Error> {
+        self.compact_in(&self.runtime(), runner, session_id, turn_id)
+            .await
+    }
+
+    pub async fn compact_in(
+        &self,
+        view: &View,
+        _runner: &Runner,
+        session_id: &str,
+        _turn_id: &str,
+    ) -> Result<bool, Error> {
         let span = tracing::Span::current();
 
         let Some(through_seq) = self.compaction_cutoff(session_id)? else {
@@ -2370,12 +2645,12 @@ impl Engine {
         let preserved_bytes = render_compaction_summary("", &users_words).len();
 
         let choice = self
-            .current_choice(SessionRole::Archivist)?
+            .current_choice_in(view, SessionRole::Archivist)?
             .ok_or_else(|| Error::NoRunner {
                 role: "archivist".to_owned(),
             })?;
-        let compact_runner = self
-            .compaction_runners
+        let compact_runner = view
+            .compaction
             .iter()
             .find(|(name, _)| *name == choice.name)
             .map(|(_, runner)| runner)
@@ -2578,6 +2853,7 @@ impl Engine {
 
     fn completion_request(
         &self,
+        view: &View,
         runner: &Runner,
         session_id: &str,
         system: Option<String>,
@@ -2670,7 +2946,7 @@ impl Engine {
             tools: if last_step {
                 Vec::new()
             } else {
-                self.registry.definitions(sources)
+                view.registry.definitions(sources)
             },
             seed: None,
             web: sources.contains(&ToolSource::Web),
@@ -3123,7 +3399,7 @@ mod tests {
 
     use super::{
         ContinuedJob, DispatchedJob, Engine, EngineEvent, Error, MEMORY_WRITE_RULES, ProjectSpec,
-        RETRIEVAL_RULES, Runner, max_tool_steps, web_tool_sources,
+        RETRIEVAL_RULES, Runner, View, max_tool_steps, web_tool_sources,
     };
     use crate::compaction;
     use crate::log::Log;
@@ -3310,7 +3586,7 @@ mod tests {
             .unwrap();
         run.provider = Arc::new(CodexThinkingProvider);
         let request = engine
-            .completion_request(&run, id, None, Vec::new(), true, &[])
+            .completion_request(&engine.runtime(), &run, id, None, Vec::new(), true, &[])
             .unwrap();
 
         assert_eq!(request.thinking, Thinking::Low);
@@ -3393,7 +3669,7 @@ mod tests {
         run.provider = Arc::new(CodexThinkingProvider);
         let check = |engine: &Engine, run: &Runner| {
             engine
-                .completion_request(run, id, None, Vec::new(), true, &[])
+                .completion_request(&engine.runtime(), run, id, None, Vec::new(), true, &[])
                 .unwrap()
         };
         let request = check(&engine, &run);
@@ -5938,7 +6214,10 @@ mod tests {
 
         for role in [SessionRole::Executor, SessionRole::Archivist] {
             let run = runner_with_role(&provider, role);
-            let sources = engine.tool_setup("", true, &run).unwrap().0;
+            let sources = engine
+                .tool_setup(&engine.runtime(), "", true, &run)
+                .unwrap()
+                .0;
             assert!(!sources.contains(&ToolSource::SharedWeb));
             assert!(!sources.contains(&ToolSource::Web));
             let (tx, _rx) = channel();
@@ -7937,8 +8216,12 @@ mod tests {
         let session = engine
             .create_bound_session(&run, "arc", SessionRole::Chat, None)
             .unwrap();
-        let patch_sources = engine.tool_setup(&session, false, &run).unwrap().0;
+        let patch_sources = engine
+            .tool_setup(&engine.runtime(), &session, false, &run)
+            .unwrap()
+            .0;
         let names = engine
+            .runtime()
             .registry
             .definitions(&patch_sources)
             .into_iter()
@@ -7950,6 +8233,7 @@ mod tests {
         assert!(!names.contains(&"edit".to_owned()));
         assert!(!names.contains(&"write".to_owned()));
         let denied = engine
+            .runtime()
             .registry
             .dispatch(
                 "write",
@@ -7961,6 +8245,7 @@ mod tests {
         assert!(!denied.ok && denied.content.contains("not available"));
         assert!(!root.join("not-created").exists());
         let applied = engine
+            .runtime()
             .registry
             .dispatch(
                 "apply_patch",
@@ -7971,7 +8256,7 @@ mod tests {
                 .to_string(),
                 TurnContext {
                     session_id: session.clone(),
-                    grants: engine.grants(&session, false).unwrap(),
+                    grants: engine.grants(&engine.runtime(), &session, false).unwrap(),
                     ..Default::default()
                 },
                 &patch_sources,
@@ -7998,7 +8283,7 @@ mod tests {
             Some("patch".to_owned())
         );
         let resumed = reopened
-            .tool_setup(&session, false, &changed_default)
+            .tool_setup(&reopened.runtime(), &session, false, &changed_default)
             .unwrap()
             .0;
         assert!(resumed.contains(&ToolSource::Patch));
@@ -8008,12 +8293,13 @@ mod tests {
             .create_bound_session(&changed_default, "arc", SessionRole::Chat, None)
             .unwrap();
         let replacement = reopened
-            .tool_setup(&legacy, false, &changed_default)
+            .tool_setup(&reopened.runtime(), &legacy, false, &changed_default)
             .unwrap()
             .0;
         assert!(replacement.contains(&ToolSource::Replacement));
         assert!(!replacement.contains(&ToolSource::Patch));
         let names = reopened
+            .runtime()
             .registry
             .definitions(&replacement)
             .into_iter()
@@ -8025,6 +8311,7 @@ mod tests {
         assert!(names.contains(&"edit".to_owned()));
         assert!(!names.contains(&"apply_patch".to_owned()));
         let denied = reopened
+            .runtime()
             .registry
             .dispatch(
                 "apply_patch",
@@ -8035,6 +8322,7 @@ mod tests {
             .await;
         assert!(!denied.ok && denied.content.contains("not available"));
         let written = reopened
+            .runtime()
             .registry
             .dispatch(
                 "write",
@@ -8042,7 +8330,9 @@ mod tests {
                     .to_string(),
                 TurnContext {
                     session_id: legacy.clone(),
-                    grants: reopened.grants(&legacy, false).unwrap(),
+                    grants: reopened
+                        .grants(&reopened.runtime(), &legacy, false)
+                        .unwrap(),
                     ..Default::default()
                 },
                 &replacement,
@@ -8068,7 +8358,12 @@ mod tests {
             )
             .unwrap();
         let old_sources = reopened
-            .tool_setup("unpinned-editing", false, &changed_default)
+            .tool_setup(
+                &reopened.runtime(),
+                "unpinned-editing",
+                false,
+                &changed_default,
+            )
             .unwrap()
             .0;
         assert!(old_sources.contains(&ToolSource::Patch));
@@ -8192,5 +8487,273 @@ mod tests {
                 "no replacement was projected"
             );
         });
+    }
+
+    fn project_view(root: &std::path::Path, name: &str, description: &str) -> View {
+        let mut projects = BTreeMap::new();
+        projects.insert(
+            name.to_owned(),
+            ProjectSpec {
+                sources: vec![ToolSource::Builtin, ToolSource::Workspace],
+                grants: vec![Grant::new(root, Mode::ReadWrite)],
+                command_prefix: Vec::new(),
+                description: description.to_owned(),
+            },
+        );
+        View {
+            projects,
+            ..View::default()
+        }
+    }
+
+    fn notices<'a>(events: &'a [session_event::Event], needle: &str) -> Vec<&'a str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                session_event::Event::MessageAppended(message)
+                    if message.role == Role::User as i32 && message.content.contains(needle) =>
+                {
+                    Some(message.content.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_hears_a_published_change_once_at_its_next_turn() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        let provider = ScriptedProvider::scripted(vec![done_reply("one"), done_reply("two")]);
+        let (engine, run) = engine_with_tools(&provider, &dir, Registry::new(512));
+        let engine = engine.with_projects(project_view(&root, "arc", "ARC").projects);
+        let session = engine
+            .create_bound_session(&run, "arc", SessionRole::Chat, None)
+            .expect("bound session");
+        engine.seed_boundaries().expect("baseline");
+
+        let mut published = (*engine.runtime()).clone();
+        published.projects.clear();
+        engine.publish(published);
+
+        let (tx, _rx) = channel();
+        engine
+            .continue_session(&run, &session, tx)
+            .await
+            .expect("turn");
+        let events = conversation_log(dir.path());
+        let found = notices(&events, "`arc` project was removed");
+        assert_eq!(found.len(), 1, "{found:?}");
+        let position = events
+            .iter()
+            .position(|event| {
+                matches!(event, session_event::Event::MessageAppended(message)
+                if message.content.contains("`arc` project was removed"))
+            })
+            .expect("notice");
+        assert!(
+            matches!(&events[position + 1], session_event::Event::MessageAppended(message)
+                if message.role == Role::Assistant as i32),
+            "the notice lands immediately before the model call"
+        );
+
+        let (tx, _rx) = channel();
+        engine
+            .continue_session(&run, &session, tx)
+            .await
+            .expect("second turn");
+        assert_eq!(
+            notices(&conversation_log(dir.path()), "`arc` project was removed").len(),
+            1,
+            "a delivered change is not repeated"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_created_after_a_change_hears_nothing_about_it() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        let provider = ScriptedProvider::scripted(vec![done_reply("hello")]);
+        let (engine, run) = engine_with_tools(&provider, &dir, Registry::new(512));
+        let engine = engine.with_projects(project_view(&root, "arc", "ARC").projects);
+        engine.seed_boundaries().expect("baseline");
+
+        let mut published = (*engine.runtime()).clone();
+        published.projects.clear();
+        engine.publish(published);
+
+        let (tx, _rx) = channel();
+        let reply = engine
+            .send_message(&run, None, "first words", tx)
+            .await
+            .expect("turn");
+        assert!(reply.session_id.len() > 1);
+        assert!(notices(&conversation_log(dir.path()), "project was removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reverted_change_before_the_boundary_sends_nothing() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        let provider = ScriptedProvider::scripted(vec![done_reply("hello")]);
+        let (engine, run) = engine_with_tools(&provider, &dir, Registry::new(512));
+        let engine = engine.with_projects(project_view(&root, "arc", "ARC").projects);
+        let session = engine
+            .create_bound_session(&run, "arc", SessionRole::Chat, None)
+            .expect("bound session");
+        engine.seed_boundaries().expect("baseline");
+
+        let original = (*engine.runtime()).clone();
+        let mut removed = original.clone();
+        removed.projects.clear();
+        engine.publish(removed);
+        engine.publish(original);
+
+        let (tx, _rx) = channel();
+        engine
+            .continue_session(&run, &session, tx)
+            .await
+            .expect("turn");
+        assert!(notices(&conversation_log(dir.path()), "project was removed").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_hears_the_archivist_but_not_the_project_list() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        let provider = ScriptedProvider::scripted(vec![done_reply("job")]);
+        let (engine, _run) = engine_with_tools(&provider, &dir, Registry::new(512));
+        let mut projects = project_view(&root, "arc", "ARC").projects;
+        projects.extend(project_view(&root, "other", "Other").projects);
+        let engine = engine.with_projects(projects);
+        let job = runner_with_role(&provider, SessionRole::Executor);
+        let session = engine
+            .create_bound_session(&job, "arc", SessionRole::Executor, None)
+            .expect("a model-sourced child");
+        engine.seed_boundaries().expect("baseline");
+
+        let mut published = (*engine.runtime()).clone();
+        published.projects.remove("other");
+        published.choices.insert(SessionRole::Archivist, Vec::new());
+        engine.publish(published);
+
+        let (tx, _rx) = channel();
+        engine
+            .continue_session(&job, &session, tx)
+            .await
+            .expect("turn");
+        let events = conversation_log(dir.path());
+        assert!(notices(&events, "project was removed").is_empty());
+        assert!(notices(&events, "dispatch tool can no longer choose").is_empty());
+        assert_eq!(
+            notices(&events, "`archivist` role's available models changed").len(),
+            1,
+            "the archivist that compacts this session is its own notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_revalidates_the_project_against_the_serving_snapshot() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let provider = ScriptedProvider::scripted_steps(vec![
+            Step::Gated {
+                before: Vec::new(),
+                notify: Arc::clone(&release),
+                after: vec![
+                    Ok(call(
+                        "c1",
+                        0,
+                        "dispatch",
+                        &dispatch_args("executor", "arc", "fix it", "implement"),
+                    )),
+                    Ok(tool_stop()),
+                ],
+            },
+            Step::Immediate(done_reply("dispatched")),
+        ]);
+        let mut registry = Registry::new(512);
+        registry.register(Box::new(Dispatch::new(
+            vec![("arc".to_owned(), String::new())],
+            None,
+        )));
+        let (engine, run) = engine_with_tools(&provider, &dir, registry);
+        let engine = Arc::new(engine.with_projects(project_view(&root, "arc", "ARC").projects));
+
+        let turn = {
+            let engine = Arc::clone(&engine);
+            let run = run.clone();
+            tokio::spawn(async move {
+                let (tx, _rx) = channel();
+                engine.send_message(&run, None, "start a job", tx).await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while provider.requests().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the turn reached the provider");
+
+        let mut published = (*engine.runtime()).clone();
+        published.projects.clear();
+        engine.publish(published);
+        release.notify_one();
+        turn.await.expect("join").expect("turn ends");
+
+        let events = conversation_log(dir.path());
+        let result = events
+            .iter()
+            .find_map(|event| match event {
+                session_event::Event::ToolResultRecorded(result) => Some(result),
+                _ => None,
+            })
+            .expect("the dispatch result");
+        assert_eq!(result.outcome, ToolOutcome::Error as i32);
+        assert!(result.content.contains("arc"), "{}", result.content);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, session_event::Event::SessionCreated(_)))
+                .count(),
+            1,
+            "the removed project creates no child session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bound_session_created_before_a_change_hears_it_on_its_first_turn() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).expect("mkdir proj");
+        let provider = ScriptedProvider::scripted(vec![done_reply("one")]);
+        let (engine, run) = engine_with_tools(&provider, &dir, Registry::new(512));
+        let engine = engine.with_projects(project_view(&root, "arc", "ARC").projects);
+        let session = engine
+            .create_bound_session(&run, "arc", SessionRole::Chat, None)
+            .expect("bound session");
+        engine.seed_boundaries().expect("baseline");
+
+        let mut published = (*engine.runtime()).clone();
+        published.projects.clear();
+        engine.publish(published);
+
+        let (tx, _rx) = channel();
+        engine
+            .continue_session(&run, &session, tx)
+            .await
+            .expect("turn");
+        assert_eq!(
+            notices(&conversation_log(dir.path()), "`arc` project was removed").len(),
+            1,
+            "a session created before the change still hears it"
+        );
     }
 }

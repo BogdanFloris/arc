@@ -17,6 +17,14 @@ pub struct TurnContext {
     pub turn_id: String,
     pub grants: Option<Arc<Grants>>,
     pub command_prefix: Vec<String>,
+    /// The serving snapshot's writable namespaces; the tool's own list is the fallback.
+    pub namespaces: Option<Arc<Vec<String>>>,
+}
+
+impl TurnContext {
+    pub fn namespaces<'a>(&'a self, fallback: &'a [String]) -> &'a [String] {
+        self.namespaces.as_deref().map_or(fallback, Vec::as_slice)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,6 +172,12 @@ pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> String {
 pub struct Registry {
     tools: BTreeMap<String, Box<dyn Tool>>,
     max_tool_result_bytes: usize,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self::new(32 * 1024)
+    }
 }
 
 impl Registry {
@@ -565,6 +579,7 @@ mod tests {
             turn_id: "t-42".to_owned(),
             grants: None,
             command_prefix: Vec::new(),
+            namespaces: None,
         };
         let outcome = registry
             .dispatch("where_am_i", "{}".into(), ctx, &ToolSource::ALL)

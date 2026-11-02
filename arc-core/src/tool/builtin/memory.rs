@@ -306,7 +306,7 @@ impl Tool for MemoryWrite {
                 }
             };
             let relearn = args.relearn;
-            let record = match build_record(args, &self.namespaces, &ctx) {
+            let record = match build_record(args, ctx.namespaces(&self.namespaces), &ctx) {
                 Ok(record) => record,
                 Err(reply) => return reply,
             };
@@ -394,7 +394,7 @@ impl Tool for MemorySupersede {
                     args.id
                 ));
             }
-            let record = match build_record(args.record, &self.namespaces, &ctx) {
+            let record = match build_record(args.record, ctx.namespaces(&self.namespaces), &ctx) {
                 Ok(record) => record,
                 Err(reply) => return reply,
             };
@@ -1076,5 +1076,31 @@ mod tests {
 
     fn namespaces() -> Vec<String> {
         vec!["global".to_owned(), "arc".to_owned()]
+    }
+
+    #[tokio::test]
+    async fn the_serving_snapshot_refuses_a_namespace_its_tool_still_offers() {
+        let dir = TempDir::new().expect("temp dir");
+        let tool = MemoryWrite::new(archive_at(&dir), namespaces());
+        let serving = TurnContext {
+            namespaces: Some(std::sync::Arc::new(vec!["global".to_owned()])),
+            ..TurnContext::default()
+        };
+        let args = || {
+            r#"{"kind":"fact","namespace":"arc","title":"t","summary":"s","body":"b"}"#.to_owned()
+        };
+
+        let stale = tool.execute(args(), serving).await;
+        assert!(!stale.ok, "{}", stale.content);
+        assert!(
+            stale.content.contains("unknown namespace \"arc\""),
+            "{}",
+            stale.content
+        );
+        assert!(stale.memory_events.is_empty());
+
+        let current = tool.execute(args(), TurnContext::default()).await;
+        assert!(current.ok, "{}", current.content);
+        assert_eq!(current.memory_events.len(), 1);
     }
 }
