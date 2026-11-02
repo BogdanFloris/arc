@@ -520,6 +520,7 @@ describe('remote Workspace', () => {
     first.projects = [{ name: 'configured' }, { name: 'empty' }];
     const second = new FakeClient([{ id: 'new', title: 'New host session', project: 'other', source: 2 }], makeHistory('new'));
     second.projects = [{ name: 'other' }];
+    second.models = [create(ModelChoiceSchema, { role: 1, name: 'fresh', model: 'model-c', provider: 'codex' })];
     const clients = [first, second];
     const workspace = new Workspace(null, () => clients.shift() as never, host);
     workspace.initialize(); await tick();
@@ -534,6 +535,7 @@ describe('remote Workspace', () => {
     workspace.saveHost('Other', 'wss://other.test/ws'); await tick();
     expect(workspace.projectOptions).toEqual(['other']);
     expect(workspace.visibleSessions).toMatchObject([{ id: 'new' }]);
+    expect(workspace.newModelChoice).toBe('fresh');
     workspace.dispose();
   });
 
@@ -581,6 +583,39 @@ describe('remote Workspace', () => {
     expect(workspace.messages).toMatchObject([{ content: 'from history' }]);
     expect(workspace.visibleSessions).toMatchObject([{ id: 's1' }]);
     expect(client.historyCalls).toHaveLength(historyCalls);
+    workspace.dispose();
+  });
+
+  it('keeps pushed menus over an older refresh reply still in flight', async () => {
+    const client = new FakeClient();
+    client.projects = [{ name: 'arc' }];
+    const workspace = new Workspace(null, () => client as never, host);
+    workspace.initialize(); await tick();
+    workspace.newConversation();
+    workspace.selectNewProject('arc');
+    workspace.chooseModel('other');
+    workspace.setDraft('unsent draft');
+    const projects = defer<{ name: string }[]>();
+    const models = defer<typeof client.models>();
+    vi.spyOn(client, 'listProjects').mockReturnValueOnce(projects.promise as never);
+    vi.spyOn(client, 'listModels').mockReturnValueOnce(models.promise as never);
+    client.sessions = [{ id: 's1', title: 'Renamed', source: 2 }];
+    workspace.resume(); await tick();
+    client.notification!({ event: { case: 'projectsChanged', value: { projects: [{ name: 'scratch' }] } } } as never);
+    client.notification!({ event: { case: 'modelsChanged', value: { choices: [client.models[0]] } } } as never);
+    await tick();
+    expect(workspace.projectOptions).toEqual(['scratch']);
+    expect(workspace.newProject).toBe('');
+    expect(workspace.newModelChoice).toBe('default');
+    projects.resolve([{ name: 'arc' }]);
+    models.resolve(client.models);
+    await tick();
+    expect(workspace.projectOptions).toEqual(['scratch']);
+    expect(workspace.newProject).toBe('');
+    expect(workspace.availableModels.map((model) => model.name)).toEqual(['default']);
+    expect(workspace.newModelChoice).toBe('default');
+    expect(workspace.draft).toBe('unsent draft');
+    expect(workspace.sessions).toMatchObject([{ id: 's1', title: 'Renamed' }]);
     workspace.dispose();
   });
 

@@ -96,6 +96,8 @@ export class Workspace {
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = 1000;
   private listRequest = 0;
+  private projectVersion = 0;
+  private modelVersion = 0;
   private framePending = false;
   private disposed = false;
 
@@ -723,6 +725,7 @@ export class Workspace {
     const client = this.client, generation = this.generation;
     if (!client || (this.connectionState !== 'connected' && !initial)) return;
     const request = ++this.listRequest;
+    const projectsVersion = this.projectVersion, modelsVersion = this.modelVersion;
     try {
       const [sessions, jobs, projects, models] = await Promise.all([client.listSessions(), client.listJobs(), client.listProjects(), client.listModels()]);
       if (generation !== this.generation || this.client !== client || request !== this.listRequest) return;
@@ -731,8 +734,9 @@ export class Workspace {
         this.notice = '';
       }
       this.remoteSessions = sessions;
-      this.applyProjects(projects);
-      this.applyModels(models);
+      // A list pushed while this reply was in flight is newer than it.
+      if (projectsVersion === this.projectVersion) this.applyProjects(projects);
+      if (modelsVersion === this.modelVersion) this.applyModels(models);
       this.liveJobs = jobs;
       this.sessions = conversationSessions(sessions, { showAbandoned: true });
       this.jobs = jobSummaries(jobs);
@@ -824,10 +828,12 @@ export class Workspace {
       return;
     }
     if (notification.event.case === 'modelsChanged') {
+      this.modelVersion++;
       this.applyModels(notification.event.value.choices);
       return;
     }
     if (notification.event.case === 'projectsChanged') {
+      this.projectVersion++;
       this.applyProjects(notification.event.value.projects);
       return;
     }
