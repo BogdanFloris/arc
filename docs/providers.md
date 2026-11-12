@@ -5,10 +5,12 @@ This file records configuration and measurements, not a live price or terms feed
 
 ## 1. Principles
 
-1. **No vendor lock-in.** Reasoning providers sit behind `Provider`; voice backends are replaceable adapters.
+1. **No vendor lock-in.** Completion providers sit behind `Provider`; the Antigravity agent has a separate session adapter (§6.4 of DESIGN). Voice backends are replaceable adapters.
 2. **ToS-clean only.** Use API keys or subscriptions explicitly open to third-party tools. No whitelist workarounds or consumer OAuth by default.
 
    **Codex exception, decided 2026-09-06:** permit ChatGPT-plan OAuth through Codex, based on OpenAI's public endorsement of third-party harnesses and named support for pi, OpenCode, Cline, and OpenClaw. This decision does not extend to Anthropic or Google. Public endorsement is not a permanent terms guarantee: keep the exception revocable behind `Provider`, and review it when OpenAI's position changes.
+
+   **Official Antigravity harness, decided 2026-11-26:** permit Gemini access by acting as an honestly identified ACP client of the unmodified official `agy acp` binary. The harness, not ARC, owns authentication and Google requests. This is not a Google consumer-OAuth exception for ARC, permission to extract tokens, a private-endpoint gateway, or permission to impersonate an allow-listed editor. Use Google's supported ACP path; do not wrap headless print mode. Initial scope is direct human-started Gemini conversations, not ARC workers or background passes. This is a rollout limit, not a blanket interpretation of Google's terms. Re-evaluate when supported access or terms change.
 3. **Route by role, not difficulty.** Models are configured, not chosen by a runtime classifier.
 4. **Keep prefixes stable.** Long sessions are dominated by cache reads. Pin models; render identity/index first and put volatile context after them.
 5. **Measure cost per completed task**, not price per token.
@@ -50,7 +52,7 @@ choices = ["sol", "astra"]
 
 First choice is default until a durable role selection overrides it. The session model menu creates/forks under a preset; changing the role default is a separate action. Historical code sessions cannot be opened or forked.
 
-Codex defaults to `read`, `bash`, `apply_patch`; other providers to `read`, `bash`, `edit`, `write`. Presets and inline roles may override with `editing = "patch"` or `"replacement"`. The editing interface is pinned at creation too.
+Codex defaults to `read`, `bash`, `apply_patch`; other completion providers to `read`, `bash`, `edit`, `write`. Presets and inline roles may override with `editing = "patch"` or `"replacement"`. The editing interface is pinned at creation too. Antigravity instead owns its native tools and permissions; its ARC bridge exposes only memory/archive tools, not another workspace toolset.
 
 ## 4. Provider-specific operation
 
@@ -78,7 +80,13 @@ The thinking picker offers `default`, `low`, `medium`, and `high` for every Open
 
 Go spillover can use prepaid Zen credit; keep auto-reload off to preserve a hard spending ceiling. Recheck caps and retention before returning to it as the default. The earlier configuration excluded Muse Spark for training on traffic and Grok/Luna for 30-day retention; that was a dated plan policy, not a current provider-wide claim.
 
-**Gemini.** Direct API key. The August measurements below informed the old chat choice; do not assume those capabilities or rates apply to another model.
+**Gemini direct API.** Direct API key. This remains separate from Antigravity and never serves as its silent fallback. The August measurements below informed the old chat choice; do not assume those capabilities or rates apply to another model.
+
+**Antigravity — approved design, not implemented.** Use the genuine official ACP harness under [DESIGN §6.4](DESIGN.md#64-antigravity-session-backend). ARC owns the archive and model pin; the harness owns native execution and active context. Native tool notifications do not satisfy ARC's fsync-before-execution guarantee, and native continuation cannot be rebuilt from ARC's log alone. Initial support excludes jobs, automatic native turns, fork/rewind/import, and ARC compaction. ARC-owned MCP tools retain the ordinary durable execution guarantees.
+
+The [2026-11-26 probe](antigravity-probe.md) used `agy 1.5.13` with ARC's own client identity and cached personal-account sign-in. Gemini replies, model/effort controls, system append, MCP, cancellation, and resume worked. Resume reset the selected model/effort to native defaults: reapply and verify both before generation. The probe did not establish paid allowance consumption or remaining quota. Models and effort choices must come from the live capability/configuration responses intersected with ARC's configured allow-list, not this dated report.
+
+Antigravity executable/profile settings are restart-only; model menus remain live without replacing native processes. Credentials and native session stores remain harness-owned and excluded from ARC backups. Sign in through the official CLI; ARC never reads or refreshes the credentials itself. Missing native state leaves a readable archive, not permission to silently start a replacement conversation.
 
 ## 5. Historical measurements
 
@@ -110,9 +118,9 @@ Revisit when the reason changes, not because the old price table looks attractiv
 
 | Option | Reason |
 | --- | --- |
-| Claude/Gemini consumer OAuth in ARC | No approved exception under principle 2. |
-| Antigravity gateway | Unpublished endpoint; removed after Phase 1. |
-| Approved-tool-only coding plans | ARC is not an approved client. |
+| Claude/Gemini consumer OAuth implemented by ARC | No approved exception under principle 2. Official Antigravity-owned sign-in is distinct. |
+| Antigravity private-endpoint gateway or app impersonation | Still rejected. Official ACP driving the real harness is the approved alternative. |
+| Approved-tool-only coding plans outside a supported client path | No whitelist workarounds. Use an explicitly supported integration, not a fake client identity. |
 | Unexplained flat-rate resellers | Trust, retention, and quantization uncertainty. |
 | Kimi as the old Go default | Measured/planned token consumption exceeded that budget; escalation only. |
 | Reproducing the old Claude subscription at API rates | Subscription subsidy made the price comparison unrealistic. |
@@ -122,6 +130,7 @@ The former blanket rejection of speech-to-speech was superseded by the design no
 ## 7. Review triggers
 
 - Any change to ChatGPT-plan third-party harness permission: re-evaluate principle 2.
+- Any change to official Antigravity ACP access, subscription terms, native context behavior, or the probed system-append extension; rerun the relevant acceptance checks before enabling a changed harness.
 - Provider terms, retention, pricing, or allowance changes; first rate-limit/spend problem on a real task.
 - Reusing Go/DeepSeek: the recorded zero-retention agreement expired August 31, 2026; successor terms are not established by this file.
 - The previously recorded Gemini price change on January 1, 2027, if Gemini returns to the stack; verify rather than rely on the old estimate.

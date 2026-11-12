@@ -7,7 +7,7 @@ This is the architectural authority. Amend it before changing a contract.
 
 ARC is a personal assistant: an always-on Rust daemon, thin clients, durable memory, and replaceable LLM providers.
 
-- One kind of interactive session handles talk, development, recall, and dispatch.
+- One conversation interface handles talk, development, and recall. ARC-managed sessions also support dispatch; backend capabilities make exceptions explicit (§6.4).
 - A matched project supplies context and a working directory, never permissions.
 - A session can delegate independent or away-from-keyboard work to jobs.
 
@@ -34,7 +34,7 @@ Keep the conversation UI's Gruvbox dark palette. Use a shared system sans for me
 
 ## 3. The event log
 
-The log is the source of truth for durable state except the human-owned identity file. `data/log/` holds length-prefixed protobuf events with CRC32 payload checks.
+The log is the source of truth for ARC-owned durable state except the human-owned identity file. `data/log/` holds length-prefixed protobuf events with CRC32 payload checks. Antigravity's native conversation state is an external continuation dependency, not an ARC projection or a second authority for ARC history (§6.4).
 
 1. Durable changes append events; nothing rewrites old bytes.
 2. SQLite, memory, and session trees are deterministic projections, rebuildable from the log.
@@ -48,15 +48,17 @@ The log is the source of truth for durable state except the human-owned identity
 - An encoded event is capped at 16 MiB.
 - v1 fsyncs each append. Sequence numbers are assigned internally; written but unsynced records keep their numbers. A failed writer is rebuilt, never retried. Batching waits for evidence; any future coalescing must flush before turn completion and preserve these rules.
 
-Backup needs the segments and identity file, not SQLite.
+Backup needs the segments and identity file, not SQLite. This restores ARC history and projections, not Antigravity's native continuation state (§6.4).
 
 ### 3.1 Tool-call events
 
 `ToolCallIssued` and `ToolResultRecorded` are separate `SessionEvent` kinds. `MessageAppended` holds displayed text, not calls. Schemas live in `arc-proto`, not duplicate definitions here.
 
+These execution guarantees apply to ARC-owned tools, including calls received through the Antigravity MCP bridge. Native Antigravity actions have a separate observation contract (§6.4); notifications are never promoted to ARC-executed calls.
+
 **Identity and ordering**
 
-- A user message creates a `turn_id`; all events in that turn carry it. There are no turn-start/end events. Legacy empty turn IDs mean one message per turn.
+- A user message creates a `turn_id`; all events in that turn carry it. ARC-managed turns have no turn-start/end events. Legacy empty turn IDs mean one message per turn. Antigravity submission/settlement events additionally group overlapping inputs into a supervised native run (§6.4); session-scoped backend bindings are not legacy empty-turn messages.
 - Filter by session and turn before grouping steps. Assistant text and following calls, before any result, form a step.
 - Each call has a dense step-local `index` starting at 0. Streaming parsers key parallel calls by index.
 - `call_id` is unique across the whole session. Keep the provider's ID unless absent or already logged; mint a replacement in those cases and persist the ID actually used. Replay never regenerates it.
@@ -72,10 +74,10 @@ Recovery does not restart model turns. The next user message resumes the convers
 
 - Bad arguments, tool failures, timeouts, missing tools, and denied access are ERROR results; the model sees them and can continue.
 - Provider, framing, and log-write failures go only to the client. Failed appends abandon the turn.
-- If the model sees it, it is durable; a user-only failure is a wire `Error`.
+- For ARC-controlled transcripts and tools, if the model sees it, it is durable; a user-only failure is a wire `Error`. Antigravity may add unobserved context or tool-result wrappers; ARC durably records its own inputs and outputs without claiming a complete native transcript (§6.4).
 - Unknown outcome values read as UNKNOWN, never ERROR.
 - Cut text uses `MessageAppended.partial`, including token-limited, filtered, and otherwise incomplete model stops. Preserve reported usage and consume queued steering at the boundary. An incomplete stop without visible text or queued input is a visible turn error. Never execute calls from an incomplete completion. Calls are logged only with complete arguments; results arrive whole. Cut tool loops use orphaned calls, not `partial`.
-- The registry caps results before event construction (`max_tool_result_bytes`, initially 32 KiB), keeps its truncation marker inside that cap, and stores exactly what the model saw. It supplies the budget to tools at registration: read pages reserve their continuation footer; Bash shares one budget across both streams' heads, tails, and labels. A read line larger than a page is explicitly cut; Bash can retrieve the omitted bytes. The event cap is a backstop.
+- The registry caps results before event construction (`max_tool_result_bytes`, initially 32 KiB), keeps its truncation marker inside that cap, and stores exactly the result ARC supplies. Completion providers replay that exact result to the model; the Antigravity MCP bridge cannot attest to harness-added wrappers (§6.4). The registry supplies the budget to tools at registration: read pages reserve their continuation footer; Bash shares one budget across both streams' heads, tails, and labels. A read line larger than a page is explicitly cut; Bash can retrieve the omitted bytes. The event cap is a backstop.
 - Credential-using tools return references, not values. Keep credentials out of results before logging; post-hoc regex redaction is not the security boundary.
 
 The projection stores calls/results, turn IDs, outcomes, partial/truncated flags, and tool names. FTS indexes result content but excludes it from default archive search; arguments are not indexed. Revisit that default with real queries.
@@ -90,6 +92,8 @@ Do not hold the engine lock over a model call. Background work snapshots, releas
 
 Sessions form a tree through `parent_session` and `fork_point`. A fork is a new branch; rewind forks at an earlier point. The projection stores parent pointers and clients render the tree. Mainline sessions and branches marked *real* feed memory extraction; abandoned branches remain archive-searchable.
 
+Initial Antigravity sessions support new conversations and native resume, not forks, rewind, or cross-backend history import (§6.4).
+
 A cut reply is logged with `partial = true`. Client errors are not archived as messages.
 
 ### 4.1 Jobs
@@ -98,7 +102,7 @@ A job is a child session with its own role, tools, and budget, not a separate tr
 
 - Every session runs as a supervised task in arcd, with one live turn per session. Connections subscribe and may disconnect without stopping the turn.
 - Dispatch always creates a new child, even when a finished job exists in the same project, and returns its ID immediately. Continue queues a follow-up in a running job or resumes a finished job with its existing context; neither call polls for results. The supervisor starts a dispatched job after the tool result is durable, without waiting for the parent's turn to end. Continue/cancel take effect at the same boundary.
-- User messages, parent steers, and child handbacks reach live turns at the next step boundary. Into an idle session, they start a turn.
+- User messages, parent steers, and child handbacks reach live ARC-managed turns at the next step boundary. Into an idle session, they start a turn. Native input boundaries and human-started-only execution follow §6.4.
 - Jobs cannot dispatch, continue, or cancel other jobs. The tree below a user-opened session is one level deep.
 - Jobs stay pinned to role and provider (§6.1).
 - Budget enforcement remains dormant during daily-use calibration; dispatch does not ask the model for budgets. Restore enforcement only when spend data supports useful limits.
@@ -113,18 +117,18 @@ Direct sessions and jobs have no role-specific coding preamble. The human-owned 
 
 ### 4.2 Workspaces
 
-Projects are context, not permissions. Each configured project has a name, root, and description. The longest canonical root prefix selects the project for a local launch. All interactive sessions, including those without a configured project, have the same tools. Dispatched jobs can select configured projects; `analyze` is an instruction, not enforced read-only access. Historical grants remain in the event schema for replay but do not gate tools.
+Projects are context, not permissions. Each configured project has a name, root, and description. The longest canonical root prefix selects the project for a local launch. ARC-managed interactive sessions, including those without a configured project, have the same tools. Antigravity supplies its own native workspace tools and permissions (§6.4). Dispatched jobs can select configured projects; `analyze` is an instruction, not enforced read-only access. Historical grants remain in the event schema for replay but do not gate tools.
 
 ### 4.3 Tools, sources, and containment
 
-Tool sources determine both advertised and executable tools:
+For the ARC-managed agent loop, tool sources determine both advertised and executable tools:
 
 - **Builtin:** memory and archive (§5.5).
 - **Jobs:** dispatch, continue, cancel; only in user-opened sessions.
 - **Web:** shared `web_search` and `web_fetch` tools for non-archivist OpenCode Go sessions. Codex and Gemini retain their provider-hosted search/grounding paths.
 - **Workspace:** `read`, `bash`, and a pinned editing interface for every session.
 
-MCP/device sources wait for the phase that needs them.
+The Antigravity backend exposes ARC memory and archive tools through a session-bound MCP bridge (§6.4). General MCP discovery and device sources remain deferred.
 
 Codex defaults to `apply_patch`; other providers to `edit` and `write`. Presets or inline roles may override with `editing = "patch"` or `"replacement"`. Record the choice at session creation. Legacy sessions use their pinned provider, or the serving provider if unpinned.
 
@@ -140,7 +144,7 @@ Shared web tools use provider-independent HTTP services and bounded plain-text r
 
 ### 4.4 Compaction
 
-Compaction changes the provider transcript, never history.
+ARC-managed compaction changes the provider transcript, never history. It does not run on Antigravity sessions. Native context management is opaque; neither a native `/compact` response nor a context-size change becomes `SessionCompacted` (§6.4).
 
 - `SessionCompacted` stores covered sequence, summary, prompt version, and model. Replay substitutes the summary through that sequence and retains the rest verbatim, without another model call. Archive and TUI history remain complete.
 - Trigger from the latest step's reported prompt tokens against a fraction of the configured window, never cumulative turn usage.
@@ -169,7 +173,7 @@ Pictures are durable message content, not file references. `MessageAppended` sto
 
 Provider support is explicit. Codex sends `input_image` data URLs alongside `input_text`, omitting optional `detail` to match its Responses Lite builder. Other providers reject pictures until implemented. Inline previews, clipboard input, generated pictures, and model-side image reading are outside this slice.
 
-**Session status.** The header shows the latest completed step's context reading. `ContextMeasured` durably records input tokens, window, and threshold. Forks start unmeasured; compaction invalidates old readings. Codex allowance is transient telemetry shared by credential, with short caching and bounded waits; stale/unknown stays explicit. Status refreshes independently of streaming; allowance failures never fail turns. Reset times and observation age appear in `:status`. Never log credentials or raw account responses.
+**Session status.** The header shows the latest completed step's context reading. `ContextMeasured` durably records input tokens, window, and threshold for ARC-managed execution. Antigravity uses a separate typed backend-context event for reported current usage/window from `usage_update`, with no ARC compaction threshold. Do not reuse aggregate turn usage or silently substitute a configured window for the native reported window (§6.4). Forks start unmeasured; compaction invalidates old readings. Codex allowance is transient telemetry shared by credential, with short caching and bounded waits; stale/unknown stays explicit. Status refreshes independently of streaming; allowance failures never fail turns. Reset times and observation age appear in `:status`. Never log credentials or raw account responses.
 
 ### 4.6 Configuration is live
 
@@ -179,7 +183,7 @@ Provider support is explicit. Codex sends `input_image` data URLs alongside `inp
 
 **Validate first, publish atomically.** One attempt reads and parses the whole file, validates it, and builds the entire derived bundle: provider clients and role menus, tool registry and schemas, project map and list, memory namespaces, result budget, compaction fraction, consolidation settings. Only a complete bundle is published, by swapping one shared snapshot that readers clone at a boundary. Any failure before the swap — invalid TOML, a choice naming a missing preset, a relative project root, a missing default credential — leaves the previous snapshot serving and logs one line per distinct content: a safe category, the config location, and the offending key names. Never the parser or provider message, the source text, an endpoint, a URL, or any value that could carry a credential; reload failures are not a secret leak path. A running daemon never falls back to defaults or to a partly valid file. The daemon log is the required observable; no new client message is needed for correctness.
 
-**Restart-only settings.** The config path, `data_dir`, `bind`, and every `[llama]` setting — and therefore whether the sidecar runs — are fixed when the process starts. Everything else is live: roles, models, projects, `allowed_origins` for new handshakes, `max_tool_result_bytes`, `[compaction]`, and `[consolidation]`. An attempt that changes a restart-only setting publishes nothing, including its otherwise live edits, and warns that a restart is required: one file is one bundle, never half-applied. Reload never starts or stops `llama-server`, and a bundle that would need a sidecar this process did not start fails preparation. Identity is read at startup only; provider clients are rebuilt with each published bundle, so rotating a key file needs a config change or a restart.
+**Restart-only settings.** The config path, `data_dir`, `bind`, every `[llama]` setting, and the Antigravity executable/profile settings are fixed when the process starts. Everything else is live: roles, models, projects, `allowed_origins` for new handshakes, `max_tool_result_bytes`, `[compaction]`, and `[consolidation]`. An attempt that changes a restart-only setting publishes nothing, including its otherwise live edits, and warns that a restart is required: one file is one bundle, never half-applied. Reload never starts or stops `llama-server`, and a bundle that would need a sidecar this process did not start fails preparation. Identity is read at startup only; provider clients are rebuilt with each published bundle, so rotating a key file needs a config change or a restart. Antigravity processes and session bindings belong to the daemon supervisor, not the reload bundle; publishing model or project changes never replaces a live native conversation.
 
 **Boundaries.** A turn begins from one published snapshot and keeps it until the turn ends: provider client, pinned model, effective thinking level, editing interface, tool schemas and result budget, project context and working directory, and the archivist runners and thresholds compaction may use. Reload never rewrites a recorded pin (§6.1): provider, model, preset name, thinking snapshot, and editing interface stay as recorded, and changing models stays an explicit fork. New sessions, forks, dispatches, continuations, and standalone background passes — titling, consolidation — take the snapshot current when they start; an active turn's model and tool calls keep theirs.
 
@@ -281,7 +285,7 @@ Search cheaply, then read targeted context. Archive ranges cap at 8 KiB of JSON 
 
 ## 6. Providers
 
-Reasoning providers implement `Provider` in `arc-core`. Normalize tool-calling and system-prompt differences there, not in clients.
+Completion providers implement `Provider` in `arc-core`; ARC owns their tool loop. Antigravity uses a separate session backend at the supervised-turn boundary (§6.4). Normalize provider and backend differences in arc-core, not in clients.
 
 ### 6.1 Roles
 
@@ -296,7 +300,7 @@ Routing is static configuration, not a difficulty classifier. Requests and spans
 **Menus and pins**
 
 - `[models]` presets and role `choices` define allowed models. First choice is default until `RoleModelSelected` records another; removed defaults fall back to the first configured choice.
-- Defaults affect new sessions and forks, never open sessions. Sessions record role, preset, provider, and model. Missing presets/credentials or pin mismatches fail explicitly, without provider fallback. Live config edits follow §4.6 and never rewrite a recorded pin.
+- Defaults affect new sessions and forks, never open sessions. Sessions record role, preset, provider or agent backend, and model. Missing presets/credentials or pin mismatches fail explicitly, without provider fallback. Live config edits follow §4.6 and never rewrite a recorded pin.
 - Forks keep role but take an explicitly requested preset or the current default, paying one cache miss.
 - A session snapshots its configured preset's initial thinking effort at creation. Its effective effort is the latest session thinking override, if any, otherwise that snapshot. Legacy sessions without recorded effort use the provider's established legacy behavior; do not guess a compatibility mapping.
 - The per-session thinking picker offers only levels supported by the pinned model. Unsupported levels are disabled or hidden; never silently map a selected level to another level or to off. Changing effort appends a session event and affects the next user turn only; it cannot alter an active turn. It never changes the model. An explicit model-menu choice resets effort to that preset, even when the model is unchanged. A same-model fork without an explicit choice inherits the effective effort at its fork point; a fork under a different model uses its selected preset.
@@ -313,17 +317,67 @@ Local inference uses a supervised llama.cpp `llama-server` over OpenAI-compatibl
 
 Hosted providers use reqwest/rustls HTTP/SSE, never vendor SDKs. Auth is replaceable: API keys plus the single Codex OAuth exception in [provider principle 2](providers.md#1-principles). `arcd login codex` writes under `data/secrets/`; refresh updates credentials without logging them. Secret storage is mode 0700 and excluded from backups.
 
-The log records the model that actually ran.
+The Antigravity backend instead launches the unmodified official `agy acp` executable over stdio. The harness owns Google sign-in, credentials, refresh, and network requests. This is not permission for ARC to implement Google consumer OAuth or call Antigravity's private endpoints. No vendor SDK is introduced.
+
+For completion providers, the log records the model that ran. For Antigravity, record the verified exposed model/effort selection and any reported change; this does not attest to unreported internal routing.
 
 ### 6.3 The concrete stack is dated
 
 [providers.md](providers.md) holds dated configuration, measurements, and review triggers. Keep model prices and plan choices out of the architecture.
+
+### 6.4 Antigravity session backend
+
+**Approved design, not yet implemented.** ARC acts as an honestly identified ACP client of the real Antigravity harness. The [2026-11-26 probe](antigravity-probe.md) establishes capabilities and gaps; it is not a subscription-terms guarantee. Keep this backend distinct from direct API-key Gemini.
+
+**Ownership and scope.** Antigravity owns its agent loop, native tools, permissions, and active context. ARC owns the conversation identity, user input, observed history, model pin, memory, and process supervision. A session adapter in arc-core drives ACP; arcd owns child processes and runtime handles. Existing completion providers and their loop remain unchanged. Do not build a generic external-agent framework before another backend needs one.
+
+Initially the backend serves only direct, human-started interactive `assistant` sessions using explicitly configured Gemini models. Reject its use for `executor`, `archivist`, ARC-generated titles, extraction, compaction, scheduled turns, and automatic system-started turns. Do not expose ARC dispatch/continue/cancel tools through this backend. Background memory extraction and titling may still inspect its logged history using the existing allowed runners; that does not invoke Antigravity. This is rollout scope, not a claim that Google prohibits every other use.
+
+**Process and configuration.** Launch one supervised ACP process per open native conversation, lazily, with the recorded working directory and a scrubbed environment. Do not pool conversations or share mutable protocol state. An idle process may close only at a settled turn boundary; later use resumes the same native session. Daemon shutdown terminates its process groups. Native profiles and session stores remain harness-owned, outside ARC's backed-up state; never parse credential files or native databases to implement continuation.
+
+The executable and supported profile location are file configuration and restart-only (§4.6). Model presets and role choices remain live and pinned as usual. ARC identifies itself as ARC, not another editor. Select the harness's personal-account authentication method explicitly; do not inherit API-key or ADC environment variables. Offer no endpoint, credential-extraction, or impersonation override, and never use `--dangerously-skip-permissions`. Missing sign-in fails explicitly and points to official interactive login; it never selects API-key billing or another provider.
+
+**Setup, context, and pins.** Negotiate capabilities before use. Configured model choices are an allow-list, not all models the account advertises. Set the configured model, discover its supported effort levels, apply the recorded effective effort and native `default` permission mode, and verify the returned state before every new or resumed turn. Fail on unsupported controls or a mismatch; native defaults never override an ARC pin. Unexpected model drift during a turn interrupts it and is reported, never silently accepted.
+
+Supply ARC's identity, retrieval/capture rules, and initial distilled-record index through the negotiated system-append capability. At turn boundaries, use supported, source-labelled context blocks for index updates, project context, `AGENTS.md`, and durable notices without relabelling them as fresh human instructions. An updated index supersedes the earlier snapshot; memory tools still validate current state. Send the applicable instructions on creation and reattachment; refuse operation if they cannot be applied. Preserve authored sources in ARC's log. A successful request alone is not proof that the native prompt contains those instructions: creation and fresh-process resume require behavioral acceptance, repeated when relevant capabilities or versions change.
+
+**Durable binding and submission.** Additive protobuf events record backend identity, native session binding, input submission, and native-run settlement. Append the binding before sending user input; append each user message and its submission intent before its ACP write. Each input retains its own `turn_id` and submission identity; the initiating input also identifies the supervised run to which steering belongs. Session bindings carry no message turn semantics. Native session identifiers are opaque references, not credentials. They may identify only an ARC-created conversation under the configured profile. Log replay reconstructs these references and ARC history without launching the harness or reading native state.
+
+A run settles only after all submitted ACP prompt requests have terminal responses and its bridge calls have terminal results. Record completed, cancelled, or interrupted/uncertain settlement distinctly, together with input-response associations; do not infer settlement from text presence. A valid empty `end_turn` is durably completed; a lost response is uncertain. A native execution boundary is the harness's reported transition between work on submitted inputs, not an ARC-controlled tool step. Uncorrelated text/activity belongs to the run, not a guessed individual input.
+
+A crash or broken transport after submission leaves delivery or outcome uncertain. Through the normal append path, close each unsettled native turn with one interruption/uncertainty record; retain partial observed text. Index rebuild appends nothing. Never resend input, restart a turn, re-execute tools, or invent a new native session automatically. A later explicit user turn may resume the recorded native session after the uncertainty is made visible and the previous process has ended. Missing or inaccessible native state leaves a readable, non-resumable archive; do not seed a replacement from a summary and call it a resume. Native history replay may help diagnose divergence, but is not appended as new messages or used to reconstruct missing ARC events or authorship.
+
+An append failure stops forwarding input, bridge results, and permission approvals; cancel or terminate the native process. It may already have acted. Report the failure and retain uncertainty when the writer can append again; never imply rollback.
+
+**Native activity is observation, not execution.** Persist bounded, validated ACP activity with backend ownership, native call identity, reported status, and explicit missing/truncated input or output. Cap retained details using the serving result budget; initial native observation details are not FTS-indexed. Represent them separately from `ToolCallIssued`/`ToolResultRecorded`; do not fabricate results, exact execution ordering, `changed_paths`, or a successful action from a notification. Native actions may precede observation and may have no observable result. Rebuild reproduces only recorded observations; it cannot reconstruct the full native transcript or workspace effects.
+
+ARC's fsync-before-execution, result-budget, and orphan-closing guarantees still apply to every ARC-executed tool. They explicitly do not apply to Antigravity's native tools, hidden prompt material, result wrappers, or internal context changes. An interrupted native activity with no observed outcome stays unknown, not failed or safe to retry. This exception does not weaken §3.1 for other backends.
+
+**ARC tools through MCP.** Expose only memory and archive tools through a private, session-bound stdio MCP bridge. A supervisor-issued private runtime registration, not a session identifier supplied on a command line, grants access to the live session/run. Keep registration credentials out of command arguments, durable configuration, and logs; no public MCP listener. This is process binding, not a sandbox against other code running as the same user. Reject calls without an eligible run. Reuse the registry's schema checks, namespace validation, result caps, source attribution, tracing, and append path: fsync `ToolCallIssued` before execution and `ToolResultRecorded` before returning the bounded result to the harness. Each MCP request is its own issuance batch, associated with the native run rather than an inferred native model step; native sessions never enter completion-transcript reconstruction. Never infer correspondence between an MCP request and an ACP activity by timing or tool name; correlate only when a reliable identity is available. Memory/archive retrieval has the same hosted-provider egress scope as ARC's existing tools, not permission to read credential stores or bypass output controls.
+
+Bridge disconnects do not justify rerunning effects. A proven duplicate request on the same registered channel waits for or is refused alongside its in-flight original; a completed duplicate may return the durable result. A matching name/arguments or reused request id on a different channel proves nothing. On cancellation, disconnect, or process termination, stop admitting calls and quiesce existing bridge tasks before another run. Record exactly one terminal result for each issued call: its known result, or UNKNOWN if execution cannot be established. Late completions never overwrite a terminal result or reach a subsequent run. Make no exactly-once promise across native reconnects. The bridge records the exact result it supplied, not any timestamps or other wrappers Antigravity subsequently adds. Native activity observations and ARC bridge calls must not be counted as two executions.
+
+**Permissions and interaction.** Native permission rules still govern native tools; some actions require no callback. Track each ACP permission request separately by native request identity, ARC session, and run, including concurrent requests. Surface it to capable clients and accept at most one allow-once or deny-once answer; stale, duplicate, cross-session, and ended-run answers are rejected. Persist the decision before replying; it records approval, not execution. No capable client, cancellation, or expiry of a bounded supervisor wait cancels/denies the request visibly. Never approve because a progress notification arrived. Do not rewrite native permission settings or let slow observers block ordinary execution/cancellation.
+
+Keep one supervised native run per conversation. Persist steering before forwarding it, retain each input's turn/submission identity, and describe it as queued until a native boundary; it is not guaranteed to interrupt generation. Associate overlapping ACP prompt responses with that run without duplicating user messages, text, or usage. Do not infer which prompt caused an uncorrelated notification or treat the first completed prompt response as proof that the run ended. Cancellation ends only when ACP reports it or the supervisor terminates an unresponsive process and outstanding bridge calls are settled. Retained cut text uses `MessageAppended.partial`; forced termination also records uncertainty. An acknowledgement or timeout never proves that native side effects stopped or were undone. Empty `end_turn` after denied permission or a native command is a valid native outcome, not fabricated assistant text.
+
+**History and context limits.** Initial support excludes forks, rewind, model-menu forks, cross-backend import, and ARC manual/automatic compaction. Reject these operations before appending a new branch or sending native input; clients disable those controls, including model changes on an existing native session, keep drafts, and explain how to start a separate conversation. These restrictions apply in either direction when a fork would involve native state. Do not simulate an exact fork by serializing history into a new user prompt. Advertised image or terminal-client capabilities remain disabled until their own end-to-end acceptance passes; the initial client supplies text context and the MCP bridge, not filesystem or terminal delegation.
+
+Native context management remains native. Preserve observed activity or context readings without calling them `SessionCompacted` or claiming the full model context was archived. Show reported `usage_update` context separately from aggregate prompt-response usage. Missing counters, monetary cost, allowance, and reset times remain unknown. Retain usage with its reported scope; aggregate it only when disjoint calls or an authoritative cumulative reading are established. Otherwise combined usage stays unknown rather than summing potentially overlapping steering responses. Do not infer paid subscription consumption from successful sign-in or tier labels.
+
+**Privacy, recovery, and clients.** Never copy raw ACP frames, native logs, stderr, credential responses, or native reasoning into ARC's durable state, traces, backups, or fixtures. Keep any required native log in private, disposable storage outside ARC's event log and backup paths. Select and bound safe display fields before logging; unknown payloads retain only a safe kind/status and an omission marker. Backend errors stay explicit and secret-safe. Pending native permission requests are client interaction, never instructions for ARC to execute a supplied command.
+
+ARC backup/restore includes the log and identity, hence the binding and observed archive, but excludes the native profile, credentials, and native session store. Restoring ARC alone cannot promise native continuation. Clients show backend capabilities, observed activity, pending permissions, and interrupted/unavailable continuation distinctly. Disabled fork/compaction controls must not imply lost history. Existing wire messages must not misrepresent observations as ARC execution; define additive events and client messages in arc-proto before implementation.
+
+**Acceptance before enabling a preset.** Test honest identity and personal-account auth; model/effort restoration after process restart; required context; a durable memory call through MCP; native reads/edits with absent results; permission denial and cancellation; client disconnect; process crashes around submission and bridge execution; replay with the native store absent; restore as a readable archive; rejected fork/import/compaction without side effects; usage with missing counters and steering; and secret-safe errors. Trace ACP lifecycle, turns, native observations, and bridge execution separately without logging payloads. Verify allowed subscription access and allowance reporting separately from protocol success; the probe did not establish billing.
 
 ## 7. Wire protocol and clients
 
 `wire.proto` defines protobuf over localhost WebSocket. Remote access uses Tailscale. arcd accepts browser WebSocket handshakes only from explicitly configured exact origins; Origin-bearing requests are denied by default. Requests without Origin remain available to native clients. This is browser-origin protection, not authentication; network access must remain limited to trusted tailnet clients.
 
 Send with empty session ID to create a session. Clients stream text/tool events and query history, metadata, jobs, and status. A local launch under a configured root starts a session in that project; elsewhere it starts an unscoped session. A local unmatched directory is recorded on session creation as its working directory and supplies `AGENTS.md` when present.
+
+Backend capabilities constrain these controls. Antigravity sessions add native activity and permission presentation, and initially reject fork, rewind, existing-session model changes, import, and ARC compaction as specified in §6.4. Existing client descriptions below otherwise describe ARC-managed execution.
 
 **Answer rendering.** The web/PWA typesets supported LaTeX math with locally bundled KaTeX; the TUI uses readable text notation. Math and citation rendering preserve code examples and never enable arbitrary HTML or unsafe links. Both clients show search queries and opened URLs when the provider supplies them, including actions that arrive only with the completed tool response.
 
@@ -390,7 +444,7 @@ Choose the speaking voice through use, separately from writing voice. Record bac
 
 ## 8. Observability: Perfetto
 
-Trace LLM calls, tools, memory operations, consolidation, and jobs. Role, job ID, latency, and token use diagnose live work. Richer cost attribution waits for trace evidence.
+Trace LLM calls, tools, memory operations, consolidation, and jobs. Trace Antigravity process/session lifecycle, native turns and activity, and ARC MCP execution separately (§6.4); never present an observation span as proof that ARC executed an action. Role, job ID, latency, and token use diagnose live work. Richer cost attribution waits for trace evidence.
 
 ## 9. Robotics (future)
 
@@ -400,16 +454,19 @@ Design confirmation against the real actuator. UNKNOWN outcomes cannot be retrie
 
 ## 10. Security, backup, and running
 
-- `arcd/arcd.service` is an always-on systemd user unit. SIGTERM stops cleanly; the control group kills the sidecar on any daemon exit.
-- Runtime state stays in one data directory: checkout `data/`, installed `~/.local/state/arc/`. Installed config is `~/.config/arc/arc.toml`; arcd re-reads it while running (§4.6).
-- Rustic backs up `log/` and `identity.md` with repository encryption. Exclude rebuildable index/traces and credentials.
-- Credentials use OS keychain or protected secrets storage under the data directory. Never include them in log, traces, fixtures, or backups.
+- `arcd/arcd.service` is an always-on systemd user unit. SIGTERM stops cleanly; the control group kills sidecar and ACP children on any daemon exit.
+- ARC-owned runtime state stays in one data directory: checkout `data/`, installed `~/.local/state/arc/`. Antigravity's harness-owned profile is external (§6.4). Installed config is `~/.config/arc/arc.toml`; arcd re-reads it while running (§4.6).
+- Rustic backs up `log/` and `identity.md` with repository encryption. Exclude rebuildable index/traces, credentials, and Antigravity profiles/native state. Native sessions restore as archives unless their external continuation state remains available (§6.4).
+- ARC-managed credentials use OS keychain or protected secrets storage under the data directory; Antigravity credentials stay in its harness-owned profile (§6.4). Never include credentials in log, traces, fixtures, or backups.
 - Workspace tools inherit a scrubbed environment, not arcd's credentials. This does not sandbox Bash or prevent access to files the user can read (§4.3).
+- Antigravity's native tools and permission rules are harness-owned (§6.4). Scrubbing its launch environment prevents daemon credential inheritance; it does not sandbox the harness or its native tools.
 - WebSocket binds localhost; Tailscale supplies remote access. Configure browser origins with `allowed_origins` in `arc.toml`; the default is empty. Origin checks do not authenticate native clients.
 
 ## 11. Phases
 
 ARC is in Phase 4. Text web/mobile access is deployed; backup/restore and installed-phone acceptance remain unfinished. Voice is deferred indefinitely.
+
+The Antigravity backend (§6.4) is approved parallel work, not a new phase or a replacement for the remaining Phase 4 recovery and phone acceptance.
 
 | Phase | Scope and exit |
 | --- | --- |

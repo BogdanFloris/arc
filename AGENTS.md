@@ -10,6 +10,8 @@ Write and speak in plain English. Say only what the reader needs. Lead with the 
 
 Phase 4 — remote + recovery. See docs/DESIGN.md §11. The web/mobile client is deployed; backup/restore and installed-phone acceptance remain unfinished. Voice is deferred indefinitely.
 
+The Antigravity session backend is approved parallel work, not yet implemented; follow DESIGN §6.4. It does not replace the remaining Phase 4 acceptance.
+
 ## Workspace
 
 - `arc-proto` — protobuf schemas + prost-generated types. The ONLY place serialized formats are defined. `.proto` files in `arc-proto/proto/`, package `arc.v1`.
@@ -30,15 +32,15 @@ Assistant logic goes in `arc-core` unless it is genuinely binary-specific wiring
 
 ## Invariants — never violate
 
-1. **Append-only.** Durable state changes ONLY by appending an `Event` to the log. Never edit or rewrite log bytes. Hand-edits and migrations are events too.
-2. **Everything else is a projection.** SQLite index, memory state, session trees must be deterministic replays of the log. Any code that writes projection state outside replay is a bug.
+1. **Append-only.** ARC-owned durable state changes ONLY by appending an `Event` to the log. Never edit or rewrite log bytes. Hand-edits and migrations are events too. Antigravity's harness-owned continuation state is the explicit external dependency in `docs/DESIGN.md` §6.4, not an ARC projection.
+2. **ARC views are projections.** SQLite index, memory state, session trees must be deterministic replays of the log. Any code that writes projection state outside replay is a bug. Replay never reads Antigravity's native store or launches its harness.
 3. **Additive schemas.** Never renumber, remove, or repurpose a proto field. Old events must always decode. Reserve numbers when deprecating.
-4. **No vendor SDKs.** Providers are plain HTTP + SSE via reqwest behind the `Provider` trait. Auth is a swappable layer: API keys, plus the one OAuth exception `docs/providers.md` principle 2 records (Codex). No other OAuth without amending that principle first.
+4. **No vendor SDKs or impersonation.** Completion providers are plain HTTP + SSE via reqwest behind `Provider`. API keys and the Codex OAuth exception remain the only ARC-owned auth paths. Antigravity has a separate session backend through the unmodified official `agy acp`; the harness owns Google auth. Never extract its credentials, call private Google endpoints, impersonate another client, or disguise its native actions as ARC-executed tools. Follow `docs/DESIGN.md` §6.4 before implementation.
 5. **Secrets never touch the log**, backups, traces, or test fixtures.
 6. **Memory is tools, not injection.** Identity and the distilled-record index enter automatically; project name/description and an available `AGENTS.md` are local context, not memory.
 7. **Identity file is human-owned.** Code may propose edits in session output; it never writes `data/identity.md`.
 8. **Tools run as the user.** Project roots supply context and a Bash working directory, not access restrictions. File tools accept absolute paths anywhere the daemon user can reach. Tools run with a scrubbed environment: arcd keeps credentials and child tools never inherit them.
-9. **Sessions are pinned to one provider.** Role is chosen at session or job creation and does not change for its lifetime. A mid-session model swap discards the prompt cache, which is ~96% of the workload.
+9. **Sessions are pinned to one provider or agent backend.** Role is chosen at session or job creation and does not change for its lifetime. Antigravity resumes must reapply and verify the recorded model/effort; initial native sessions cannot fork or import history (§6.4). A mid-session model swap discards the prompt cache, which is ~96% of the workload.
 
 ## Conventions
 
