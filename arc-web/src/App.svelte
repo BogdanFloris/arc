@@ -373,7 +373,7 @@
               <details class="tool tool-call">
                 <summary aria-label={`Tool activity: ${tool.name}${detail ? `, ${detail}` : ''}`}>
                   <svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 6 5 5-5 5m8 0h6"/></svg>
-                  <span class="tool-name" title={detail ? `${tool.name}: ${detail}` : tool.name}>{tool.name}{#if detail}<span class="tool-detail"> {detail}</span>{/if}</span>
+                  <span class="tool-name" title={detail ? `${tool.name}: ${detail}` : tool.name}>{tool.name}{#if detail}<span class="tool-detail">{' '}{detail}</span>{/if}</span>
                   <span class="tool-label">{tool.state === 'running' ? 'running' : tool.state === 'failed' ? 'failed' : 'output'}</span>
                   <svg class="tool-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>
                 </summary>

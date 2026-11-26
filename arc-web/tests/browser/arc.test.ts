@@ -472,6 +472,24 @@ test('legacy browser state migrates without retrying uncertain input', async ({ 
   expect(server.sent.some((frame) => frame.msg.case === 'sendMessage')).toBe(false);
 });
 
+test('tool names stay separated from search links at mobile width', async ({ page }) => {
+  const server = daemon();
+  const url = 'https://example.com/release-notes';
+  server.setHistory(create(SessionHistorySchema, { sessionId: 'chat-1', entries: [
+    create(HistoryEntrySchema, { seq: 1n, entry: { case: 'toolCall', value: {
+      callId: 'web-1', name: 'web_search', argumentsJson: JSON.stringify({ url }),
+    } } }),
+    create(HistoryEntrySchema, { seq: 2n, entry: { case: 'toolResult', value: {
+      callId: 'web-1', outcome: ToolOutcome.OK, content: 'Release notes',
+    } } }),
+  ] }));
+  await page.routeWebSocket('ws://127.0.0.1:8787', (route) => server.attach(route));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await addHost(page);
+  await expect(page.locator('.tool-call .tool-name')).toHaveText(`web_search ${url}`);
+});
+
 test('consecutive tool calls have compact spacing while touch disclosures remain reachable', async ({ page }) => {
   const server = daemon();
   server.setHistory(create(SessionHistorySchema, { sessionId: 'chat-1', entries: [
