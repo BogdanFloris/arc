@@ -298,9 +298,7 @@ async fn request(
                 .and_then(|()| engine.model_list())
                 .map(server_frame::Msg::ModelList)
         }
-        Some(client_frame::Msg::CreateSession(create)) => {
-            Ok(create_session(engine, supervisor, &create))
-        }
+        Some(client_frame::Msg::CreateSession(create)) => Ok(create_session(engine, &create)),
         Some(client_frame::Msg::CancelTurn(cancel)) => {
             Ok(if supervisor.cancel(&cancel.session_id) {
                 accepted(cancel.session_id)
@@ -578,12 +576,7 @@ async fn compact_session(
     }
 }
 
-fn create_session(
-    engine: &Engine,
-    supervisor: &Supervisor,
-    create: &CreateSession,
-) -> server_frame::Msg {
-    let view = engine.runtime();
+fn create_session(engine: &Engine, create: &CreateSession) -> server_frame::Msg {
     let role = SessionRole::try_from(create.role).unwrap_or(SessionRole::Unspecified);
     if role != SessionRole::Chat {
         error_frame(
@@ -595,21 +588,18 @@ fn create_session(
             "unsupported",
             "the project registry is retired; leave project empty and pass the working directory",
         )
-    } else if let Some(runner) = supervisor.chat_runner_in(&view) {
-        engine
-            .create_session_with_directory_in(
-                &view,
-                &runner,
-                &create.choice,
-                &create.working_directory,
-                &create.thinking,
-            )
-            .map_or_else(session_error, accepted)
     } else {
-        error_frame(
-            "no_runner",
-            format!("no runner is configured for the {} role", role_label(role)),
-        )
+        engine
+            .chat_runner()
+            .and_then(|runner| {
+                engine.create_session_with_directory(
+                    runner,
+                    &create.choice,
+                    &create.working_directory,
+                    &create.thinking,
+                )
+            })
+            .map_or_else(session_error, accepted)
     }
 }
 
@@ -777,7 +767,7 @@ fn flow(connected: bool) -> ControlFlow<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::VecDeque;
     use std::sync::Mutex as StdMutex;
 
     use arc_core::log::Log;
@@ -786,7 +776,6 @@ mod tests {
         AccountAllowance, AllowanceWindow, CompletionDelta, CompletionRequest, CompletionStream,
         Error as ProviderError, Message, Provider, Stop, Thinking, ToolCall,
     };
-    use arc_core::runtime::View;
     use arc_core::session::{Engine, Runner};
     use arc_core::store::Store;
     use arc_core::testkit::{Canned, ScriptedProvider, Step, done_reply, replay_log, usage};
@@ -913,13 +902,13 @@ mod tests {
         }
 
         async fn with_tools(script: Script, registry: Registry) -> Self {
-            Self::with_seed_menus(script, registry, Vec::new(), None).await
+            Self::with_seed_catalog(script, registry, Vec::new(), None).await
         }
 
         async fn with_chat_provider(chat_provider: Arc<dyn Provider>, registry: Registry) -> Self {
             let runner = default_runner(chat_provider);
-            let menus = BTreeMap::from([(SessionRole::Chat, vec![(runner.model.clone(), runner)])]);
-            Self::with_seed_menus(Script::Echo, registry, Vec::new(), Some(menus)).await
+            let catalog = vec![(runner.model.clone(), runner)];
+            Self::with_seed_catalog(Script::Echo, registry, Vec::new(), Some(catalog)).await
         }
 
         async fn with_menu(
@@ -944,13 +933,7 @@ mod tests {
                     )
                 })
                 .collect();
-            Self::with_seed_menus(
-                Script::Echo,
-                registry,
-                Vec::new(),
-                Some(BTreeMap::from([(SessionRole::Chat, model_choices)])),
-            )
-            .await
+            Self::with_seed_catalog(Script::Echo, registry, Vec::new(), Some(model_choices)).await
         }
 
         async fn with_seed_for_test(
@@ -958,14 +941,14 @@ mod tests {
             registry: Registry,
             events: Vec<Event>,
         ) -> Self {
-            Self::with_seed_menus(script, registry, events, None).await
+            Self::with_seed_catalog(script, registry, events, None).await
         }
 
-        async fn with_seed_menus(
+        async fn with_seed_catalog(
             script: Script,
             registry: Registry,
             events: Vec<Event>,
-            supplied_menus: Option<BTreeMap<SessionRole, Vec<(String, Runner)>>>,
+            supplied_catalog: Option<Vec<(String, Runner)>>,
         ) -> Self {
             let dir = TempDir::new().expect("temp dir");
             let mut log = Log::open(dir.path()).expect("open log");
@@ -979,17 +962,13 @@ mod tests {
                 .expect("replay");
             let provider = MockProvider::new(script);
             let (notifier, _receiver) = broadcast::channel(NOTIFICATION_BUFFER);
-            let menus = supplied_menus.unwrap_or_else(|| {
+            let catalog = supplied_catalog.unwrap_or_else(|| {
                 let runner = default_runner(Arc::clone(&provider) as Arc<dyn Provider>);
-                BTreeMap::from([(SessionRole::Chat, vec![(runner.model.clone(), runner)])])
+                vec![(runner.model.clone(), runner)]
             });
-            let view = View {
-                registry: Arc::new(registry),
-                ..View::default()
-            }
-            .with_menus(menus);
             let engine = Arc::new(
-                Engine::with_view(Store::new(log, projection), view)
+                Engine::new(Store::new(log, projection), registry)
+                    .with_catalog(catalog)
                     .with_notifier(notifier.clone()),
             );
             let reads = Arc::new(Reader::open(&index).expect("open reads"));

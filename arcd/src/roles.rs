@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
@@ -8,46 +7,33 @@ use arc_core::secrets::Secrets;
 use arc_core::session::Runner;
 use arc_proto::v1::SessionRole;
 
-use crate::config::Config;
+use crate::login::CREDENTIAL;
 
-pub async fn menus(
-    _config: &Config,
-    secrets: &Secrets,
-    identity: Option<String>,
-) -> Result<BTreeMap<SessionRole, Vec<(String, Runner)>>> {
-    let credential = crate::login::credential_name();
-    let (provider, catalog) = load(secrets, &credential).await?;
-    build(&provider, &catalog, identity.as_deref())
-}
-
-async fn load(
-    secrets: &Secrets,
-    credential: &str,
-) -> Result<(Arc<dyn Provider>, Vec<CatalogModel>)> {
-    let mut codex = Codex::open(codex::DEFAULT_ENDPOINT, secrets.clone(), credential)
-        .with_context(|| format!("opening the Codex credential `{credential}`"))?;
+pub async fn catalog(secrets: &Secrets, identity: Option<&str>) -> Result<Vec<(String, Runner)>> {
+    let mut codex = Codex::open(codex::DEFAULT_ENDPOINT, secrets.clone(), CREDENTIAL)
+        .context("opening the Codex credential")?;
     let models = codex.models().await.context("listing Codex models")?;
-    Ok((Arc::new(codex) as Arc<dyn Provider>, models))
+    build(&(Arc::new(codex) as Arc<dyn Provider>), &models, identity)
 }
 
 fn build(
     provider: &Arc<dyn Provider>,
-    catalog: &[CatalogModel],
+    models: &[CatalogModel],
     identity: Option<&str>,
-) -> Result<BTreeMap<SessionRole, Vec<(String, Runner)>>> {
-    if catalog.is_empty() {
+) -> Result<Vec<(String, Runner)>> {
+    if models.is_empty() {
         bail!("Codex listed no models");
     }
     let editing = arc_core::tool::Editing::for_provider(provider.name());
-    let runner =
-        |role: SessionRole, model: &CatalogModel, system: Option<String>| -> (String, Runner) {
-            let name = model.slug.clone();
+    Ok(models
+        .iter()
+        .map(|model| {
             let runner = Runner {
-                role,
+                role: SessionRole::Chat,
                 provider: Arc::clone(provider),
                 model: model.slug.clone(),
                 thinking: model.thinking,
-                system,
+                system: identity.map(str::to_owned),
                 compact_at: Some(
                     model
                         .context_window
@@ -56,18 +42,14 @@ fn build(
                 context_window: Some(model.context_window),
                 editing,
             };
-            (name, runner)
-        };
-    let chat = catalog
-        .iter()
-        .map(|model| runner(SessionRole::Chat, model, identity.map(str::to_owned)))
-        .collect();
-    Ok(BTreeMap::from([(SessionRole::Chat, chat)]))
+            (model.slug.clone(), runner)
+        })
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build, load};
+    use super::build;
     use arc_core::provider::Thinking;
     use arc_core::provider::codex::{self, CatalogModel, Codex};
     use arc_core::secrets::Secrets;
@@ -113,10 +95,9 @@ mod tests {
     fn menus_are_keyed_by_slug_with_the_first_as_default() {
         let dir = tempfile::tempdir().expect("temp dir");
         let provider = provider(dir.path());
-        let menus = build(&provider, &catalog(), Some("You are ARC.\n")).expect("builds");
+        let chat = build(&provider, &catalog(), Some("You are ARC.\n")).expect("builds");
 
-        assert!(!menus.contains_key(&SessionRole::Executor));
-        let chat = &menus[&SessionRole::Chat];
+        assert_eq!(chat.len(), 2);
         assert_eq!(chat[0].0, "gpt-6.1-sol");
         assert_eq!(chat[1].0, "gpt-6-luna");
         let first: &Runner = &chat[0].1;
@@ -127,8 +108,6 @@ mod tests {
         assert_eq!(first.context_window, Some(272_000));
         assert_eq!(first.compact_at, Some(255_616));
         assert_eq!(first.editing, arc_core::tool::Editing::Patch);
-
-        assert_eq!(menus.len(), 1);
     }
 
     #[test]
@@ -143,7 +122,9 @@ mod tests {
     async fn a_missing_credential_names_the_login_command() {
         let dir = tempfile::tempdir().expect("temp dir");
         let secrets = Secrets::new(dir.path());
-        let err = load(&secrets, "codex").await.expect_err("no credential");
+        let err = super::catalog(&secrets, None)
+            .await
+            .expect_err("no credential");
         let chain = format!("{err:#}");
         assert!(chain.contains("arcd login codex"), "{chain}");
     }

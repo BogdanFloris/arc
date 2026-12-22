@@ -1,7 +1,5 @@
-use std::sync::Arc;
 use std::time::Duration;
 
-use arc_core::runtime::View;
 use arc_core::session::{EngineEvent, Error as SessionError, Inbound, Reply, Runner};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -25,7 +23,6 @@ enum TurnOutcome {
 
 pub(super) async fn run_task(
     shared: Shared,
-    mut view: Arc<View>,
     mut runner: Runner,
     task: Task,
     mut inbox_rx: mpsc::UnboundedReceiver<Inbound>,
@@ -37,15 +34,7 @@ pub(super) async fn run_task(
     } = task;
 
     loop {
-        let outcome = run_turn(
-            &shared,
-            &view,
-            &runner,
-            &session_id,
-            &inbound,
-            &mut attached,
-        )
-        .await;
+        let outcome = run_turn(&shared, &runner, &session_id, &inbound, &mut attached).await;
         let reply = match outcome {
             TurnOutcome::Success(reply) => reply,
             TurnOutcome::Failed(error) => {
@@ -58,10 +47,8 @@ pub(super) async fn run_task(
         let next = next_inbound(&shared, &mut inbox_rx, &session_id);
         let done = next.is_none();
         if let Some(next_inbound) = next {
-            let fresh = shared.engine.runtime();
-            match runner_for(&shared, &fresh, &session_id) {
+            match runner_for(&shared, &session_id) {
                 Ok(next_runner) => {
-                    view = fresh;
                     runner = next_runner;
                     inbound = next_inbound;
                 }
@@ -127,15 +114,13 @@ async fn end_attached(
 
 async fn run_turn(
     shared: &Shared,
-    view: &Arc<View>,
     runner: &Runner,
     session_id: &str,
     inbound: &Inbound,
     attached: &mut Option<mpsc::Sender<TurnEvent>>,
 ) -> TurnOutcome {
     let (events, mut rx) = mpsc::channel(EVENT_BUFFER);
-    let send = shared.engine.send_message_from_with_attachments_in(
-        Arc::clone(view),
+    let send = shared.engine.send_message_from_with_attachments(
         runner,
         Some(session_id),
         &inbound.content,

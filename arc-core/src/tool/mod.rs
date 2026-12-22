@@ -105,7 +105,7 @@ pub struct Registry {
 
 impl Default for Registry {
     fn default() -> Self {
-        Self::new(32 * 1024)
+        Self::new(DEFAULT_MAX_RESULT_BYTES)
     }
 }
 

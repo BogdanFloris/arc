@@ -13,6 +13,20 @@ pub struct DataDirs {
 }
 
 impl DataDirs {
+    pub fn from_env() -> Result<Self> {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join(".local/state"))
+            })
+            .context("set XDG_STATE_HOME or HOME to an absolute path")?;
+        Ok(Self::new(&base.join("arc")))
+    }
+
     pub fn new(root: &Path) -> Self {
         let root = root.to_path_buf();
         Self {

@@ -6,8 +6,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arc_core::provider::role_label;
-use arc_core::runtime::View;
 use arc_core::session::{Engine, EngineEvent, Error as SessionError, Inbound, Reply, Runner};
 use arc_proto::v1::{ImageAttachment, Notification, SessionRole, Source, notification};
 use tokio::sync::{broadcast, mpsc};
@@ -89,10 +87,9 @@ impl Supervisor {
             return Err(SessionError::EmptyMessage);
         }
         arc_core::attachment::validate(&mut attachments)?;
-        let view = self.shared.engine.runtime();
         let runner = match session_id {
-            Some(session_id) => runner_for(&self.shared, &view, session_id)?,
-            None => chat_runner(&self.shared, &view)?,
+            Some(session_id) => runner_for(&self.shared, session_id)?,
+            None => self.shared.engine.chat_runner()?.clone(),
         };
         if !attachments.is_empty() && !runner.provider.supports_images() {
             return Err(SessionError::AttachmentsUnsupported {
@@ -111,10 +108,7 @@ impl Supervisor {
 
         let session_id = match session_id {
             Some(session_id) => session_id.to_owned(),
-            None => self
-                .shared
-                .engine
-                .create_session_with_directory_in(&view, &runner, "", "", "")?,
+            None => self.shared.engine.create_session(&runner)?,
         };
         let (attached, receiver) = if attach {
             let (events, receiver) = mpsc::channel(EVENT_BUFFER);
@@ -131,7 +125,7 @@ impl Supervisor {
             },
             attached,
         };
-        spawn_task(&self.shared, &mut live, view, runner, task);
+        spawn_task(&self.shared, &mut live, runner, task);
         Ok(SendOutcome::Started {
             session_id,
             events: receiver,
@@ -151,11 +145,7 @@ impl Supervisor {
     }
 
     pub(crate) fn turn_runner(&self, session_id: &str) -> Result<Runner, SessionError> {
-        runner_for(&self.shared, &self.shared.engine.runtime(), session_id)
-    }
-
-    pub(crate) fn chat_runner_in(&self, view: &View) -> Option<Runner> {
-        selected_runner(&self.shared, view, SessionRole::Chat)
+        runner_for(&self.shared, session_id)
     }
 
     pub(crate) fn status_runner(
@@ -164,7 +154,20 @@ impl Supervisor {
         provider: &str,
         model: &str,
     ) -> Option<Runner> {
-        status_runner(&self.shared.engine.runtime(), role, provider, model)
+        let mut matches = self
+            .shared
+            .engine
+            .catalog()
+            .iter()
+            .map(|(_, runner)| runner)
+            .filter(|runner| {
+                runner.role == role && runner.provider.name() == provider && runner.model == model
+            });
+        let runner = matches.next()?;
+        if matches.any(|other| !Arc::ptr_eq(&runner.provider, &other.provider)) {
+            return None;
+        }
+        Some(runner.clone())
     }
 
     pub async fn shutdown(&self) {
@@ -223,40 +226,7 @@ fn deliver_live(
         })
 }
 
-fn selected_runner(shared: &Shared, view: &View, role: SessionRole) -> Option<Runner> {
-    let menu = view.menus.get(&role)?;
-    let picked = shared.engine.selected_choice_in(view, role).ok().flatten();
-    picked
-        .and_then(|name| menu.iter().find(|(choice, _)| *choice == name))
-        .or_else(|| menu.first())
-        .map(|(_, runner)| runner.clone())
-}
-
-fn status_runner(view: &View, role: SessionRole, provider: &str, model: &str) -> Option<Runner> {
-    let mut matches = view
-        .menus
-        .get(&role)?
-        .iter()
-        .map(|(_, runner)| runner)
-        .filter(|runner| runner.provider.name() == provider && runner.model == model);
-    let runner = matches.next()?;
-    if matches.any(|other| !Arc::ptr_eq(&runner.provider, &other.provider)) {
-        return None;
-    }
-    Some(runner.clone())
-}
-
-fn chat_runner(shared: &Shared, view: &View) -> Result<Runner, SessionError> {
-    selected_runner(shared, view, SessionRole::Chat).ok_or_else(|| SessionError::NoRunner {
-        role: role_label(SessionRole::Chat).to_owned(),
-    })
-}
-
-pub(super) fn runner_for(
-    shared: &Shared,
-    view: &View,
-    session_id: &str,
-) -> Result<Runner, SessionError> {
+pub(super) fn runner_for(shared: &Shared, session_id: &str) -> Result<Runner, SessionError> {
     let role =
         shared
             .engine
@@ -276,13 +246,13 @@ pub(super) fn runner_for(
     })?;
     let choice = shared.engine.session_choice(session_id)?;
     let mut runner = if provider.is_empty() && model.is_empty() && choice.is_none() {
-        chat_runner(shared, view)?
+        shared.engine.chat_runner()?.clone()
     } else {
-        let mut matches = view
-            .menus
-            .get(&SessionRole::Chat)
-            .into_iter()
-            .flatten()
+        let mut matches = shared
+            .engine
+            .catalog()
+            .iter()
+            .filter(|(_, runner)| runner.role == SessionRole::Chat)
             .filter(|(name, runner)| {
                 if provider.is_empty() && model.is_empty() {
                     Some(name) == choice.as_ref()
@@ -319,7 +289,6 @@ pub(super) fn runner_for(
 fn spawn_task(
     shared: &Shared,
     live: &mut HashMap<String, LiveSession>,
-    view: Arc<View>,
     runner: Runner,
     task: Task,
 ) {
@@ -327,7 +296,7 @@ fn spawn_task(
     let (inbox, inbox_rx) = mpsc::unbounded_channel();
     live.insert(session_id.clone(), LiveSession { inbox });
     notify_session_activity(shared, &session_id, true);
-    let handle = spawn_watched(shared.clone(), view, runner, task, inbox_rx);
+    let handle = spawn_watched(shared.clone(), runner, task, inbox_rx);
     let mut handles = shared.handles.lock().expect("handles");
     // reap finished wrappers so a long-lived daemon's history stays bounded
     handles.retain(|held| !held.is_finished());
@@ -336,14 +305,13 @@ fn spawn_task(
 
 fn spawn_watched(
     shared: Shared,
-    view: Arc<View>,
     runner: Runner,
     task: Task,
     inbox_rx: mpsc::UnboundedReceiver<Inbound>,
 ) -> JoinHandle<()> {
     let session_id = task.session_id.clone();
     tokio::spawn(async move {
-        let inner = tokio::spawn(run_task(shared.clone(), view, runner, task, inbox_rx));
+        let inner = tokio::spawn(run_task(shared.clone(), runner, task, inbox_rx));
         if let Err(error) = inner.await {
             if !error.is_panic() {
                 return;
@@ -375,7 +343,6 @@ pub(crate) fn notify_session_activity(shared: &Shared, session_id: &str, running
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -385,7 +352,6 @@ mod tests {
         CompletionDelta, CompletionRequest, CompletionStream, Error as ProviderError, Provider,
         Stop, Thinking,
     };
-    use arc_core::runtime::View;
     use arc_core::session::{Engine, Runner};
     use arc_core::store::Store;
     use arc_core::testkit::{ScriptedProvider, Step, done_reply, replay_log, runner, usage};
@@ -412,40 +378,31 @@ mod tests {
     }
 
     fn engine_with_provider(provider: Arc<dyn Provider>, dir: &TempDir) -> Arc<Engine> {
-        let view = View {
-            registry: Arc::new(Registry::new(512)),
-            ..View::default()
-        }
-        .with_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![("test-model".to_owned(), chat_runner(provider))],
-        )]));
-        Arc::new(Engine::with_view(
-            Store::new(
-                Log::open(dir.path()).expect("log"),
-                Projection::in_memory().expect("projection"),
-            ),
-            view,
-        ))
+        let chat = chat_runner(provider);
+        Arc::new(
+            Engine::new(
+                Store::new(
+                    Log::open(dir.path()).expect("log"),
+                    Projection::in_memory().expect("projection"),
+                ),
+                Registry::new(512),
+            )
+            .with_catalog(vec![(chat.model.clone(), chat)]),
+        )
     }
 
     fn scripted_engine(provider: &Arc<ScriptedProvider>, dir: &TempDir) -> Arc<Engine> {
         let chat = runner(provider);
-        let view = View {
-            registry: Arc::new(Registry::new(512)),
-            ..View::default()
-        }
-        .with_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![(chat.model.clone(), chat)],
-        )]));
-        Arc::new(Engine::with_view(
-            Store::new(
-                Log::open(dir.path()).expect("log"),
-                Projection::in_memory().expect("projection"),
-            ),
-            view,
-        ))
+        Arc::new(
+            Engine::new(
+                Store::new(
+                    Log::open(dir.path()).expect("log"),
+                    Projection::in_memory().expect("projection"),
+                ),
+                Registry::new(512),
+            )
+            .with_catalog(vec![(chat.model.clone(), chat)]),
+        )
     }
 
     fn messages(dir: &std::path::Path, session_id: &str) -> Vec<(Role, String, bool)> {
@@ -690,69 +647,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_queued_turn_uses_the_view_and_runner_it_resolves_together() {
-        let dir = TempDir::new().expect("temp dir");
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let old_provider = ScriptedProvider::scripted_steps(vec![Step::Gated {
-            before: vec![Ok(CompletionDelta::Text("old".to_owned()))],
-            notify: Arc::clone(&gate),
-            after: done_reply(" answer"),
-        }]);
-        let new_provider =
-            ScriptedProvider::scripted_steps(vec![Step::Immediate(done_reply("new"))]);
-        let engine = scripted_engine(&old_provider, &dir);
-        let supervisor = Supervisor::new(Arc::clone(&engine));
-
-        let SendOutcome::Started { session_id, events } = supervisor
-            .send(None, "first", Vec::new(), true)
-            .expect("send the turn")
-        else {
-            panic!("a new session starts its turn");
-        };
-        let events = events.expect("an attached turn");
-        let SendOutcome::Queued { .. } = supervisor
-            .send(Some(&session_id), "second", Vec::new(), false)
-            .expect("queue the steer")
-        else {
-            panic!("the live session queues");
-        };
-
-        let mut view = (*engine.runtime()).clone();
-        let new_runner = runner(&new_provider);
-        view.set_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![(new_runner.model.clone(), new_runner)],
-        )]));
-        engine.publish(view);
-        gate.notify_one();
-
-        wait_until_stopped(&supervisor, &session_id).await;
-
-        assert_eq!(
-            old_provider.requests().len(),
-            1,
-            "the running turn kept the generation it began with"
-        );
-        assert_eq!(
-            new_provider.requests().len(),
-            1,
-            "the queued turn resolved its runner from the newer generation"
-        );
-        assert_eq!(
-            messages(dir.path(), &session_id),
-            [
-                (Role::User, "first".to_owned(), false),
-                (Role::Assistant, "old answer".to_owned(), false),
-                (Role::User, "second".to_owned(), false),
-                (Role::Assistant, "new".to_owned(), false),
-            ]
-        );
-        assert!(events.is_closed(), "the display saw the task end");
-
-        supervisor.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn a_missing_recorded_choice_never_falls_back_to_the_new_default() {
         let dir = TempDir::new().expect("temp dir");
         let provider = ScriptedProvider::scripted(vec![]);
@@ -760,41 +654,25 @@ mod tests {
         old.model = "old-model".to_owned();
         let mut new = old.clone();
         new.model = "new-model".to_owned();
-        let view = View {
-            registry: Arc::new(Registry::new(512)),
-            ..View::default()
-        }
-        .with_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![("old".to_owned(), old.clone())],
-        )]));
-        let engine = Arc::new(Engine::with_view(
-            Store::new(
-                Log::open(dir.path()).expect("log"),
-                Projection::in_memory().expect("projection"),
-            ),
-            view,
-        ));
-        let session_id = engine
+        let open = |choice: &str, runner| {
+            let log = Log::open(dir.path()).expect("log");
+            let mut projection = Projection::in_memory().expect("projection");
+            arc_core::projection::replay(log.reader().expect("reader"), &mut projection)
+                .expect("replay");
+            Engine::new(Store::new(log, projection), Registry::new(512))
+                .with_catalog(vec![(choice.to_owned(), runner)])
+        };
+        let session_id = open("old", old.clone())
             .create_session_with_choice(&old, "old")
             .expect("session");
-        let supervisor = Supervisor::new(Arc::clone(&engine));
-        let mut renamed = (*engine.runtime()).clone();
-        renamed.set_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![("old-model".to_owned(), old)],
-        )]));
-        engine.publish(renamed);
-        assert_eq!(
-            supervisor.turn_runner(&session_id).unwrap().model,
-            "old-model"
-        );
-        let mut view = (*engine.runtime()).clone();
-        view.set_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![("new".to_owned(), new)],
-        )]));
-        engine.publish(view);
+        {
+            let supervisor = Supervisor::new(Arc::new(open("old-model", old)));
+            assert_eq!(
+                supervisor.turn_runner(&session_id).unwrap().model,
+                "old-model"
+            );
+        }
+        let supervisor = Supervisor::new(Arc::new(open("new", new)));
         assert!(
             matches!(
                 supervisor.turn_runner(&session_id),
@@ -818,16 +696,13 @@ mod tests {
             Registry::new(512),
         );
         let id = session.create_session(&first).expect("legacy session");
-        let engine = Arc::new(session);
         let mut high = first.clone();
         high.thinking = Thinking::High;
-        let mut view = (*engine.runtime()).clone();
-        view.set_menus(BTreeMap::from([(
-            SessionRole::Chat,
-            vec![("default".to_owned(), first), ("high".to_owned(), high)],
-        )]));
-        engine.publish(view);
-        let supervisor = Supervisor::new(Arc::clone(&engine));
+        let engine = session.with_catalog(vec![
+            ("default".to_owned(), first),
+            ("high".to_owned(), high),
+        ]);
+        let supervisor = Supervisor::new(Arc::new(engine));
         assert!(matches!(
             supervisor.turn_runner(&id),
             Err(SessionError::AmbiguousChoice { .. })

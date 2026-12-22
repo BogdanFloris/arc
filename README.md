@@ -23,6 +23,7 @@ to change models. Use `j/k` for model, `h/l` for thinking, Enter to apply.
 New sessions use the last model you selected. The daemon loads models and reasoning levels
 from Codex at startup. No project registry or model configuration is needed.
 
-State defaults to `$XDG_STATE_HOME/arc` or `~/.local/state/arc`. The event log
+`arcd` reads no config file. It listens on `127.0.0.1:8787` and caps tool results
+at 32 KiB. State lives in `$XDG_STATE_HOME/arc` or `~/.local/state/arc`. The event log
 is authoritative. SQLite is a rebuildable index. `identity.md` is optional and
 human-owned. Existing memory is read-only. See [the design](docs/DESIGN.md).

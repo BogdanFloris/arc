@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -19,7 +19,6 @@ use crate::projection::{self, MessageRow, SessionSummary};
 use crate::provider::{
     self, CompletionDelta, CompletionRequest, Message, Provider, Stop, Thinking, ToolCall, Usage,
 };
-use crate::runtime::{Handle, View};
 use crate::store::{self, Store, now_ts};
 use crate::tool::workspace::{Grants, Mode};
 use crate::tool::{DispatchOutcome, Registry, ToolSource, TurnContext};
@@ -49,18 +48,10 @@ pub struct Runner {
     pub editing: crate::tool::Editing,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelChoice {
-    pub name: String,
-    pub provider: String,
-    pub model: String,
-    pub thinking: Thinking,
-    pub editing: crate::tool::Editing,
-}
-
 pub struct Engine {
     store: StdMutex<Store>,
-    runtime: Handle,
+    registry: Registry,
+    catalog: Vec<(String, Runner)>,
     turns: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     live_turns: StdMutex<HashMap<String, LiveTurn>>,
     notifier: Option<broadcast::Sender<Notification>>,
@@ -197,35 +188,24 @@ pub enum Error {
 
 impl Engine {
     pub fn new(store: Store, registry: Registry) -> Self {
-        Self::with_view(
-            store,
-            crate::runtime::View {
-                registry: Arc::new(registry),
-                ..crate::runtime::View::default()
-            },
-        )
-    }
-
-    pub fn with_view(store: Store, view: crate::runtime::View) -> Self {
         Self {
             store: StdMutex::new(store),
-            runtime: Handle::new(view),
+            registry,
+            catalog: Vec::new(),
             turns: StdMutex::new(HashMap::new()),
             live_turns: StdMutex::new(HashMap::new()),
             notifier: None,
         }
     }
 
-    pub fn runtime_handle(&self) -> Handle {
-        self.runtime.clone()
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Vec<(String, Runner)>) -> Self {
+        self.catalog = catalog;
+        self
     }
 
-    pub fn runtime(&self) -> Arc<crate::runtime::View> {
-        self.runtime.snapshot()
-    }
-
-    pub fn publish(&self, view: crate::runtime::View) -> Arc<crate::runtime::View> {
-        self.runtime.publish(view)
+    pub fn catalog(&self) -> &[(String, Runner)] {
+        &self.catalog
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> T) -> T {
@@ -290,127 +270,73 @@ impl Engine {
         )
     }
 
-    #[must_use]
-    pub fn with_role_choices(self, role_choices: BTreeMap<SessionRole, Vec<ModelChoice>>) -> Self {
-        self.runtime.update(|view| view.choices = role_choices);
-        self
-    }
-
-    #[must_use]
-    pub fn with_role_identities(
-        self,
-        role_identities: BTreeMap<SessionRole, (String, String)>,
-    ) -> Self {
-        self.with_role_choices(
-            role_identities
-                .into_iter()
-                .map(|(role, (provider, model))| {
-                    (
-                        role,
-                        vec![ModelChoice {
-                            name: model.clone(),
-                            editing: crate::tool::Editing::for_provider(&provider),
-                            provider,
-                            model,
-                            thinking: Thinking::Default,
-                        }],
-                    )
-                })
-                .collect(),
-        )
-    }
-
-    pub fn selected_choice(&self, role: SessionRole) -> Result<Option<String>, Error> {
-        Ok(self.current_choice(role)?.map(|choice| choice.name))
-    }
-
-    pub fn selected_choice_in(
-        &self,
-        view: &View,
-        role: SessionRole,
-    ) -> Result<Option<String>, Error> {
-        Ok(self
-            .current_choice_in(view, role)?
-            .map(|choice| choice.name))
-    }
-
-    fn current_choice(&self, role: SessionRole) -> Result<Option<ModelChoice>, Error> {
-        self.current_choice_in(&self.runtime.snapshot(), role)
-    }
-
-    fn current_choice_in(
-        &self,
-        view: &View,
-        role: SessionRole,
-    ) -> Result<Option<ModelChoice>, Error> {
-        let Some(choices) = view.choices.get(&role) else {
-            return Ok(None);
-        };
-        let selected = self.with_store(|store| store.projection().role_selection(role))?;
-        Ok(selected
-            .and_then(|name| choices.iter().find(|choice| choice.name == name))
-            .or_else(|| choices.first())
-            .cloned())
-    }
-
     fn choice_for(
         &self,
-        view: &View,
         role: SessionRole,
         choice: &str,
-    ) -> Result<Option<ModelChoice>, Error> {
-        if choice.is_empty() {
-            return self.current_choice_in(view, role);
+    ) -> Result<Option<&(String, Runner)>, Error> {
+        if !choice.is_empty() {
+            let entry = self
+                .catalog
+                .iter()
+                .find(|(name, runner)| runner.role == role && name == choice)
+                .ok_or_else(|| Error::UnknownChoice {
+                    role: provider::role_label(role).to_owned(),
+                    choice: choice.to_owned(),
+                })?;
+            return Ok(Some(entry));
         }
-        view.choices
-            .get(&role)
-            .and_then(|menu| menu.iter().find(|entry| entry.name == choice))
-            .cloned()
-            .map(Some)
-            .ok_or_else(|| Error::UnknownChoice {
-                role: provider::role_label(role).to_owned(),
-                choice: choice.to_owned(),
+        let selected = self.with_store(|store| store.projection().role_selection(role))?;
+        let mut menu = self
+            .catalog
+            .iter()
+            .filter(|(_, runner)| runner.role == role);
+        Ok(menu
+            .clone()
+            .find(|(name, _)| Some(name) == selected.as_ref())
+            .or_else(|| menu.next()))
+    }
+
+    pub fn chat_runner(&self) -> Result<&Runner, Error> {
+        self.choice_for(SessionRole::Chat, "")?
+            .map(|(_, runner)| runner)
+            .ok_or_else(|| Error::NoRunner {
+                role: provider::role_label(SessionRole::Chat).to_owned(),
             })
     }
 
     pub fn model_list(&self) -> Result<ModelList, Error> {
-        self.model_list_in(&self.runtime.snapshot())
-    }
-
-    pub fn model_list_in(&self, view: &View) -> Result<ModelList, Error> {
-        let mut choices = Vec::new();
-        for (role, menu) in &view.choices {
-            let selected = self.selected_choice_in(view, *role)?;
-            for choice in menu {
-                choices.push(WireModelChoice {
-                    role: *role as i32,
-                    name: choice.name.clone(),
-                    provider: choice.provider.clone(),
-                    model: choice.model.clone(),
-                    thinking: choice.thinking.label().to_owned(),
-                    supported_thinking: Self::supported_efforts(
-                        view,
-                        &choice.provider,
-                        &choice.model,
-                    )
+        let selected = self
+            .choice_for(SessionRole::Chat, "")?
+            .map(|(name, _)| name);
+        let choices = self
+            .catalog
+            .iter()
+            .map(|(name, runner)| WireModelChoice {
+                role: runner.role as i32,
+                name: name.clone(),
+                provider: runner.provider.name().to_owned(),
+                model: runner.model.clone(),
+                thinking: runner.thinking.label().to_owned(),
+                supported_thinking: runner
+                    .provider
+                    .supported_efforts(&runner.model)
                     .into_iter()
                     .map(|effort| effort.label().to_owned())
                     .collect(),
-                    selected: selected.as_deref() == Some(choice.name.as_str()),
-                });
-            }
-        }
+                selected: selected == Some(name),
+            })
+            .collect();
         Ok(ModelList { choices })
     }
 
-    #[tracing::instrument(name = "engine.select_model", skip_all, fields(role = provider::role_label(role), choice))]
     pub fn select_model(&self, role: SessionRole, choice: &str) -> Result<(), Error> {
-        let view = self.runtime.snapshot();
-        let on_menu = view
-            .choices
-            .get(&role)
-            .is_some_and(|menu| menu.iter().any(|entry| entry.name == choice));
-        if !on_menu {
+        if choice.is_empty()
+            || !self
+                .catalog
+                .iter()
+                .any(|(name, runner)| runner.role == role && name == choice)
+        {
             return Err(Error::UnknownChoice {
                 role: provider::role_label(role).to_owned(),
                 choice: choice.to_owned(),
@@ -446,7 +372,7 @@ impl Engine {
         runner: &Runner,
         choice: &str,
     ) -> Result<String, Error> {
-        self.create_session_with_directory(runner, choice, "")
+        self.create_session_with_directory(runner, choice, "", "")
     }
 
     pub fn create_session_with_directory(
@@ -454,19 +380,9 @@ impl Engine {
         runner: &Runner,
         choice: &str,
         directory: &str,
-    ) -> Result<String, Error> {
-        self.create_session_with_directory_in(&self.runtime(), runner, choice, directory, "")
-    }
-
-    pub fn create_session_with_directory_in(
-        &self,
-        view: &View,
-        runner: &Runner,
-        choice: &str,
-        directory: &str,
         thinking: &str,
     ) -> Result<String, Error> {
-        self.create_session_in(view, runner, "", runner.role, choice, directory, thinking)
+        self.create_session_in(runner, "", runner.role, choice, directory, thinking)
     }
 
     pub fn create_direct_session(
@@ -475,34 +391,11 @@ impl Engine {
         project: &str,
         role: SessionRole,
     ) -> Result<String, Error> {
-        self.create_direct_session_with_choice(runner, project, role, "")
+        self.create_session_in(runner, project, role, "", "", "")
     }
 
-    pub fn create_direct_session_with_choice(
-        &self,
-        runner: &Runner,
-        project: &str,
-        role: SessionRole,
-        choice: &str,
-    ) -> Result<String, Error> {
-        self.create_direct_session_with_choice_in(&self.runtime(), runner, project, role, choice)
-    }
-
-    pub fn create_direct_session_with_choice_in(
-        &self,
-        view: &View,
-        runner: &Runner,
-        project: &str,
-        role: SessionRole,
-        choice: &str,
-    ) -> Result<String, Error> {
-        self.create_session_in(view, runner, project, role, choice, "", "")
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn create_session_in(
         &self,
-        view: &View,
         runner: &Runner,
         project: &str,
         role: SessionRole,
@@ -510,10 +403,10 @@ impl Engine {
         directory: &str,
         thinking: &str,
     ) -> Result<String, Error> {
-        let mut selected = self.choice_for(view, role, choice)?;
-        if let Some(pick) = &mut selected {
-            Self::check_effort(view, pick, thinking)?;
-        }
+        let (name, runner) = self
+            .choice_for(role, choice)?
+            .map_or(("", runner), |(name, pick)| (name.as_str(), pick));
+        let effort = Self::check_effort(runner, thinking)?;
         let directory = if directory.is_empty() {
             String::new()
         } else {
@@ -530,7 +423,8 @@ impl Engine {
             &session_id,
             runner,
             role,
-            selected.as_ref(),
+            name,
+            effort,
             project,
             directory,
             !choice.is_empty() && role == SessionRole::Chat,
@@ -544,31 +438,25 @@ impl Engine {
         session_id: &str,
         runner: &Runner,
         role: SessionRole,
-        selected: Option<&ModelChoice>,
+        choice: &str,
+        thinking: Thinking,
         project: &str,
         working_directory: String,
         remember_choice: bool,
     ) -> Result<(), Error> {
-        let editing = selected.map_or(runner.editing, |pick| pick.editing);
         self.record(
             Source::User,
             session_event::Event::SessionCreated(SessionCreated {
                 session_id: session_id.to_owned(),
-                provider: selected.map_or_else(
-                    || runner.provider.name().to_owned(),
-                    |pick| pick.provider.clone(),
-                ),
-                model: selected.map_or_else(|| runner.model.clone(), |pick| pick.model.clone()),
+                provider: runner.provider.name().to_owned(),
+                model: runner.model.clone(),
                 role: role as i32,
                 project: project.to_owned(),
                 working_directory,
                 remember_choice,
-                editing: editing.as_str().to_owned(),
-                choice: selected.map_or_else(String::new, |pick| pick.name.clone()),
-                thinking: selected
-                    .map_or(runner.thinking, |pick| pick.thinking)
-                    .label()
-                    .to_owned(),
+                editing: runner.editing.as_str().to_owned(),
+                choice: choice.to_owned(),
+                thinking: thinking.label().to_owned(),
                 ..Default::default()
             }),
         )?;
@@ -596,20 +484,22 @@ impl Engine {
         }
     }
 
-    fn check_effort(view: &View, choice: &mut ModelChoice, label: &str) -> Result<(), Error> {
-        if label.is_empty() || label == choice.thinking.label() {
-            return Ok(());
+    fn check_effort(runner: &Runner, label: &str) -> Result<Thinking, Error> {
+        if label.is_empty() || label == runner.thinking.label() {
+            return Ok(runner.thinking);
         }
-        choice.thinking = Thinking::from_label(label)
+        Thinking::from_label(label)
             .filter(|level| {
-                Self::supported_efforts(view, &choice.provider, &choice.model).contains(level)
+                runner
+                    .provider
+                    .supported_efforts(&runner.model)
+                    .contains(level)
             })
             .ok_or_else(|| Error::UnsupportedThinking {
                 thinking: label.to_owned(),
-                provider: choice.provider.clone(),
-                model: choice.model.clone(),
-            })?;
-        Ok(())
+                provider: runner.provider.name().to_owned(),
+                model: runner.model.clone(),
+            })
     }
 
     #[tracing::instrument(
@@ -637,23 +527,22 @@ impl Engine {
                 session_id: session_id.to_owned(),
             });
         }
-        let view = self.runtime();
-        let mut selected = self
-            .choice_for(&view, SessionRole::Chat, choice)?
-            .filter(|pick| !choice.is_empty() && pick.provider == provider)
+        let (name, selected) = self
+            .choice_for(SessionRole::Chat, choice)?
+            .filter(|(_, pick)| !choice.is_empty() && pick.provider.name() == provider)
             .ok_or_else(|| Error::UnknownChoice {
                 role: "assistant".into(),
                 choice: choice.to_owned(),
             })?;
-        Self::check_effort(&view, &mut selected, thinking)?;
+        let effort = Self::check_effort(selected, thinking)?;
 
         self.record(
             Source::User,
             session_event::Event::SessionModelSelected(arc_proto::v1::SessionModelSelected {
                 session_id: session_id.to_owned(),
-                choice: selected.name,
-                model: selected.model,
-                thinking: selected.thinking.label().to_owned(),
+                choice: name.clone(),
+                model: selected.model.clone(),
+                thinking: effort.label().to_owned(),
             }),
         )?;
         Ok(())
@@ -673,7 +562,13 @@ impl Engine {
             .ok_or_else(|| Error::UnknownSession {
                 session_id: session_id.to_owned(),
             })?;
-        let efforts = Self::supported_efforts(&self.runtime(), &provider, &model);
+        let efforts = self
+            .catalog
+            .iter()
+            .find(|(_, runner)| runner.provider.name() == provider && runner.model == model)
+            .map_or_else(Vec::new, |(_, runner)| {
+                runner.provider.supported_efforts(&model)
+            });
         if !efforts.contains(&thinking) {
             return Err(Error::UnsupportedThinking {
                 thinking: label.to_owned(),
@@ -693,13 +588,6 @@ impl Engine {
             }),
         )?;
         Ok(())
-    }
-
-    fn supported_efforts(view: &View, provider: &str, model: &str) -> Vec<Thinking> {
-        let mut runners = view.menus.values().flatten().map(|(_, runner)| runner);
-        runners
-            .find(|runner| runner.provider.name() == provider)
-            .map_or_else(Vec::new, |runner| runner.provider.supported_efforts(model))
     }
 
     fn grants(&self, session_id: &str, new_session: bool) -> Result<Option<Arc<Grants>>, Error> {
@@ -786,29 +674,6 @@ impl Engine {
         session_id: Option<&str>,
         content: &str,
         source: Source,
-        attachments: Vec<ImageAttachment>,
-        events: mpsc::Sender<EngineEvent>,
-    ) -> Result<Reply, Error> {
-        self.send_message_from_with_attachments_in(
-            self.runtime(),
-            runner,
-            session_id,
-            content,
-            source,
-            attachments,
-            events,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_message_from_with_attachments_in(
-        &self,
-        view: Arc<View>,
-        runner: &Runner,
-        session_id: Option<&str>,
-        content: &str,
-        source: Source,
         mut attachments: Vec<ImageAttachment>,
         events: mpsc::Sender<EngineEvent>,
     ) -> Result<Reply, Error> {
@@ -826,7 +691,6 @@ impl Engine {
             None => (uuid::Uuid::new_v4().to_string(), true),
         };
         self.run_session_turn(
-            view,
             runner,
             session_id,
             new_session,
@@ -846,24 +710,12 @@ impl Engine {
         session_id: &str,
         events: mpsc::Sender<EngineEvent>,
     ) -> Result<Reply, Error> {
-        self.continue_session_in(self.runtime(), runner, session_id, events)
-            .await
-    }
-
-    pub async fn continue_session_in(
-        &self,
-        view: Arc<View>,
-        runner: &Runner,
-        session_id: &str,
-        events: mpsc::Sender<EngineEvent>,
-    ) -> Result<Reply, Error> {
-        self.run_session_turn(view, runner, session_id.to_owned(), false, None, events)
+        self.run_session_turn(runner, session_id.to_owned(), false, None, events)
             .await
     }
 
     async fn run_session_turn(
         &self,
-        view: Arc<View>,
         runner: &Runner,
         session_id: String,
         new_session: bool,
@@ -886,18 +738,22 @@ impl Engine {
         let grants = self.grants(&session_id, new_session)?;
 
         if new_session {
-            let selected = view.choices.get(&runner.role).and_then(|menu| {
-                menu.iter().find(|choice| {
-                    choice.provider == runner.provider.name()
-                        && choice.model == runner.model
-                        && choice.thinking == runner.thinking
+            let choice = self
+                .catalog
+                .iter()
+                .find(|(_, pick)| {
+                    pick.role == runner.role
+                        && pick.provider.name() == runner.provider.name()
+                        && pick.model == runner.model
+                        && pick.thinking == runner.thinking
                 })
-            });
+                .map_or("", |(name, _)| name.as_str());
             self.record_created(
                 &session_id,
                 runner,
                 runner.role,
-                selected,
+                choice,
+                runner.thinking,
                 "",
                 String::new(),
                 false,
@@ -920,7 +776,6 @@ impl Engine {
 
         let reply = self
             .drive_turn(
-                &view,
                 runner,
                 &session_id,
                 &turn_id,
@@ -937,7 +792,6 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn drive_turn(
         &self,
-        view: &View,
         runner: &Runner,
         session_id: &str,
         turn_id: &str,
@@ -992,7 +846,6 @@ impl Engine {
             // the last step offers no tools, so the model has to answer
             let last_step = steps >= max_tool_steps(runner.role);
             let request = self.completion_request(
-                view,
                 runner,
                 session_id,
                 system.clone(),
@@ -1068,7 +921,6 @@ impl Engine {
                     span.record("tool_steps", steps);
                     let cancelled = self
                         .tool_step(
-                            view,
                             session_id,
                             turn_id,
                             text,
@@ -1263,7 +1115,6 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn tool_step(
         &self,
-        view: &View,
         session_id: &str,
         turn_id: &str,
         text: String,
@@ -1337,7 +1188,7 @@ impl Engine {
                 grants: grants.cloned(),
                 command_prefix: command_prefix.to_vec(),
             };
-            let dispatch = view
+            let dispatch = self
                 .registry
                 .dispatch(&call.name, call.arguments.clone(), ctx, sources);
             // Dropping dispatch kills Bash's process group.
@@ -1834,7 +1685,6 @@ impl Engine {
 
     fn completion_request(
         &self,
-        view: &View,
         runner: &Runner,
         session_id: &str,
         system: Option<String>,
@@ -1937,7 +1787,7 @@ impl Engine {
             tools: if last_step {
                 Vec::new()
             } else {
-                view.registry.definitions(sources)
+                self.registry.definitions(sources)
             },
             cache_key: Some(session_id.to_owned()),
         })
@@ -2189,7 +2039,6 @@ impl Drop for TurnRegistration<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use arc_proto::v1::{
@@ -3576,10 +3425,9 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let provider = ScriptedProvider::scripted(vec![]);
         let (engine, run) = engine_with_tools(&provider, &dir, Registry::new(512));
-        let engine = engine.with_role_identities(BTreeMap::from([(
-            SessionRole::Chat,
-            ("opencode".to_owned(), "deepseek-v4-pro".to_owned()),
-        )]));
+        let mut picked = run.clone();
+        picked.model = "picked".to_owned();
+        let engine = engine.with_catalog(vec![(picked.model.clone(), picked)]);
 
         let session_id = engine
             .create_direct_session(&run, "", SessionRole::Chat)
@@ -3592,11 +3440,8 @@ mod tests {
         };
         assert_eq!(created.session_id, session_id);
         assert_eq!(created.role, SessionRole::Chat as i32);
-        assert_eq!(
-            created.provider, "opencode",
-            "the chat role's own identity, not the caller's"
-        );
-        assert_eq!(created.model, "deepseek-v4-pro");
+        assert_eq!(created.provider, run.provider.name());
+        assert_eq!(created.model, "picked");
         assert!(created.project.is_empty());
         assert!(created.budget.is_none(), "the user is present; no budget");
         assert_eq!(

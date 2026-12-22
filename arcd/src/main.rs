@@ -9,7 +9,6 @@
 )]
 
 mod cli;
-mod config;
 mod daemon;
 mod dirs;
 mod identity;
@@ -24,27 +23,22 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 
-use crate::cli::{Cli, Command, Parsed};
-use crate::config::Config;
+use crate::cli::Command;
 use crate::dirs::DataDirs;
 
 const EXIT_USAGE: u8 = 2;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match cli::parse(std::env::args_os()) {
-        Ok(Parsed::Run(cli)) => cli,
-        Ok(Parsed::Help) => {
-            println!("{}", cli::USAGE);
-            return ExitCode::SUCCESS;
-        }
+    let command = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(command) => command,
         Err(message) => {
             eprintln!("arcd: {message}\n\n{}", cli::USAGE);
             return ExitCode::from(EXIT_USAGE);
         }
     };
 
-    match dispatch(cli).await {
+    match dispatch(command).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("arcd: {err:?}");
@@ -53,34 +47,28 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn dispatch(cli: Cli) -> Result<()> {
-    let config = Config::load(&cli.config)?;
-
-    let dirs = DataDirs::new(&config.data_dir);
-
-    if cli.command != Command::Models {
-        telemetry::init(dirs.traces())?;
+async fn dispatch(command: Command) -> Result<()> {
+    if command == Command::Help {
+        println!("{}", cli::USAGE);
+        return Ok(());
     }
-
-    match cli.command {
-        Command::Models => {
-            let menus = roles::menus(
-                &config,
-                &arc_core::secrets::Secrets::new(dirs.secrets()),
-                None,
-            )
-            .await?;
-            for (slug, runner) in &menus[&arc_proto::v1::SessionRole::Chat] {
-                println!(
-                    "{slug} {} {:?}",
-                    runner.context_window.unwrap_or_default(),
-                    runner.provider.supported_efforts(slug)
-                );
-            }
-            Ok(())
+    let dirs = DataDirs::from_env()?;
+    if command == Command::Models {
+        let secrets = arc_core::secrets::Secrets::new(dirs.secrets());
+        for (slug, runner) in roles::catalog(&secrets, None).await? {
+            println!(
+                "{slug} {} {:?}",
+                runner.context_window.unwrap_or_default(),
+                runner.provider.supported_efforts(&slug)
+            );
         }
-        Command::Run => daemon::run(config, dirs).await,
+        return Ok(());
+    }
+    telemetry::init(dirs.traces())?;
+    match command {
+        Command::Run => daemon::run(dirs).await,
         Command::Rebuild => rebuild::run(&dirs),
-        Command::Login => login::codex(&config, &dirs).await,
+        Command::Login => login::codex(&dirs).await,
+        Command::Help | Command::Models => unreachable!(),
     }
 }

@@ -5,7 +5,6 @@ use anyhow::{Context as _, Result};
 use arc_core::log::Log;
 use arc_core::orphan;
 use arc_core::projection::{self, Projection, Reader};
-use arc_core::runtime::View;
 use arc_core::secrets::Secrets;
 use arc_core::session::Engine;
 use arc_core::store::Store;
@@ -15,15 +14,16 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
-use crate::config::Config;
 use crate::dirs::DataDirs;
 use crate::turns::Supervisor;
 use crate::{identity, roles, server};
 
-pub async fn run(config: Config, dirs: DataDirs) -> Result<()> {
-    let listener = TcpListener::bind(config.bind)
+const BIND: &str = "127.0.0.1:8787";
+
+pub async fn run(dirs: DataDirs) -> Result<()> {
+    let listener = TcpListener::bind(BIND)
         .await
-        .with_context(|| format!("binding {}", config.bind))?;
+        .with_context(|| format!("binding {BIND}"))?;
     let store = open_store(&dirs)?;
     let reads = Arc::new(Reader::open(dirs.index())?);
     let mut identity = identity::load(dirs.identity())?;
@@ -35,19 +35,18 @@ pub async fn run(config: Config, dirs: DataDirs) -> Result<()> {
         );
         prompt.push_str(&index);
     }
-    let menus = roles::menus(&config, &Secrets::new(dirs.secrets()), identity.clone()).await?;
-    let mut registry = Registry::new(config.max_tool_result_bytes);
+    let catalog = roles::catalog(&Secrets::new(dirs.secrets()), identity.as_deref()).await?;
+    let mut registry = Registry::default();
     registry.register(Box::new(MemoryRead(reads.clone())));
     for tool in workspace::tools() {
         registry.register(tool);
     }
-    let view = View {
-        registry: Arc::new(registry),
-        ..View::default()
-    }
-    .with_menus(menus);
     let (notifier, _) = broadcast::channel(256);
-    let engine = Arc::new(Engine::with_view(store, view).with_notifier(notifier.clone()));
+    let engine = Arc::new(
+        Engine::new(store, registry)
+            .with_catalog(catalog)
+            .with_notifier(notifier.clone()),
+    );
     let supervisor = Arc::new(
         Supervisor::new(engine.clone())
             .with_identity(identity)
