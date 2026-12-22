@@ -156,6 +156,8 @@ message SessionCompacted {
   string summary = 3;
   string prompt_version = 4;
   string model = 5;
+  // Failed assistant attempt omitted from model context, never from history.
+  optional uint64 omitted_seq = 6;
 }
 
 message ContextMeasured {

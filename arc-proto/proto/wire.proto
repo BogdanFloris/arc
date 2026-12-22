@@ -196,6 +196,7 @@ message ModelList {
 // answers with.
 message CompactSession {
   string session_id = 1;
+  string instructions = 2;
 }
 
 // Cancels the caller's own in-flight turn (row 2.5): a graceful cut, not the
