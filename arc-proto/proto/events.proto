@@ -61,6 +61,8 @@ message SessionCreated {
   string working_directory = 14;
   // Preset's initial thinking effort; empty means legacy unknown.
   string thinking = 15;
+  // Explicit picker selection, not an inherited default.
+  bool remember_choice = 16;
 }
 
 // A branch's standing, latest wins on replay: unmarked is scratch and never
@@ -168,6 +170,13 @@ message SessionThinkingSelected {
   string thinking = 2;
 }
 
+message SessionModelSelected {
+  string session_id = 1;
+  string choice = 2;
+  string model = 3;
+  string thinking = 4;
+}
+
 message SessionEvent {
   oneof event {
     SessionCreated session_created = 1;
@@ -181,6 +190,7 @@ message SessionEvent {
     SessionCompacted session_compacted = 10;
     ContextMeasured context_measured = 11;
     SessionThinkingSelected session_thinking_selected = 12;
+    SessionModelSelected session_model_selected = 13;
   }
   reserved 5;  // a reasoning event; streamed-only by decision
 }

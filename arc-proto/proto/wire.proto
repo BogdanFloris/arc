@@ -62,12 +62,19 @@ message SessionStatus {
   string allowance_source = 10;
   // Absent on older daemons; live state, never durable history.
   optional bool turn_running = 11;
+  string model = 12;
 }
 
 // Appends SessionThinkingSelected. Answered with the updated SessionStatus.
 message SetSessionThinking {
   string session_id = 1;
   string thinking = 2;
+}
+
+message SetSessionModel {
+  string session_id = 1;
+  string choice = 2;
+  string thinking = 3;
 }
 
 message FetchHistory {
@@ -155,6 +162,7 @@ message ClientFrame {
     SetSessionThinking set_session_thinking = 31;
     ListMemoryChanges list_memory_changes = 32;
     MemoryReviewRestore memory_review_restore = 33;
+    SetSessionModel set_session_model = 34;
   }
 }
 
@@ -169,13 +177,14 @@ message ListModels {}
 
 message ModelChoice {
   SessionRole role = 1;
-  // the preset name, what SelectModel takes
+  // the model slug for new selections
   string name = 2;
   string provider = 3;
   string model = 4;
   string thinking = 5;
   // the role's current pick: the recorded selection, else the first choice
   bool selected = 6;
+  repeated string supported_thinking = 7;
 }
 
 message ModelList {
@@ -203,6 +212,7 @@ message CreateSession {
   string project = 2;
   string choice = 3;
   string working_directory = 4;
+  string thinking = 5;
 }
 
 // Lists configured projects for local directory detection.

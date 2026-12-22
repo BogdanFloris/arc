@@ -32,6 +32,7 @@ fn session_created_event() -> Event {
         source: Source::System as i32,
         payload: Some(event::Payload::Session(SessionEvent {
             event: Some(session_event::Event::SessionCreated(SessionCreated {
+                remember_choice: false,
                 session_id: "s-01".to_string(),
                 parent_session: String::new(),
                 fork_point: 0,
