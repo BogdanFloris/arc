@@ -1,12 +1,10 @@
-pub mod builtin;
+pub mod memory;
 pub mod workspace;
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-
-use arc_proto::v1::{Budget, SessionRole};
 
 use crate::provider::ToolDefinition;
 use crate::tool::workspace::Grants;
@@ -17,45 +15,12 @@ pub struct TurnContext {
     pub turn_id: String,
     pub grants: Option<Arc<Grants>>,
     pub command_prefix: Vec<String>,
-    /// Serving namespaces; the tool's own list is the fallback.
-    pub namespaces: Option<Arc<Vec<String>>>,
-}
-
-impl TurnContext {
-    pub fn namespaces<'a>(&'a self, fallback: &'a [String]) -> &'a [String] {
-        self.namespaces.as_deref().map_or(fallback, Vec::as_slice)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct JobRequest {
-    pub role: SessionRole,
-    pub project: String,
-    pub brief: String,
-    pub budget: Option<Budget>,
-    pub intent: Intent,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Intent {
-    Analyze,
-    Implement,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContinueRequest {
-    pub session_id: String,
-    pub message: String,
 }
 
 pub struct ToolReply {
     pub content: String,
     pub changed_paths: Vec<String>,
     pub ok: bool,
-    pub memory_events: Vec<arc_proto::v1::memory_event::Event>,
-    pub job_request: Option<JobRequest>,
-    pub continue_request: Option<ContinueRequest>,
-    pub cancel_request: Option<String>,
 }
 
 impl ToolReply {
@@ -64,10 +29,6 @@ impl ToolReply {
             content,
             changed_paths: Vec::new(),
             ok: true,
-            memory_events: Vec::new(),
-            job_request: None,
-            continue_request: None,
-            cancel_request: None,
         }
     }
 
@@ -76,10 +37,6 @@ impl ToolReply {
             content,
             changed_paths: Vec::new(),
             ok: false,
-            memory_events: Vec::new(),
-            job_request: None,
-            continue_request: None,
-            cancel_request: None,
         }
     }
 }
@@ -89,21 +46,13 @@ pub(crate) struct DispatchOutcome {
     pub changed_paths: Vec<String>,
     pub ok: bool,
     pub truncated: bool,
-    pub memory_events: Vec<arc_proto::v1::memory_event::Event>,
-    pub job_request: Option<JobRequest>,
-    pub continue_request: Option<ContinueRequest>,
-    pub cancel_request: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ToolSource {
     Builtin,
-    Jobs,
-    Web,
-    SharedWeb,
     Workspace,
     Patch,
-    Replacement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -128,28 +77,13 @@ impl Editing {
             Self::Replacement => "replacement",
         }
     }
-
-    pub fn source(self) -> ToolSource {
-        match self {
-            Self::Patch => ToolSource::Patch,
-            Self::Replacement => ToolSource::Replacement,
-        }
-    }
 }
 
+#[cfg(test)]
 impl ToolSource {
-    pub const ALL: [ToolSource; 7] = [
-        ToolSource::Builtin,
-        ToolSource::Jobs,
-        ToolSource::Web,
-        ToolSource::SharedWeb,
-        ToolSource::Workspace,
-        ToolSource::Patch,
-        ToolSource::Replacement,
-    ];
+    const ALL: [ToolSource; 3] = [Self::Builtin, Self::Workspace, Self::Patch];
 }
 
-// matches arcd's default max_tool_result_bytes
 pub(crate) const DEFAULT_MAX_RESULT_BYTES: usize = 32 * 1024;
 
 pub trait Tool: Send + Sync {
@@ -162,11 +96,6 @@ pub trait Tool: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ToolReply> + Send + '_>>;
 
     fn set_output_budget(&mut self, _bytes: usize) {}
-}
-
-pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|error| format!("ERROR: could not serialize the reply ({error})."))
 }
 
 pub struct Registry {
@@ -232,10 +161,6 @@ impl Registry {
                     changed_paths: Vec::new(),
                     ok: false,
                     truncated: false,
-                    memory_events: Vec::new(),
-                    job_request: None,
-                    continue_request: None,
-                    cancel_request: None,
                 };
             }
         };
@@ -247,10 +172,6 @@ impl Registry {
             changed_paths: reply.changed_paths,
             ok: reply.ok,
             truncated,
-            memory_events: reply.memory_events,
-            job_request: reply.job_request,
-            continue_request: reply.continue_request,
-            cancel_request: reply.cancel_request,
         }
     }
 
@@ -284,9 +205,9 @@ mod tests {
     }
 
     fn workspace_registry(max_tool_result_bytes: usize) -> Registry {
-        use crate::tool::workspace::{Workspace, tools};
+        use crate::tool::workspace::tools;
         let mut registry = Registry::new(max_tool_result_bytes);
-        for tool in tools(Arc::new(Workspace::new())) {
+        for tool in tools() {
             registry.register(tool);
         }
         registry
@@ -457,15 +378,15 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_paths_survive_the_tool_result_text_cap() {
-        use crate::tool::workspace::{Grant, Grants, Mode, Workspace, write::Write};
+        use crate::tool::workspace::{Grant, Grants, Mode, patch::ApplyPatch};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         let mut registry = Registry::new(4);
-        registry.register(Box::new(Write::new(std::sync::Arc::new(Workspace::new()))));
+        registry.register(Box::new(ApplyPatch));
         let outcome = registry
             .dispatch(
-                "write",
-                serde_json::json!({"path": path, "content": "a"}).to_string(),
+                "apply_patch",
+                serde_json::json!({"input": format!("*** Begin Patch\n*** Add File: {}\n+a\n*** End Patch", path.display())}).to_string(),
                 TurnContext {
                     session_id: "child".to_owned(),
                     grants: Some(std::sync::Arc::new(
@@ -473,7 +394,7 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                &[ToolSource::Replacement],
+                &[ToolSource::Patch],
             )
             .await;
         assert!(outcome.ok);
@@ -579,7 +500,6 @@ mod tests {
             turn_id: "t-42".to_owned(),
             grants: None,
             command_prefix: Vec::new(),
-            namespaces: None,
         };
         let outcome = registry
             .dispatch("where_am_i", "{}".into(), ctx, &ToolSource::ALL)

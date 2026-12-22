@@ -1,6 +1,0 @@
-data: {"candidates": [{"content": {"parts": [{"text": "It is currently **2:00 PM (14:00)** UTC on"}],"role": "model"},"index": 0}],"usageMetadata": {"promptTokenCount": 100,"candidatesTokenCount": 18,"totalTokenCount": 118,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 100}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "AmSMaoe1NfzpvdIPkaGd-Ac"}
-
-data: {"candidates": [{"content": {"parts": [{"text": " Monday, August 24, 2026."}],"role": "model"},"index": 0}],"usageMetadata": {"promptTokenCount": 100,"candidatesTokenCount": 31,"totalTokenCount": 131,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 100}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "AmSMaoe1NfzpvdIPkaGd-Ac"}
-
-data: {"candidates": [{"content": {"parts": [{"text": "","thoughtSignature": "EmYKZAERTTIPJhFBWyPvlXBxKOgpE0K3aT3HP538RryoSIvDBMMgyKAgu4N3hgNQLw2V3+8oAGwau91xwUvYcK159P6or8VHDEB+2cXX+E8141RJIvqDRf3FfUVn5HUMEF8Et8BNhJE="}],"role": "model"},"finishReason": "STOP","index": 0}],"usageMetadata": {"promptTokenCount": 100,"candidatesTokenCount": 31,"totalTokenCount": 131,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 100}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "AmSMaoe1NfzpvdIPkaGd-Ac"}
-

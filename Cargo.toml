@@ -5,11 +5,11 @@ members = [
     "arc-core",
     "arcd",
     "arc",
-    "arc-voice",
 ]
 
 [workspace.package]
-version = "0.1.0"
+# Calendar version also identifies ARC to Codex catalog discovery.
+version = "2026.12.22"
 edition = "2024"
 license = "MIT"
 

@@ -1,4 +1,0 @@
-data: {"candidates": [{"content": {"parts": [{"text": "hello there"}],"role": "model"},"index": 0}],"usageMetadata": {"promptTokenCount": 9,"candidatesTokenCount": 2,"totalTokenCount": 11,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 9}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "52OMarSeJZDqvdIP-6-p8Ao"}
-
-data: {"candidates": [{"content": {"parts": [{"text": "","thoughtSignature": "EmYKZAERTTIPkXKd3uD9PWdTxxTN1CBjfxKugtIpKzBWfyfKZ10QZSV6gU7fBA8TIjn9JqueVvdpdmyVG/uoVwPNWKbIqVU9CVMMf7I48dV+2X2FiBunfFfGr6OUPbQT7YrhxP7fSpg="}],"role": "model"},"finishReason": "STOP","index": 0}],"usageMetadata": {"promptTokenCount": 9,"candidatesTokenCount": 2,"totalTokenCount": 11,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 9}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "52OMarSeJZDqvdIP-6-p8Ao"}
-

@@ -1,4 +1,6 @@
 mod allowance;
+mod catalog;
+pub use catalog::CatalogModel;
 pub mod auth;
 mod stream;
 
@@ -59,6 +61,7 @@ pub struct Codex {
     endpoint: String,
     tokens: Tokens,
     http: reqwest::Client,
+    catalog: Vec<CatalogModel>,
     allowance_cache: tokio::sync::Mutex<allowance::Cache>,
 }
 
@@ -87,6 +90,7 @@ impl Codex {
         endpoint.truncate(endpoint.trim_end_matches('/').len());
         Ok(Self {
             endpoint,
+            catalog: Vec::new(),
             tokens: Tokens::open(secrets, credential, auth_endpoint)?,
             allowance_cache: tokio::sync::Mutex::new(allowance::Cache::default()),
             http: reqwest::Client::builder()
@@ -132,6 +136,14 @@ impl Provider for Codex {
 
     fn allowance(&self) -> BoxFuture<'_, Result<Option<crate::provider::AccountAllowance>, Error>> {
         Box::pin(async move { Codex::allowance(self).await.map(Some) })
+    }
+
+    fn supported_efforts(&self, model: &str) -> Vec<Thinking> {
+        self.catalog
+            .iter()
+            .find(|entry| entry.slug == model)
+            .map(|entry| entry.efforts.clone())
+            .unwrap_or_default()
     }
 
     fn supports_images(&self) -> bool {
@@ -286,11 +298,6 @@ enum WireTool<'a> {
         strict: bool,
     },
 
-    Hosted {
-        #[serde(rename = "type")]
-        kind: &'static str,
-    },
-
     Custom {
         #[serde(rename = "type")]
         kind: &'static str,
@@ -357,7 +364,7 @@ impl<'a> Payload<'a> {
                 level.expect("update group is nonempty"),
             )?);
         }
-        let mut tools: Vec<WireTool> = request
+        let tools: Vec<WireTool> = request
             .tools
             .iter()
             .map(|tool: &ToolDefinition| {
@@ -383,9 +390,6 @@ impl<'a> Payload<'a> {
                 }
             })
             .collect();
-        if request.web {
-            tools.push(WireTool::Hosted { kind: "web_search" });
-        }
         let has_tools = !tools.is_empty();
         Ok(Self {
             model: &request.model,
@@ -415,7 +419,8 @@ impl<'a> Payload<'a> {
 fn effort(thinking: Thinking) -> Option<&'static str> {
     match thinking {
         Thinking::Default => None,
-        Thinking::Minimal | Thinking::Low => Some("low"),
+        Thinking::Minimal => Some("minimal"),
+        Thinking::Low => Some("low"),
         Thinking::None => Some("none"),
         Thinking::Medium => Some("medium"),
         Thinking::High => Some("high"),
@@ -570,10 +575,8 @@ mod tests {
                 })
                 .collect(),
             tools: Vec::new(),
-            seed: None,
             thinking: Thinking::Default,
             thinking_updates: Vec::new(),
-            web: false,
             cache_key: None,
         }
     }
@@ -589,6 +592,67 @@ mod tests {
             .write("codex", &credential.to_json())
             .expect("writes");
         Codex::with_auth(endpoint, secrets, "codex", endpoint).expect("opens")
+    }
+
+    #[tokio::test]
+    async fn catalog_uses_arc_identity_and_serves_only_advertised_efforts() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = provider(dir.path(), &server.uri(), u64::MAX);
+        Mock::given(method("GET"))
+            .and(path("/codex/models"))
+            .and(wiremock::matchers::query_param(
+                "client_version",
+                crate::VERSION,
+            ))
+            .and(header("user-agent", format!("arc/{}", crate::VERSION)))
+            .and(header("originator", "arc"))
+            .and(header(ACCOUNT_HEADER, "acct_42"))
+            .and(header(
+                "authorization",
+                format!("Bearer {}", fake_access_token("acct_42")),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"slug":"private", "visibility":"hide", "context_window":1024},
+                {"slug":"second", "visibility":"list", "priority":20, "context_window":65536},
+                {"slug":"first", "visibility":"list", "priority":10, "context_window":131_072,
+                 "default_reasoning_level":"high", "supported_reasoning_levels":[
+                     {"effort":"low"},{"effort":"future"},{"effort":"high"}]}
+            ]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let models = codex.models().await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].slug, "first");
+        assert_eq!(models[0].context_window, 131_072);
+        assert_eq!(models[0].thinking, Thinking::High);
+        assert_eq!(
+            codex.supported_efforts("first"),
+            [Thinking::Low, Thinking::High]
+        );
+        assert!(codex.supported_efforts("second").is_empty());
+    }
+
+    #[tokio::test]
+    async fn catalog_distinguishes_empty_from_filtered_results() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut codex = provider(dir.path(), &server.uri(), u64::MAX);
+        Mock::given(path("/codex/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                {"slug":"hidden", "visibility":"hide", "context_window":1024},
+                {"slug":"no-window", "visibility":"list"}
+            ]})))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            codex.models().await,
+            Err(Error::EmptyCatalog {
+                received: 2,
+                listed: 1
+            })
+        ));
     }
 
     fn sse_body(text: &str) -> String {
@@ -641,7 +705,7 @@ mod tests {
 
     #[test]
     fn thinking_updates_keep_initial_effort_and_coalesce_positions() {
-        assert_eq!(effort(Thinking::Minimal), Some("low"));
+        assert_eq!(effort(Thinking::Minimal), Some("minimal"));
         let mut req = request(None, &[(Role::User, "first"), (Role::Assistant, "reply")]);
         req.thinking = Thinking::High;
         req.thinking_updates = vec![
@@ -806,19 +870,6 @@ mod tests {
         let (_, requests) = complete_against(template, req).await;
         assert_eq!(requests[0].headers["session-id"], "session-7");
         assert_eq!(requests[0].headers["thread-id"], "session-7");
-    }
-
-    #[tokio::test]
-    async fn a_web_request_offers_the_hosted_search_tool() {
-        let mut req = request(None, &[(Role::User, "what happened today?")]);
-        req.web = true;
-        let template = ResponseTemplate::new(200).set_body_string(sse_body("ok"));
-
-        let (_, requests) = complete_against(template, req).await;
-
-        let body = body(&requests);
-        assert_eq!(body["tools"], json!([{"type": "web_search"}]));
-        assert_eq!(body["tool_choice"], "auto");
     }
 
     #[tokio::test]

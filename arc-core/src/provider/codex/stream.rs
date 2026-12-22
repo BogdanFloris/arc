@@ -243,16 +243,22 @@ impl FrameParser for Parser {
                     finished: Some(stop),
                 });
             }
-            "response.failed" => {
-                let error = event.response.unwrap_or_default().error.unwrap_or_default();
+            "response.failed" | "error" => {
+                let mut error = event
+                    .response
+                    .and_then(|r| r.error)
+                    .or(event.error)
+                    .unwrap_or_default();
+                error.code = error.code.or(event.code);
+                error.message = error.message.or(event.message);
+                error.resets_at = error.resets_at.or(event.resets_at);
+                if error.code.as_deref().is_none_or(str::is_empty)
+                    && error.message.as_deref().is_none_or(str::is_empty)
+                {
+                    error.message =
+                        Some(format!("Codex sent {} without error details", event.kind));
+                }
                 return Err(refusal(error));
-            }
-            "error" => {
-                return Err(refusal(ErrorJson {
-                    code: event.code,
-                    message: event.message,
-                    resets_at: None,
-                }));
             }
             _ => {}
         }
@@ -407,6 +413,8 @@ struct Event {
     part: Option<serde_json::Value>,
     annotation: Option<serde_json::Value>,
     response: Option<ResponseJson>,
+    error: Option<ErrorJson>,
+    resets_at: Option<u64>,
     code: Option<String>,
     message: Option<String>,
 }
@@ -991,6 +999,19 @@ mod tests {
                 assert!(detail.contains("plan limit"), "{detail}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failures_accept_nested_errors_and_never_report_an_empty_reason() {
+        let nested = json!({"type":"error","error":{"code":"server_error","message":"try later"}});
+        let missing = json!({"type":"response.failed","response":{"status":"failed"}});
+        for (frame, expected) in [
+            (nested, "server_error: try later"),
+            (missing, "Codex sent response.failed without error details"),
+        ] {
+            let seen = deltas(vec![sse(&[frame])]).await;
+            assert!(matches!(seen.as_slice(), [Err(Error::Refused(detail))] if detail == expected));
         }
     }
 

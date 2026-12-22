@@ -4,13 +4,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use arc_proto::v1::{
     BranchMarked, Event, HistoryEntry, HistoryMessage, HistoryServerCall, HistoryToolCall,
-    HistoryToolResult, ImageAttachment, MemoryChange, MemoryChanges, MemoryEvent, MemoryRecord,
-    MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordReviewed, MemoryRecordSuperseded,
-    MemoryRecordUpdated, MessageAppended, Provenance, ProvenanceEntry, Role, RoleEvent,
-    RoleModelSelected, ServerCallRecorded, SessionCompacted, SessionConsolidated, SessionCreated,
-    SessionEvent, SessionRole, SessionThinkingSelected, SessionTitled, Source, ToolCallIssued,
-    ToolResultRecorded, event, history_entry, memory_change, memory_event, memory_record,
-    role_event, session_event,
+    HistoryToolResult, ImageAttachment, MemoryEvent, MemoryRecord, MemoryRecordCreated,
+    MemoryRecordDeleted, MemoryRecordReviewed, MemoryRecordSuperseded, MemoryRecordUpdated,
+    MessageAppended, Provenance, Role, RoleEvent, RoleModelSelected, ServerCallRecorded,
+    SessionCompacted, SessionConsolidated, SessionCreated, SessionEvent, SessionRole,
+    SessionThinkingSelected, SessionTitled, Source, ToolCallIssued, ToolResultRecorded, event,
+    history_entry, memory_change, memory_event, memory_record, role_event, session_event,
 };
 use prost_types::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
@@ -35,9 +34,6 @@ pub(crate) const SCHEMA_VERSION: u32 = 27;
 const LAST_SEQ_KEY: &str = "last_seq";
 
 const MEMORY_REVISION_KEY: &str = "memory_revision";
-
-// Bound reads, not durable history.
-pub(crate) const MAX_MEMORY_CHANGES: usize = 20;
 
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
@@ -293,65 +289,13 @@ pub enum MessageRow {
         truncated: bool,
         turn_id: String,
     },
-    // a provider-side invocation, arrived resolved; display and archive only
+    // a provider-side invocation, arrived resolved; display only
     ServerCall {
         name: String,
         arguments_json: String,
         response_json: String,
         turn_id: String,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryIndexEntry {
-    pub id: String,
-    pub namespace: String,
-    pub kind: i32,
-    pub title: String,
-    pub summary: String,
-    pub body: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConsolidationRow {
-    pub seq: u64,
-    pub ts: Option<i64>,
-    pub row: MessageRow,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeletedMemoryEntry {
-    pub id: String,
-    pub namespace: String,
-    pub title: String,
-    pub summary: String,
-    pub deleted_seq: u64,
-    pub deleted_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DueSession {
-    pub session_id: String,
-    pub latest_seq: u64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReviewItem {
-    pub record: MemoryRecord,
-    pub changed_at: i64,
-    pub supersedes: Vec<Predecessor>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Predecessor {
-    pub id: String,
-    pub title: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MemoryRecordState {
-    pub record: MemoryRecord,
-    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,6 +454,16 @@ impl Projection {
             event::Payload::Session(SessionEvent { event: Some(kind) }) => match kind {
                 session_event::Event::SessionCreated(created) => {
                     insert_session(&tx, event, created)?;
+                    if created.remember_choice {
+                        select_role_model(
+                            &tx,
+                            event,
+                            &RoleModelSelected {
+                                role: created.role,
+                                choice: created.choice.clone(),
+                            },
+                        )?;
+                    }
                 }
                 session_event::Event::MessageAppended(appended) => {
                     insert_message(&tx, event, appended)?;
@@ -517,6 +471,32 @@ impl Projection {
                 session_event::Event::ToolCallIssued(call) => insert_tool_call(&tx, event, call)?,
                 session_event::Event::SessionTitled(titled) => {
                     mark_titled(&tx, event, titled)?;
+                }
+                session_event::Event::SessionModelSelected(selected) => {
+                    select_role_model(
+                        &tx,
+                        event,
+                        &RoleModelSelected {
+                            role: SessionRole::Chat as i32,
+                            choice: selected.choice.clone(),
+                        },
+                    )?;
+                    tx.execute(
+                        "UPDATE sessions SET model = ?2, choice = ?3 WHERE id = ?1",
+                        (&selected.session_id, &selected.model, &selected.choice),
+                    )?;
+                    tx.execute(
+                        "DELETE FROM context_status WHERE session_id = ?1",
+                        [&selected.session_id],
+                    )?;
+                    select_session_thinking(
+                        &tx,
+                        event,
+                        &SessionThinkingSelected {
+                            session_id: selected.session_id.clone(),
+                            thinking: selected.thinking.clone(),
+                        },
+                    )?;
                 }
                 session_event::Event::SessionThinkingSelected(selected) => {
                     select_session_thinking(&tx, event, selected)?;
@@ -597,20 +577,6 @@ impl Projection {
 
     pub(crate) fn last_seq(&self) -> Result<Option<u64>, Error> {
         meta_seq(&self.conn, LAST_SEQ_KEY)
-    }
-
-    /// Any memory event moves it, deletions included.
-    #[tracing::instrument(
-        name = "memory.revision",
-        skip_all,
-        fields(revision = tracing::field::Empty)
-    )]
-    pub fn memory_revision(&self) -> Result<Option<u64>, Error> {
-        let revision = meta_seq(&self.conn, MEMORY_REVISION_KEY)?;
-        if let Some(revision) = revision {
-            tracing::Span::current().record("revision", revision);
-        }
-        Ok(revision)
     }
 
     pub(crate) fn session_role(&self, session_id: &str) -> Result<Option<i32>, Error> {
@@ -698,18 +664,6 @@ impl Projection {
         Ok(choice.flatten().filter(|choice| !choice.is_empty()))
     }
 
-    pub(crate) fn session_editing(&self, session_id: &str) -> Result<Option<String>, Error> {
-        let editing: Option<Option<String>> = self
-            .conn
-            .query_row(
-                "SELECT editing FROM sessions WHERE id = ?1",
-                [session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(editing.flatten().filter(|editing| !editing.is_empty()))
-    }
-
     pub(crate) fn session_thinking(&self, session_id: &str) -> Result<Option<String>, Error> {
         self.session_thinking_at(session_id, i64::MAX as u64)
     }
@@ -743,18 +697,6 @@ impl Projection {
         session_id: &str,
     ) -> Result<Vec<(u64, String)>, Error> {
         lineage_thinking_changes(&self.conn, session_id)
-    }
-
-    pub(crate) fn session_title(&self, session_id: &str) -> Result<Option<String>, Error> {
-        let title: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT title FROM sessions WHERE id = ?1",
-                [session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(title.filter(|title| !title.is_empty()))
     }
 
     pub(crate) fn session_grants(&self, session_id: &str) -> Result<Vec<(String, bool)>, Error> {
@@ -802,18 +744,6 @@ impl Projection {
 
     pub fn messages(&self, session_id: &str) -> Result<Vec<MessageRow>, Error> {
         messages(&self.conn, session_id)
-    }
-
-    /// Only the rows this session logged itself, never inherited history.
-    #[tracing::instrument(
-        name = "memory.consolidation_rows",
-        skip_all,
-        fields(session_id = %session_id, rows = tracing::field::Empty)
-    )]
-    pub fn consolidation_rows(&self, session_id: &str) -> Result<Vec<ConsolidationRow>, Error> {
-        let rows = consolidation_rows(&self.conn, session_id)?;
-        tracing::Span::current().record("rows", rows.len());
-        Ok(rows)
     }
 
     pub(crate) fn lineage_messages(&self, session_id: &str) -> Result<Vec<MessageRow>, Error> {
@@ -895,20 +825,6 @@ impl Projection {
             .optional()?)
     }
 
-    pub(crate) fn ancestors(&self, session_id: &str) -> Result<Vec<String>, Error> {
-        let mut visited: HashSet<String> = HashSet::from([session_id.to_owned()]);
-        let mut chain = Vec::new();
-        let mut current = session_id.to_owned();
-        while let Some((parent, _)) = session_parent(&self.conn, &current)? {
-            if !visited.insert(parent.clone()) {
-                break;
-            }
-            chain.push(parent.clone());
-            current = parent;
-        }
-        Ok(chain)
-    }
-
     pub fn call_ids(&self, session_id: &str) -> Result<HashSet<String>, Error> {
         let mut stmt = self.conn.prepare(
             "SELECT call_id FROM messages
@@ -918,206 +834,6 @@ impl Projection {
             row.get::<_, String>(0)
         })?;
         Ok(rows.collect::<Result<HashSet<_>, _>>()?)
-    }
-
-    /// Job sessions with a recorded dispatching parent: `(session_id,
-    /// parent_session, role)`. A job session created before 6.34 has no
-    /// recorded parent and is absent here — it cannot be repaired.
-    pub(crate) fn parented_job_sessions(&self) -> Result<Vec<(String, String, i32)>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, dispatched_by, role FROM sessions
-             WHERE dispatched_by IS NOT NULL AND role IN (?1, ?2)",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![
-                arc_proto::v1::SessionRole::Executor as i32,
-                arc_proto::v1::SessionRole::Archivist as i32
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i32>(2)?,
-                ))
-            },
-        )?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// Whether `parent_session_id` already carries a handback message for
-    /// `child_session_id` (`record_handback`'s `"Job {id} finished/stopped"`
-    /// prefix, system-sourced) — a job already concluded must not be handed
-    /// back a second time.
-    pub(crate) fn parent_has_handback_for(
-        &self,
-        parent_session_id: &str,
-        child_session_id: &str,
-    ) -> Result<bool, Error> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM messages
-                 WHERE session_id = ?1 AND kind = ?2 AND source = ?3
-                   AND content LIKE 'Job ' || ?4 || ' %'
-             )",
-            rusqlite::params![
-                parent_session_id,
-                KIND_MESSAGE,
-                arc_proto::v1::Source::System as i32,
-                child_session_id
-            ],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// A job session's summed usage across every message it carries: what a
-    /// resumed job's spent counter seeds from, instead of restarting at zero.
-    pub(crate) fn session_token_total(&self, session_id: &str) -> Result<u64, Error> {
-        let total: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)
-             FROM messages WHERE session_id = ?1 AND kind = ?2",
-            rusqlite::params![session_id, KIND_MESSAGE],
-            |row| row.get(0),
-        )?;
-        Ok(u64::try_from(total).unwrap_or(0))
-    }
-
-    pub(crate) fn untitled_sessions(&self) -> Result<Vec<String>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM sessions WHERE title IS NULL OR title = '' ORDER BY started_at, id",
-        )?;
-        Ok(stmt
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?)
-    }
-
-    pub(crate) fn due_for_consolidation(
-        &self,
-        idle_cutoff_micros: i64,
-    ) -> Result<Vec<DueSession>, Error> {
-        // a branch never marked REAL is scratch: it never writes distilled
-        // memory, fuller semantics (mark, unmark) are row 2.4's
-        let mut stmt = self.conn.prepare(
-            "SELECT s.id, MAX(m.seq)
-             FROM sessions s JOIN messages m ON m.session_id = s.id
-             WHERE s.parent_session IS NULL OR s.disposition = ?2
-             GROUP BY s.id
-             HAVING MAX(m.ts) < ?1
-                AND (s.consolidated_through IS NULL
-                     OR MAX(m.seq) > s.consolidated_through)
-             ORDER BY MAX(m.ts), s.id",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![
-                idle_cutoff_micros,
-                arc_proto::v1::branch_marked::Disposition::Real as i32
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        rows.map(|row| {
-            let (session_id, seq) = row?;
-            Ok(DueSession {
-                session_id,
-                latest_seq: u64::try_from(seq).map_err(|_| Error::SeqOutOfRange {
-                    seq: i128::from(seq),
-                })?,
-            })
-        })
-        .collect()
-    }
-
-    pub(crate) fn latest_seq(&self, session_id: &str) -> Result<Option<u64>, Error> {
-        let stored: Option<i64> = self.conn.query_row(
-            "SELECT MAX(seq) FROM messages WHERE session_id = ?1",
-            [session_id],
-            |row| row.get(0),
-        )?;
-        stored
-            .map(|seq| {
-                u64::try_from(seq).map_err(|_| Error::SeqOutOfRange {
-                    seq: i128::from(seq),
-                })
-            })
-            .transpose()
-    }
-
-    pub(crate) fn memory_index(&self) -> Result<Vec<MemoryIndexEntry>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, namespace, kind, title, summary, body FROM memory_records
-             WHERE status = ?1 ORDER BY namespace, kind, title, id",
-        )?;
-        let rows = stmt.query_map([memory_record::Status::Active as i32], |row| {
-            Ok(MemoryIndexEntry {
-                id: row.get(0)?,
-                namespace: row.get(1)?,
-                kind: row.get(2)?,
-                title: row.get(3)?,
-                summary: row.get(4)?,
-                body: row.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    pub fn review_items(&self, since_micros: i64) -> Result<Vec<ReviewItem>, Error> {
-        review_items(&self.conn, since_micros)
-    }
-
-    /// Never a remembered fact, and never carries a body.
-    #[tracing::instrument(
-        name = "memory.deleted_feedback",
-        skip_all,
-        fields(records = tracing::field::Empty)
-    )]
-    pub fn deleted_memory(&self) -> Result<Vec<DeletedMemoryEntry>, Error> {
-        let entries = deleted_memory(&self.conn)?;
-        tracing::Span::current().record("records", entries.len());
-        Ok(entries)
-    }
-
-    pub fn active_memory_records(&self) -> Result<Vec<MemoryRecord>, Error> {
-        active_memory_records(&self.conn)
-    }
-
-    #[tracing::instrument(name = "memory.changes", skip_all)]
-    pub fn memory_changes(&self) -> Result<MemoryChanges, Error> {
-        memory_changes(&self.conn)
-    }
-
-    pub fn memory_active_at(&self, at_micros: i64) -> Result<Vec<MemoryRecord>, Error> {
-        memory_active_at(&self.conn, at_micros)
-    }
-
-    pub(crate) fn memory_record(&self, id: &str) -> Result<Option<MemoryRecordState>, Error> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT kind, namespace, title, summary, body, links, provenance,
-                        status, superseded_by
-                 FROM memory_records WHERE id = ?1",
-                [id],
-                |row| {
-                    Ok(MemoryRecordState {
-                        record: MemoryRecord {
-                            id: id.to_owned(),
-                            kind: row.get(0)?,
-                            namespace: row.get(1)?,
-                            title: row.get(2)?,
-                            summary: row.get(3)?,
-                            body: row.get(4)?,
-                            links: links_from_json(&row.get::<_, String>(5)?)
-                                .map_err(|e| bad_json_column(5, &e))?,
-                            provenance: provenance_from_json(
-                                row.get::<_, Option<String>>(6)?.as_deref(),
-                            )
-                            .map_err(|e| bad_json_column(6, &e))?,
-                            status: row.get(7)?,
-                        },
-                        superseded_by: row.get(8)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
     }
 }
 
@@ -1141,6 +857,26 @@ pub struct Reader {
 }
 
 impl Reader {
+    #[tracing::instrument(name = "memory.index", skip_all)]
+    pub fn memory_index(&self) -> Result<String, Error> {
+        let conn = self.conn();
+        let mut query = conn.prepare("SELECT id, namespace, title, summary FROM memory_records WHERE status = ?1 ORDER BY namespace, id")?;
+        let rows = query.query_map([memory_record::Status::Active as i32], |row| {
+            let [id, namespace, title, summary]: [String; 4] =
+                [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?];
+            Ok(format!("- {namespace}: {title} — {summary} ({id})"))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+    }
+
+    #[tracing::instrument(name = "memory.read", skip_all)]
+    pub(crate) fn memory_read(&self, id: &str) -> Result<Option<String>, Error> {
+        Ok(self.conn().query_row(
+            "SELECT json_object('id', id, 'namespace', namespace, 'title', title, 'summary', summary, 'body', body, 'links', json(links), 'provenance', json(provenance)) FROM memory_records WHERE id = ?1 AND status = ?2",
+            rusqlite::params![id, memory_record::Status::Active as i32], |row| row.get(0)
+        ).optional()?)
+    }
+
     pub fn context_status(
         &self,
         session_id: &str,
@@ -1176,23 +912,6 @@ impl Reader {
                 ..history_entry(row)
             })
             .collect())
-    }
-
-    pub fn review_items(&self, since_micros: i64) -> Result<Vec<ReviewItem>, Error> {
-        review_items(&self.conn(), since_micros)
-    }
-
-    #[tracing::instrument(name = "memory.changes", skip_all)]
-    pub fn memory_changes(&self) -> Result<MemoryChanges, Error> {
-        memory_changes(&self.conn())
-    }
-
-    pub fn active_memory_records(&self) -> Result<Vec<MemoryRecord>, Error> {
-        active_memory_records(&self.conn())
-    }
-
-    pub fn memory_active_at(&self, at_micros: i64) -> Result<Vec<MemoryRecord>, Error> {
-        memory_active_at(&self.conn(), at_micros)
     }
 
     pub fn fork_parent(&self, session_id: &str) -> Result<Option<(String, u64)>, Error> {
@@ -1459,13 +1178,6 @@ pub(crate) fn messages(conn: &Connection, session_id: &str) -> Result<Vec<Messag
         .collect())
 }
 
-fn consolidation_rows(conn: &Connection, session_id: &str) -> Result<Vec<ConsolidationRow>, Error> {
-    Ok(messages_with_seq(conn, session_id)?
-        .into_iter()
-        .map(|(seq, ts, row)| ConsolidationRow { seq, ts, row })
-        .collect())
-}
-
 fn messages_with_seq(
     conn: &Connection,
     session_id: &str,
@@ -1724,167 +1436,6 @@ fn session_parent(conn: &Connection, session_id: &str) -> Result<Option<(String,
     }))
 }
 
-/// The `:review` pane's default lookback; the queue's live count uses the
-/// same window so it matches what opening the pane shows.
-pub const REVIEW_WINDOW_MICROS: i64 = 7 * 24 * 3_600 * 1_000_000;
-
-pub(crate) fn review_items(conn: &Connection, since_micros: i64) -> Result<Vec<ReviewItem>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT id, kind, namespace, title, summary, body, links, provenance,
-                status, changed_at
-         FROM memory_records
-         WHERE changed_at >= ?1
-           AND status = ?2
-           AND (reviewed_at IS NULL OR reviewed_at < changed_at)
-         ORDER BY changed_at, id",
-    )?;
-    let mut predecessors =
-        conn.prepare("SELECT id, title FROM memory_records WHERE superseded_by = ?1 ORDER BY id")?;
-    let active = memory_record::Status::Active as i32;
-    let rows = stmt.query_map(rusqlite::params![since_micros, active], |row| {
-        Ok(ReviewItem {
-            record: MemoryRecord {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                namespace: row.get(2)?,
-                title: row.get(3)?,
-                summary: row.get(4)?,
-                body: row.get(5)?,
-                links: links_from_json(&row.get::<_, String>(6)?)
-                    .map_err(|e| bad_json_column(6, &e))?,
-                provenance: provenance_from_json(row.get::<_, Option<String>>(7)?.as_deref())
-                    .map_err(|e| bad_json_column(7, &e))?,
-                status: row.get(8)?,
-            },
-            supersedes: Vec::new(),
-            changed_at: row.get(9)?,
-        })
-    })?;
-    let mut items: Vec<ReviewItem> = rows.collect::<Result<_, _>>()?;
-    for item in &mut items {
-        let rows = predecessors.query_map([item.record.id.as_str()], |row| {
-            Ok(Predecessor {
-                id: row.get(0)?,
-                title: row.get(1)?,
-            })
-        })?;
-        item.supersedes = rows.collect::<Result<_, _>>()?;
-    }
-    Ok(items)
-}
-
-fn active_memory_records(conn: &Connection) -> Result<Vec<MemoryRecord>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT id, kind, namespace, title, summary, body, links, provenance, status
-         FROM memory_records WHERE status = ?1
-         ORDER BY namespace, kind, title, id",
-    )?;
-    let rows = stmt.query_map([memory_record::Status::Active as i32], |row| {
-        Ok(MemoryRecord {
-            id: row.get(0)?,
-            kind: row.get(1)?,
-            namespace: row.get(2)?,
-            title: row.get(3)?,
-            summary: row.get(4)?,
-            body: row.get(5)?,
-            links: links_from_json(&row.get::<_, String>(6)?)
-                .map_err(|e| bad_json_column(6, &e))?,
-            provenance: provenance_from_json(row.get::<_, Option<String>>(7)?.as_deref())
-                .map_err(|e| bad_json_column(7, &e))?,
-            status: row.get(8)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-// not active memory: no records, review, or as-of read consults this table
-fn deleted_memory(conn: &Connection) -> Result<Vec<DeletedMemoryEntry>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT id, namespace, title, summary, deleted_seq, deleted_at
-         FROM deleted_memory ORDER BY deleted_seq, id",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(DeletedMemoryEntry {
-            id: row.get(0)?,
-            namespace: row.get(1)?,
-            title: row.get(2)?,
-            summary: row.get(3)?,
-            deleted_seq: u64::try_from(row.get::<_, i64>(4)?)
-                .map_err(|_| bad_column(4, "deleted_seq out of range"))?,
-            deleted_at: row.get(5)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-// Keep revision and changes in one read snapshot.
-fn memory_changes(conn: &Connection) -> Result<MemoryChanges, Error> {
-    let tx = conn.unchecked_transaction()?;
-    let changes = {
-        let mut stmt = tx.prepare(
-            "SELECT seq, at, source, action, record_id, superseded_id,
-                    namespace, kind, title, summary
-             FROM memory_changes ORDER BY seq DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![i64::try_from(MAX_MEMORY_CHANGES).unwrap_or(i64::MAX)],
-            |row| {
-                Ok(MemoryChange {
-                    seq: u64::try_from(row.get::<_, i64>(0)?)
-                        .map_err(|_| bad_column(0, "seq out of range"))?,
-                    at: row.get::<_, Option<i64>>(1)?.map(timestamp_from_micros),
-                    source: row.get(2)?,
-                    action: row.get(3)?,
-                    record_id: row.get(4)?,
-                    superseded_id: row.get(5)?,
-                    namespace: row.get(6)?,
-                    kind: row.get(7)?,
-                    title: row.get(8)?,
-                    summary: row.get(9)?,
-                })
-            },
-        )?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    let revision = meta_seq(&tx, MEMORY_REVISION_KEY)?.unwrap_or_default();
-    tx.commit()?;
-    Ok(MemoryChanges { changes, revision })
-}
-
-/// The records held at `at_micros`, each in its last-known form: a record
-/// is active on [`created_at`, `superseded_at`). Content is not reconstructed —
-/// the log holds that — and a purged record is absent from history too,
-/// which is the point of a purge. Rows missing a timestamp (a create or
-/// supersede event without one) are excluded rather than guessed.
-fn memory_active_at(conn: &Connection, at_micros: i64) -> Result<Vec<MemoryRecord>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT id, kind, namespace, title, summary, body, links, provenance, status
-         FROM memory_records
-         WHERE created_at IS NOT NULL AND created_at <= ?1
-           AND (status = ?2 OR (superseded_at IS NOT NULL AND superseded_at > ?1))
-         ORDER BY namespace, kind, title, id",
-    )?;
-    let rows = stmt.query_map(
-        rusqlite::params![at_micros, memory_record::Status::Active as i32],
-        |row| {
-            Ok(MemoryRecord {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                namespace: row.get(2)?,
-                title: row.get(3)?,
-                summary: row.get(4)?,
-                body: row.get(5)?,
-                links: links_from_json(&row.get::<_, String>(6)?)
-                    .map_err(|e| bad_json_column(6, &e))?,
-                provenance: provenance_from_json(row.get::<_, Option<String>>(7)?.as_deref())
-                    .map_err(|e| bad_json_column(7, &e))?,
-                status: row.get(8)?,
-            })
-        },
-    )?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
 pub(crate) fn history_entry(row: MessageRow) -> HistoryEntry {
     let entry = match row {
         MessageRow::Checkpoint { content } => history_entry::Entry::Message(HistoryMessage {
@@ -1980,6 +1531,7 @@ fn event_kind(payload: &event::Payload) -> &'static str {
             session_event::Event::BranchMarked(_) => "branch_marked",
             session_event::Event::SessionConsolidated(_) => "session_consolidated",
             session_event::Event::SessionTitled(_) => "session_titled",
+            session_event::Event::SessionModelSelected(_) => "session_model_selected",
             session_event::Event::SessionThinkingSelected(_) => "session_thinking_selected",
             session_event::Event::SessionCompacted(_) => "session_compacted",
             session_event::Event::ContextMeasured(_) => "context_measured",
@@ -2025,14 +1577,6 @@ fn role_selection(conn: &Connection, role: SessionRole) -> Result<Option<String>
             |row| row.get(0),
         )
         .optional()?)
-}
-
-pub(crate) fn bad_json_column(index: usize, source: &serde_json::Error) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        index,
-        rusqlite::types::Type::Text,
-        source.to_string().into(),
-    )
 }
 
 fn insert_session(
@@ -2231,7 +1775,7 @@ fn insert_server_call(
             &call.provider_roundtrip,
         ],
     )?;
-    // web content the model read is archive-searchable, like a tool result
+    // web content the model read is indexed, like a tool result
     index_content(tx, event.seq, &call.response_json)
 }
 
@@ -2697,10 +2241,6 @@ fn links_json(links: &[String]) -> String {
     serde_json::to_string(links).expect("strings always serialize")
 }
 
-pub(crate) fn links_from_json(json: &str) -> Result<Vec<String>, serde_json::Error> {
-    serde_json::from_str(json)
-}
-
 fn provenance_json(provenance: Option<&Provenance>) -> Option<String> {
     let entries: Vec<ProvenanceEntryJson> = provenance?
         .entries
@@ -2714,25 +2254,6 @@ fn provenance_json(provenance: Option<&Provenance>) -> Option<String> {
         })
         .collect();
     Some(serde_json::to_string(&entries).expect("strings and integers always serialize"))
-}
-
-pub(crate) fn provenance_from_json(
-    json: Option<&str>,
-) -> Result<Option<Provenance>, serde_json::Error> {
-    let Some(json) = json else { return Ok(None) };
-    let entries: Vec<ProvenanceEntryJson> = serde_json::from_str(json)?;
-    Ok(Some(Provenance {
-        entries: entries
-            .into_iter()
-            .map(|entry| ProvenanceEntry {
-                session_id: entry.session_id,
-                ts: entry.ts.map(|ts| Timestamp {
-                    seconds: ts.seconds,
-                    nanos: ts.nanos,
-                }),
-            })
-            .collect(),
-    }))
 }
 
 fn set_last_seq(tx: &Transaction<'_>, seq: u64) -> Result<(), Error> {
@@ -2785,33 +2306,23 @@ fn epoch_micros(ts: Option<&Timestamp>) -> Option<i64> {
     )
 }
 
-fn timestamp_from_micros(micros: i64) -> Timestamp {
-    Timestamp {
-        seconds: micros.div_euclid(1_000_000),
-        nanos: i32::try_from(micros.rem_euclid(1_000_000) * 1_000).unwrap_or_default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use arc_proto::v1::{
-        BranchMarked, Event, HistoryEntry, ImageAttachment, MemoryChanges, MemoryEvent,
-        MemoryRecord, MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordSuperseded,
-        MemoryRecordUpdated, MessageAppended, Provenance, ProvenanceEntry, Role, SessionCompacted,
-        SessionConsolidated, SessionCreated, SessionEvent, SessionRole, Source, ToolCallIssued,
+        BranchMarked, Event, HistoryEntry, ImageAttachment, MemoryEvent, MemoryRecord,
+        MemoryRecordCreated, MemoryRecordDeleted, MemoryRecordSuperseded, MemoryRecordUpdated,
+        MessageAppended, Provenance, ProvenanceEntry, Role, SessionCompacted, SessionConsolidated,
+        SessionCreated, SessionEvent, SessionRole, SessionTitled, Source, ToolCallIssued,
         ToolOutcome, ToolResultRecorded, WorkspaceGrant, event, history_entry, memory_change,
         memory_event, memory_record, session_event,
     };
     use prost_types::Timestamp;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, OptionalExtension};
     use tempfile::TempDir;
 
-    use super::{
-        DeletedMemoryEntry, DueSession, Error, MessageRow, Predecessor, Projection, Reader,
-        ReplayError, ReplayStats, SessionSummary, replay,
-    };
+    use super::{Error, MessageRow, Projection, ReplayError, ReplayStats, SessionSummary, replay};
     use crate::log::{Log, LogReader, discover_segments};
 
     const TS_SECONDS: i64 = 1_700_000_000;
@@ -3019,6 +2530,7 @@ mod tests {
             source: Source::User as i32,
             payload: Some(event::Payload::Session(SessionEvent {
                 event: Some(session_event::Event::SessionCreated(SessionCreated {
+                    remember_choice: false,
                     session_id: "s-01".to_string(),
                     parent_session: String::new(),
                     fork_point: 0,
@@ -3780,6 +3292,7 @@ mod tests {
             source: Source::User as i32,
             payload: Some(event::Payload::Session(SessionEvent {
                 event: Some(session_event::Event::SessionCreated(SessionCreated {
+                    remember_choice: false,
                     session_id: id.to_string(),
                     parent_session: String::new(),
                     fork_point: 0,
@@ -4095,6 +3608,30 @@ mod tests {
         assert_eq!(dump(&projection), dump(&one_shot));
     }
 
+    #[test]
+    fn memory_index_is_active_only_and_bodies_require_a_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let mut projection = Projection::open(&path).unwrap();
+        let reads = super::Reader::open(&path).unwrap();
+        projection
+            .apply(&mem_created(1, record("mr-1", "Old", "gone")))
+            .unwrap();
+        projection
+            .apply(&mem_superseded(2, "mr-1", record("mr-2", "New", "short")))
+            .unwrap();
+        let index = reads.memory_index().unwrap();
+        assert_eq!(index, "- global: New — short (mr-2)");
+        assert!(reads.memory_read("mr-1").unwrap().is_none());
+        let body = reads.memory_read("mr-2").unwrap().unwrap();
+        assert!(body.contains("New, at length"));
+        assert!(body.contains("mr-linked"));
+        assert!(body.contains("s-01"));
+        projection.apply(&mem_deleted(3, "mr-2")).unwrap();
+        assert!(reads.memory_index().unwrap().is_empty());
+        assert!(reads.memory_read("mr-2").unwrap().is_none());
+    }
+
     fn record(id: &str, title: &str, summary: &str) -> MemoryRecord {
         MemoryRecord {
             id: id.to_string(),
@@ -4165,13 +3702,163 @@ mod tests {
         }
     }
 
-    fn index_ids(projection: &Projection) -> Vec<String> {
+    fn memory_at(seq: u64, at_micros: i64, event: memory_event::Event) -> Event {
+        let mut wrapped = memory(seq, event);
+        wrapped.ts = Some(Timestamp {
+            seconds: at_micros / 1_000_000,
+            nanos: i32::try_from((at_micros % 1_000_000) * 1_000).expect("in range"),
+        });
+        wrapped
+    }
+
+    fn micros() -> i64 {
+        TS_SECONDS * 1_000_000 + i64::from(TS_NANOS) / 1_000
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct MemoryRow {
+        kind: i32,
+        namespace: String,
+        title: String,
+        summary: String,
+        body: String,
+        links: String,
+        provenance: Option<String>,
+        status: i32,
+        superseded_by: Option<String>,
+    }
+
+    fn memory_row(projection: &Projection, id: &str) -> Option<MemoryRow> {
         projection
-            .memory_index()
-            .expect("memory_index")
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect()
+            .conn
+            .query_row(
+                "SELECT kind, namespace, title, summary, body, links, provenance,
+                        status, superseded_by
+                 FROM memory_records WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(MemoryRow {
+                        kind: row.get(0)?,
+                        namespace: row.get(1)?,
+                        title: row.get(2)?,
+                        summary: row.get(3)?,
+                        body: row.get(4)?,
+                        links: row.get(5)?,
+                        provenance: row.get(6)?,
+                        status: row.get(7)?,
+                        superseded_by: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .expect("memory row")
+    }
+
+    fn index_ids(projection: &Projection) -> Vec<String> {
+        let mut stmt = projection
+            .conn
+            .prepare(
+                "SELECT id FROM memory_records WHERE status = ?1
+                 ORDER BY namespace, kind, title, id",
+            )
+            .expect("prepare");
+        stmt.query_map([memory_record::Status::Active as i32], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DeletedRow {
+        id: String,
+        namespace: String,
+        title: String,
+        summary: String,
+        deleted_seq: u64,
+        deleted_at: Option<i64>,
+    }
+
+    fn deleted_rows(projection: &Projection) -> Vec<DeletedRow> {
+        let mut stmt = projection
+            .conn
+            .prepare(
+                "SELECT id, namespace, title, summary, deleted_seq, deleted_at
+                 FROM deleted_memory ORDER BY deleted_seq, id",
+            )
+            .expect("prepare");
+        stmt.query_map([], |row| {
+            Ok(DeletedRow {
+                id: row.get(0)?,
+                namespace: row.get(1)?,
+                title: row.get(2)?,
+                summary: row.get(3)?,
+                deleted_seq: u64::try_from(row.get::<_, i64>(4)?).expect("deleted_seq"),
+                deleted_at: row.get(5)?,
+            })
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ChangeRow {
+        seq: u64,
+        at: Option<i64>,
+        source: i32,
+        action: i32,
+        record_id: String,
+        superseded_id: String,
+        namespace: String,
+        kind: i32,
+        title: String,
+        summary: String,
+    }
+
+    fn change_rows(projection: &Projection) -> Vec<ChangeRow> {
+        let mut stmt = projection
+            .conn
+            .prepare(
+                "SELECT seq, at, source, action, record_id, superseded_id,
+                        namespace, kind, title, summary
+                 FROM memory_changes ORDER BY seq DESC",
+            )
+            .expect("prepare");
+        stmt.query_map([], |row| {
+            Ok(ChangeRow {
+                seq: u64::try_from(row.get::<_, i64>(0)?).expect("seq"),
+                at: row.get(1)?,
+                source: row.get(2)?,
+                action: row.get(3)?,
+                record_id: row.get(4)?,
+                superseded_id: row.get(5)?,
+                namespace: row.get(6)?,
+                kind: row.get(7)?,
+                title: row.get(8)?,
+                summary: row.get(9)?,
+            })
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+    }
+
+    fn memory_table_rows(projection: &Projection) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT id, kind, namespace, title, summary, body, links, provenance, \
+                    status, superseded_by, created_seq, last_event_seq, changed_at, \
+                    reviewed_at, created_at, superseded_at \
+             FROM memory_records ORDER BY id",
+            "SELECT id, namespace, title, summary, deleted_seq, deleted_at \
+             FROM deleted_memory ORDER BY deleted_seq, id",
+            "SELECT seq, at, source, action, record_id, superseded_id, \
+                    namespace, kind, title, summary \
+             FROM memory_changes ORDER BY seq",
+        ] {
+            rows.extend(super::fetch_rows(&projection.conn, sql).expect("rows"));
+        }
+        rows
     }
 
     #[test]
@@ -4191,22 +3878,19 @@ mod tests {
             ["mr-b"],
             "only the replacement is ACTIVE"
         );
-        let old = projection
-            .memory_record("mr-a")
-            .expect("memory_record")
-            .expect("SUPERSEDED is still readable");
-        assert_eq!(old.record.status, memory_record::Status::Superseded as i32);
-        assert_eq!(old.superseded_by, Some("mr-b".to_string()));
+        let old = memory_row(&projection, "mr-a").expect("SUPERSEDED is still readable");
+        assert_eq!(old.status, memory_record::Status::Superseded as i32);
+        assert_eq!(old.superseded_by.as_deref(), Some("mr-b"));
         assert_eq!(
-            old.record.summary, "lives at X",
+            old.summary, "lives at X",
             "the old content survives for history"
         );
-        let new = projection
-            .memory_record("mr-b")
-            .expect("memory_record")
-            .expect("the replacement exists");
-        assert_eq!(new.record, replacement);
+        let new = memory_row(&projection, "mr-b").expect("the replacement exists");
+        assert_eq!(new.status, memory_record::Status::Active as i32);
         assert_eq!(new.superseded_by, None);
+        assert_eq!(new.title, replacement.title);
+        assert_eq!(new.summary, replacement.summary);
+        assert_eq!(new.body, replacement.body);
     }
 
     #[test]
@@ -4222,12 +3906,12 @@ mod tests {
             .expect("apply");
 
         assert_eq!(index_ids(&projection), ["mr-a"], "the row stays ACTIVE");
-        let state = projection
-            .memory_record("mr-a")
-            .expect("memory_record")
-            .expect("the record exists");
-        assert_eq!(state.record, replacement);
+        let state = memory_row(&projection, "mr-a").expect("the record exists");
+        assert_eq!(state.status, memory_record::Status::Active as i32);
         assert_eq!(state.superseded_by, None);
+        assert_eq!(state.title, replacement.title);
+        assert_eq!(state.summary, replacement.summary);
+        assert_eq!(state.body, replacement.body);
     }
 
     #[test]
@@ -4248,11 +3932,8 @@ mod tests {
             matches!(err, Error::StaleMemoryEvent { seq: 1, .. }),
             "got: {err:?}"
         );
-        let state = projection
-            .memory_record("mr-a")
-            .expect("memory_record")
-            .expect("the record exists");
-        assert_eq!(state.record.title, "t2", "the refused write left no trace");
+        let state = memory_row(&projection, "mr-a").expect("the record exists");
+        assert_eq!(state.title, "t2", "the refused write left no trace");
         assert_eq!(projection.last_seq().expect("last_seq"), Some(1));
     }
 
@@ -4267,67 +3948,52 @@ mod tests {
             .apply(&mem_created(0, foreign.clone()))
             .expect("apply");
 
-        let state = projection
-            .memory_record("mr-a")
-            .expect("memory_record")
-            .expect("the record exists");
-        assert_eq!(state.record, foreign);
+        let state = memory_row(&projection, "mr-a").expect("the record exists");
+        assert_eq!(state.kind, 42);
+        assert_eq!(state.status, 9);
+        assert_eq!(
+            state.links,
+            serde_json::to_string(&foreign.links).expect("links")
+        );
+        assert_eq!(
+            state.provenance,
+            super::provenance_json(foreign.provenance.as_ref())
+        );
         assert_eq!(index_ids(&projection), [""; 0], "status 9 is not ACTIVE");
     }
 
     #[test]
     fn memory_replay_is_deterministic_across_fresh_indexes() {
         let dir = TempDir::new().expect("temp dir");
-        crate::testkit::seed_memory_log(
-            &dir,
-            vec![
-                memory_payload(mem_created(0, record("mr-a", "old address", "lives at X"))),
-                memory_payload(mem_created(0, record("mr-c", "keeper", "stays put"))),
-                memory_payload(mem_superseded(
-                    0,
-                    "mr-a",
-                    record("mr-b", "new address", "lives at Y"),
-                )),
-                memory_payload(mem_deleted(0, "mr-c")),
-            ],
-        );
+        let mut log = Log::open(dir.path()).expect("open log");
+        log.append(mem_created(0, record("mr-a", "old address", "lives at X")))
+            .expect("append");
+        log.append(mem_created(1, record("mr-c", "keeper", "stays put")))
+            .expect("append");
+        log.append(mem_superseded(
+            2,
+            "mr-a",
+            record("mr-b", "new address", "lives at Y"),
+        ))
+        .expect("append");
+        log.append(mem_deleted(3, "mr-c")).expect("append");
 
         let mut first = Projection::in_memory().expect("open");
         let mut second = Projection::in_memory().expect("open");
-        let segments = discover_segments(dir.path()).expect("discover");
-        replay(LogReader::new(segments.clone()), &mut first).expect("replay");
-        replay(LogReader::new(segments), &mut second).expect("replay");
+        for projection in [&mut first, &mut second] {
+            replay(log.reader().expect("reader"), projection).expect("replay");
+        }
 
         assert_eq!(
-            first.memory_index().expect("memory_index"),
-            second.memory_index().expect("memory_index")
+            memory_table_rows(&first),
+            memory_table_rows(&second),
+            "legacy memory events replay deterministically"
         );
-        for id in ["mr-a", "mr-b", "mr-c"] {
-            assert_eq!(
-                first.memory_record(id).expect("memory_record"),
-                second.memory_record(id).expect("memory_record"),
-                "record {id} differs between replays"
-            );
-        }
         assert_eq!(index_ids(&first), ["mr-b"]);
-    }
-
-    fn message_in(seq: u64, session_id: &str, at_seconds: Option<i64>) -> Event {
-        Event {
-            seq,
-            ts: at_seconds.map(|seconds| Timestamp { seconds, nanos: 0 }),
-            source: Source::User as i32,
-            payload: Some(event::Payload::Session(SessionEvent {
-                event: Some(session_event::Event::MessageAppended(MessageAppended {
-                    session_id: session_id.to_string(),
-                    role: Role::User as i32,
-                    content: "spoken".to_string(),
-                    partial: false,
-                    turn_id: String::new(),
-                    ..Default::default()
-                })),
-            })),
-        }
+        assert_eq!(
+            memory_row(&first, "mr-a").expect("old record").status,
+            memory_record::Status::Superseded as i32
+        );
     }
 
     fn consolidated(seq: u64, session_id: &str, through_seq: u64) -> Event {
@@ -4348,228 +4014,51 @@ mod tests {
     }
 
     #[test]
-    fn due_splits_never_consolidated_covered_and_grown_apart() {
-        let mut projection = Projection::in_memory().expect("open");
-        projection
-            .apply(&session_created_as(0, "s-new", "", Some(50)))
-            .expect("apply");
-        projection
-            .apply(&message_in(1, "s-new", Some(100)))
-            .expect("apply");
-        projection
-            .apply(&session_created_as(2, "s-covered", "", Some(50)))
-            .expect("apply");
-        projection
-            .apply(&message_in(3, "s-covered", Some(200)))
-            .expect("apply");
-        projection
-            .apply(&consolidated(4, "s-covered", 3))
-            .expect("apply");
-        projection
-            .apply(&session_created_as(5, "s-grown", "", Some(50)))
-            .expect("apply");
-        projection
-            .apply(&message_in(6, "s-grown", Some(300)))
-            .expect("apply");
-        projection
-            .apply(&consolidated(7, "s-grown", 6))
-            .expect("apply");
-        projection
-            .apply(&message_in(8, "s-grown", Some(400)))
-            .expect("apply");
-
-        let due = projection
-            .due_for_consolidation(1_000_000_000)
-            .expect("due");
-
-        assert_eq!(
-            due,
-            [
-                DueSession {
-                    session_id: "s-new".to_string(),
-                    latest_seq: 1,
-                },
-                DueSession {
-                    session_id: "s-grown".to_string(),
-                    latest_seq: 8,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_branch_is_due_only_once_marked_real_and_not_once_abandoned() {
-        use arc_proto::v1::branch_marked::Disposition;
-
+    fn consolidation_markers_replay_latest_wins() {
         let mut projection = Projection::in_memory().expect("open");
         projection
             .apply(&session_created_as(0, "s-01", "", Some(50)))
             .expect("apply");
         projection
-            .apply(&message_in(1, "s-01", Some(100)))
+            .apply(&consolidated(1, "s-01", 4))
             .expect("apply");
         projection
-            .apply(&fork_created(2, "s-fork", "s-01", 1))
-            .expect("apply");
-        projection
-            .apply(&message_in(3, "s-fork", Some(200)))
-            .expect("apply");
+            .apply(&consolidated(2, "s-01", 2))
+            .expect("an older marker is ignored");
 
-        assert_eq!(
-            projection
-                .due_for_consolidation(i64::MAX)
-                .expect("due")
-                .iter()
-                .map(|due| due.session_id.as_str())
-                .collect::<Vec<_>>(),
-            ["s-01"],
-            "an idle unmarked branch never writes distilled memory"
-        );
-
-        projection
-            .apply(&branch_marked(4, "s-fork", Disposition::Real as i32))
-            .expect("apply");
-        assert!(
-            projection
-                .due_for_consolidation(i64::MAX)
-                .expect("due")
-                .iter()
-                .any(|due| due.session_id == "s-fork"),
-            "marked real, the branch counts like any session"
-        );
-
-        projection
-            .apply(&branch_marked(5, "s-fork", Disposition::Abandoned as i32))
-            .expect("apply");
-        assert!(
-            !projection
-                .due_for_consolidation(i64::MAX)
-                .expect("due")
-                .iter()
-                .any(|due| due.session_id == "s-fork"),
-            "abandoned again, it drops back out"
-        );
-    }
-
-    fn memory_at(seq: u64, at_micros: i64, event: memory_event::Event) -> Event {
-        let mut wrapped = memory(seq, event);
-        wrapped.ts = Some(Timestamp {
-            seconds: at_micros / 1_000_000,
-            nanos: i32::try_from((at_micros % 1_000_000) * 1_000).expect("in range"),
-        });
-        wrapped
-    }
-
-    fn reviewed(seq: u64, at_micros: i64, id: &str) -> Event {
-        memory_at(
-            seq,
-            at_micros,
-            memory_event::Event::RecordReviewed(super::MemoryRecordReviewed {
-                record_id: id.to_string(),
-            }),
-        )
-    }
-
-    fn review_ids(projection: &Projection, since: i64) -> Vec<String> {
-        projection
-            .review_items(since)
-            .expect("review_items")
-            .into_iter()
-            .map(|item| item.record.id)
-            .collect()
+        let through: Option<i64> = projection
+            .conn
+            .query_row(
+                "SELECT consolidated_through FROM sessions WHERE id = 's-01'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("consolidated_through");
+        assert_eq!(through, Some(4));
     }
 
     #[test]
-    fn memory_browser_lists_old_and_reviewed_active_records_without_retired_ones() {
-        let mut projection = Projection::in_memory().expect("open");
-        for (seq, at, id) in [
-            (0, 10, "mr-old"),
-            (1, 20, "mr-accepted"),
-            (2, 200, "mr-new"),
-        ] {
-            projection
-                .apply(&memory_at(
-                    seq,
-                    at,
-                    memory_payload(mem_created(seq, record(id, id, id))),
-                ))
-                .expect("apply");
-        }
-        projection
-            .apply(&reviewed(3, 250, "mr-accepted"))
-            .expect("apply");
-        projection
-            .apply(&memory_at(
-                4,
-                300,
-                memory_payload(mem_superseded(
-                    4,
-                    "mr-old",
-                    record("mr-replacement", "replacement", "replacement"),
-                )),
-            ))
-            .expect("apply");
-        assert_eq!(
-            projection
-                .active_memory_records()
-                .expect("records")
-                .into_iter()
-                .map(|record| record.id)
-                .collect::<Vec<_>>(),
-            ["mr-accepted", "mr-new", "mr-replacement"]
-        );
-        assert_eq!(review_ids(&projection, 150), ["mr-new", "mr-replacement"]);
-        assert_eq!(review_ids(&projection, 350), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_supersede_queues_only_the_replacement_naming_what_it_replaced() {
+    fn title_events_still_replay_into_sessions() {
         let mut projection = Projection::in_memory().expect("open");
         projection
-            .apply(&memory_at(
-                0,
-                100,
-                memory_payload(mem_created(0, record("mr-old", "address", "lives at X"))),
-            ))
+            .apply(&session_created_as(0, "s-01", "old", Some(50)))
             .expect("apply");
         projection
-            .apply(&reviewed(1, 150, "mr-old"))
+            .apply(&Event {
+                seq: 1,
+                ts: Some(timestamp()),
+                source: Source::System as i32,
+                payload: Some(event::Payload::Session(SessionEvent {
+                    event: Some(session_event::Event::SessionTitled(SessionTitled {
+                        session_id: "s-01".to_owned(),
+                        title: "new".to_owned(),
+                    })),
+                })),
+            })
             .expect("apply");
 
-        projection
-            .apply(&memory_at(
-                2,
-                200,
-                memory_payload(mem_superseded(
-                    2,
-                    "mr-old",
-                    record("mr-new", "address", "lives at Y"),
-                )),
-            ))
-            .expect("apply");
-
-        let items = projection.review_items(0).expect("review_items");
-        assert_eq!(
-            items
-                .iter()
-                .map(|item| (
-                    item.record.id.as_str(),
-                    item.record.status,
-                    item.changed_at,
-                    item.supersedes.clone(),
-                ))
-                .collect::<Vec<_>>(),
-            [(
-                "mr-new",
-                memory_record::Status::Active as i32,
-                200i64,
-                vec![Predecessor {
-                    id: "mr-old".to_string(),
-                    title: "address".to_string(),
-                }],
-            )],
-            "the retired record never queues; its replacement carries the lineage"
-        );
+        let sessions = projection.sessions().expect("sessions");
+        assert_eq!(sessions[0].title, "new");
     }
 
     fn changed_at(projection: &Projection, id: &str) -> Option<i64> {
@@ -4604,12 +4093,6 @@ mod tests {
             .apply(&memory_at(2, 60, memory_payload(mem_created(2, c))))
             .expect("apply");
 
-        assert_eq!(
-            review_ids(&projection, 250),
-            Vec::<String>::new(),
-            "mr-b's changed_at of 60 falls outside a window starting at 250"
-        );
-
         let mut a2 = record("mr-a2", "new address", "lives at Y");
         a2.links = vec![];
         projection
@@ -4621,99 +4104,20 @@ mod tests {
             .expect("apply");
 
         assert_eq!(
-            review_ids(&projection, 250),
-            ["mr-a2", "mr-b"],
-            "the replacement and mr-b, its link dependent, land in the window; retired mr-a never queues"
+            changed_at(&projection, "mr-a2"),
+            Some(300),
+            "the replacement gets the supersede time"
+        );
+        assert_eq!(
+            changed_at(&projection, "mr-b"),
+            Some(300),
+            "an active link dependent is stamped"
         );
         assert_eq!(
             changed_at(&projection, "mr-c"),
             Some(60),
             "mr-c has no link to mr-a and stays untouched"
         );
-    }
-
-    #[test]
-    fn a_stamp_re_enters_a_reviewed_dependent_into_the_queue() {
-        let mut projection = Projection::in_memory().expect("open");
-        let mut a = record("mr-a", "note", "target");
-        a.links = vec![];
-        projection
-            .apply(&memory_at(0, 50, memory_payload(mem_created(0, a))))
-            .expect("apply");
-
-        let mut b = record("mr-b", "dependent", "leans on mr-a");
-        b.links = vec!["mr-a".to_string()];
-        projection
-            .apply(&memory_at(1, 60, memory_payload(mem_created(1, b))))
-            .expect("apply");
-
-        projection.apply(&reviewed(2, 55, "mr-a")).expect("apply");
-        projection.apply(&reviewed(3, 70, "mr-b")).expect("apply");
-        assert_eq!(
-            review_ids(&projection, 0),
-            Vec::<String>::new(),
-            "reviewed after their last change, mr-a and mr-b are both settled"
-        );
-
-        projection
-            .apply(&memory_at(4, 300, memory_payload(mem_deleted(4, "mr-a"))))
-            .expect("apply");
-
-        assert_eq!(
-            review_ids(&projection, 0),
-            ["mr-b"],
-            "the stamp moves changed_at past reviewed_at, re-opening mr-b"
-        );
-    }
-
-    fn active_ids_at(projection: &Projection, at: i64) -> Vec<String> {
-        projection
-            .memory_active_at(at)
-            .expect("memory_active_at")
-            .into_iter()
-            .map(|record| record.id)
-            .collect()
-    }
-
-    #[test]
-    fn active_at_walks_a_supersede_chain() {
-        let mut projection = Projection::in_memory().expect("open");
-        let a = record("mr-a", "address", "lives at X");
-        projection
-            .apply(&memory_at(0, 50, memory_payload(mem_created(0, a))))
-            .expect("apply");
-        let b = record("mr-b", "bicycle", "rides a bicycle");
-        projection
-            .apply(&memory_at(1, 60, memory_payload(mem_created(1, b))))
-            .expect("apply");
-        let a2 = record("mr-a2", "address", "lives at Y");
-        projection
-            .apply(&memory_at(
-                2,
-                100,
-                memory_payload(mem_superseded(2, "mr-a", a2)),
-            ))
-            .expect("apply");
-
-        assert_eq!(
-            active_ids_at(&projection, 49),
-            Vec::<String>::new(),
-            "nothing was held before the first record"
-        );
-        assert_eq!(
-            active_ids_at(&projection, 70),
-            ["mr-a", "mr-b"],
-            "the superseded mr-a was still the held fact at 70"
-        );
-        assert_eq!(
-            active_ids_at(&projection, 100),
-            ["mr-a2", "mr-b"],
-            "the interval is [created_at, superseded_at): at 100 the replacement holds"
-        );
-    }
-
-    fn micros() -> i64 {
-        TS_SECONDS * 1_000_000 + i64::from(TS_NANOS) / 1_000
     }
 
     #[test]
@@ -4731,36 +4135,27 @@ mod tests {
         for _ in 0..2 {
             let mut projection = Projection::in_memory().expect("open");
             replay(log.reader().expect("reader"), &mut projection).expect("replay");
+            assert!(index_ids(&projection).is_empty());
+            assert!(memory_row(&projection, "mr-a").is_none());
+            let columns: Vec<String> = projection
+                .conn
+                .prepare("SELECT name FROM pragma_table_info('deleted_memory')")
+                .expect("prepare")
+                .query_map([], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("columns");
             assert!(
-                projection.memory_index().expect("index").is_empty(),
-                "a deleted record leaves the browsable index"
+                !columns.iter().any(|column| column == "body"),
+                "deleted feedback never retains a body: {columns:?}"
             );
-            assert!(
-                projection
-                    .active_memory_records()
-                    .expect("records")
-                    .is_empty()
-            );
-            assert!(
-                projection
-                    .memory_active_at(micros())
-                    .expect("as_of")
-                    .is_empty(),
-                "purged records are absent from history too"
-            );
-            assert!(
-                projection
-                    .memory_record("mr-a")
-                    .expect("memory_record")
-                    .is_none()
-            );
-            replayed.push(projection.deleted_memory().expect("deleted_memory"));
+            replayed.push(deleted_rows(&projection));
         }
         assert_eq!(replayed[0], replayed[1], "replay is deterministic");
         assert_eq!(
             replayed[0],
             [
-                DeletedMemoryEntry {
+                DeletedRow {
                     id: "mr-a".to_owned(),
                     namespace: "global".to_owned(),
                     title: "earlier".to_owned(),
@@ -4768,7 +4163,7 @@ mod tests {
                     deleted_seq: 2,
                     deleted_at: Some(micros()),
                 },
-                DeletedMemoryEntry {
+                DeletedRow {
                     id: "mr-b".to_owned(),
                     namespace: "global".to_owned(),
                     title: "later".to_owned(),
@@ -4777,7 +4172,7 @@ mod tests {
                     deleted_at: Some(micros()),
                 },
             ],
-            "deletion order, metadata kept, no body"
+            "deletion order and metadata are kept"
         );
     }
 
@@ -4794,7 +4189,7 @@ mod tests {
         log.append(mem_deleted(4, "mr-a")).expect("append");
 
         let expected = [
-            DeletedMemoryEntry {
+            DeletedRow {
                 id: "mr-a".to_owned(),
                 namespace: "global".to_owned(),
                 title: "address".to_owned(),
@@ -4802,7 +4197,7 @@ mod tests {
                 deleted_seq: 1,
                 deleted_at: Some(micros()),
             },
-            DeletedMemoryEntry {
+            DeletedRow {
                 id: "mr-a".to_owned(),
                 namespace: "global".to_owned(),
                 title: "address".to_owned(),
@@ -4815,7 +4210,7 @@ mod tests {
             let mut projection = Projection::in_memory().expect("open");
             replay(log.reader().expect("reader"), &mut projection).expect("replay");
             assert_eq!(
-                projection.deleted_memory().expect("deleted_memory"),
+                deleted_rows(&projection),
                 expected,
                 "both signatures survive; the repeated delete adds nothing"
             );
@@ -4833,8 +4228,8 @@ mod tests {
         projection.apply(&untimed).expect("apply");
 
         assert_eq!(
-            projection.deleted_memory().expect("deleted_memory"),
-            [DeletedMemoryEntry {
+            deleted_rows(&projection),
+            [DeletedRow {
                 id: "mr-a".to_owned(),
                 namespace: "global".to_owned(),
                 title: "t".to_owned(),
@@ -4848,18 +4243,10 @@ mod tests {
             .apply(&mem_deleted(2, "mr-unknown"))
             .expect("apply");
         assert_eq!(
-            projection.deleted_memory().expect("deleted_memory").len(),
+            deleted_rows(&projection).len(),
             1,
-            "a deletion of nothing records no feedback and infers no reason"
+            "a deletion of nothing records no feedback"
         );
-    }
-
-    fn change_actions(changes: &MemoryChanges) -> Vec<(u64, memory_change::Action)> {
-        changes
-            .changes
-            .iter()
-            .map(|change| (change.seq, change.action()))
-            .collect()
     }
 
     #[test]
@@ -4880,22 +4267,20 @@ mod tests {
             .expect("apply");
         projection.apply(&mem_deleted(3, "mr-b")).expect("apply");
 
-        let changes = projection.memory_changes().expect("changes");
-
+        let changes = change_rows(&projection);
         assert_eq!(
-            changes.revision, 3,
-            "the revision is the latest memory event"
-        );
-        assert_eq!(
-            change_actions(&changes),
+            changes
+                .iter()
+                .map(|change| (change.seq, change.action))
+                .collect::<Vec<_>>(),
             [
-                (3, memory_change::Action::Removed),
-                (2, memory_change::Action::Updated),
-                (1, memory_change::Action::Updated),
-                (0, memory_change::Action::Saved),
+                (3, memory_change::Action::Removed as i32),
+                (2, memory_change::Action::Updated as i32),
+                (1, memory_change::Action::Updated as i32),
+                (0, memory_change::Action::Saved as i32),
             ]
         );
-        let supersede = &changes.changes[1];
+        let supersede = &changes[1];
         assert_eq!(supersede.record_id, "mr-b");
         assert_eq!(supersede.superseded_id, "mr-a", "the retired id is named");
         assert_eq!(supersede.namespace, "global");
@@ -4903,16 +4288,9 @@ mod tests {
         assert_eq!(supersede.title, "address");
         assert_eq!(supersede.summary, "lives at Z");
         assert_eq!(supersede.source, Source::Model as i32);
+        assert_eq!(supersede.at, Some(micros()));
         assert_eq!(
-            supersede.at,
-            Some(Timestamp {
-                seconds: TS_SECONDS,
-                nanos: 123_456_000,
-            }),
-            "a change stores microsecond precision"
-        );
-        assert_eq!(
-            changes.changes[0].summary, "lives at Z",
+            changes[0].summary, "lives at Z",
             "a deletion keeps the metadata it purged"
         );
 
@@ -4942,309 +4320,28 @@ mod tests {
             .expect("apply");
         projection.apply(&mem_deleted(3, "mr-a")).expect("apply");
 
-        let changes = projection.memory_changes().expect("changes");
-
+        let changes = change_rows(&projection);
         assert_eq!(
-            change_actions(&changes),
+            changes
+                .iter()
+                .map(|change| (change.seq, change.action))
+                .collect::<Vec<_>>(),
             [
-                (3, memory_change::Action::Removed),
-                (2, memory_change::Action::Restored),
-                (1, memory_change::Action::Removed),
-                (0, memory_change::Action::Saved),
+                (3, memory_change::Action::Removed as i32),
+                (2, memory_change::Action::Restored as i32),
+                (1, memory_change::Action::Removed as i32),
+                (0, memory_change::Action::Saved as i32),
             ]
         );
-        assert_eq!(changes.changes[0].summary, "lives at Y");
+        assert_eq!(changes[0].summary, "lives at Y");
         assert_eq!(
-            changes.changes[2].summary, "lives at X",
+            changes[2].summary, "lives at X",
             "each removal keeps its own interval's metadata"
         );
         assert!(
-            projection.memory_index().expect("index").is_empty(),
+            index_ids(&projection).is_empty(),
             "the second deletion purges the record again"
         );
-    }
-
-    #[test]
-    fn review_acceptance_is_not_a_content_change() {
-        let mut projection = Projection::in_memory().expect("open");
-        projection
-            .apply(&mem_created(0, record("mr-a", "t", "s")))
-            .expect("apply");
-        projection
-            .apply(&reviewed(1, micros(), "mr-a"))
-            .expect("apply");
-
-        let changes = projection.memory_changes().expect("changes");
-
-        assert_eq!(
-            change_actions(&changes),
-            [(0, memory_change::Action::Saved)]
-        );
-        assert_eq!(changes.revision, 1, "the review still moved the revision");
-    }
-
-    #[test]
-    fn a_change_without_a_timestamp_or_source_keeps_both_unknown() {
-        let mut projection = Projection::in_memory().expect("open");
-        let mut untimed = mem_created(0, record("mr-a", "t", "s"));
-        untimed.ts = None;
-        untimed.source = Source::Unspecified as i32;
-        projection.apply(&untimed).expect("apply");
-
-        let changes = projection.memory_changes().expect("changes");
-
-        assert_eq!(changes.changes[0].at, None, "a missing date stays unknown");
-        assert_eq!(
-            changes.changes[0].source,
-            Source::Unspecified as i32,
-            "a missing source stays unknown"
-        );
-    }
-
-    #[test]
-    fn memory_changes_report_the_revision_from_the_same_read() {
-        let mut projection = Projection::in_memory().expect("open");
-        projection
-            .apply(&mem_created(0, record("mr-a", "t", "s")))
-            .expect("apply");
-        projection
-            .apply(&reviewed(1, micros(), "mr-a"))
-            .expect("apply");
-        projection.apply(&mem_deleted(2, "mr-a")).expect("apply");
-
-        let changes = projection.memory_changes().expect("changes");
-
-        assert_eq!(
-            changes.revision, 2,
-            "a review moves the revision without a change row"
-        );
-        assert_eq!(
-            Some(changes.revision),
-            projection.memory_revision().expect("revision")
-        );
-        assert!(
-            changes
-                .changes
-                .iter()
-                .all(|change| change.seq <= changes.revision),
-            "the revision covers every change it reports"
-        );
-    }
-
-    #[test]
-    fn memory_changes_keep_only_the_latest_twenty_newest_first() {
-        let mut projection = Projection::in_memory().expect("open");
-        for seq in 0..25 {
-            projection
-                .apply(&mem_created(seq, record(&format!("mr-{seq:02}"), "t", "s")))
-                .expect("apply");
-        }
-
-        let changes = projection.memory_changes().expect("changes");
-
-        assert_eq!(changes.changes.len(), super::MAX_MEMORY_CHANGES);
-        assert_eq!(changes.changes[0].seq, 24);
-        assert_eq!(changes.changes[0].record_id, "mr-24");
-        assert_eq!(changes.changes[19].seq, 5);
-    }
-
-    #[test]
-    fn memory_changes_replay_deterministically_across_fresh_indexes() {
-        let dir = TempDir::new().expect("log dir");
-        let mut log = Log::open(dir.path()).expect("open log");
-        log.append(mem_created(0, record("mr-a", "address", "lives at X")))
-            .expect("append");
-        log.append(mem_deleted(1, "mr-a")).expect("append");
-        log.append(mem_created(2, record("mr-a", "address", "lives at Y")))
-            .expect("append");
-
-        let mut replayed = Vec::new();
-        for _ in 0..2 {
-            let mut projection = Projection::in_memory().expect("open");
-            replay(log.reader().expect("reader"), &mut projection).expect("replay");
-            assert_eq!(
-                projection.memory_index().expect("index").len(),
-                1,
-                "the restored record is remembered and searchable again"
-            );
-            replayed.push(projection.memory_changes().expect("changes"));
-        }
-
-        assert_eq!(replayed[0], replayed[1], "replay is deterministic");
-        assert_eq!(
-            change_actions(&replayed[1]),
-            [
-                (2, memory_change::Action::Restored),
-                (1, memory_change::Action::Removed),
-                (0, memory_change::Action::Saved),
-            ]
-        );
-    }
-
-    #[test]
-    fn memory_revision_advances_on_every_memory_event_and_nothing_else() {
-        let mut projection = Projection::in_memory().expect("open");
-        assert_eq!(projection.memory_revision().expect("revision"), None);
-
-        projection.apply(&session_created(0)).expect("apply");
-        projection.apply(&message_appended(1, "hi")).expect("apply");
-        assert_eq!(
-            projection.memory_revision().expect("revision"),
-            None,
-            "session activity is not a memory change"
-        );
-
-        projection
-            .apply(&mem_created(2, record("mr-a", "t", "s")))
-            .expect("apply");
-        assert_eq!(projection.memory_revision().expect("revision"), Some(2));
-
-        projection.apply(&reviewed(3, 300, "mr-a")).expect("apply");
-        assert_eq!(
-            projection.memory_revision().expect("revision"),
-            Some(3),
-            "an accept moves the revision"
-        );
-
-        projection.apply(&mem_deleted(4, "mr-a")).expect("apply");
-        assert_eq!(
-            projection.memory_revision().expect("revision"),
-            Some(4),
-            "a deletion moves the revision"
-        );
-
-        projection
-            .apply(&message_appended(5, "later"))
-            .expect("apply");
-        assert_eq!(
-            projection.memory_revision().expect("revision"),
-            Some(4),
-            "the general event seq does not move it"
-        );
-    }
-
-    #[test]
-    fn a_failed_memory_event_keeps_its_revision_and_resume_point() {
-        let mut projection = Projection::in_memory().expect("open");
-        projection.apply(&session_created(0)).expect("session");
-        projection
-            .apply(&mem_created(3, record("mr-a", "title", "summary")))
-            .expect("memory");
-        projection
-            .apply(&message_appended(4, "later"))
-            .expect("message");
-        let revision = projection.memory_revision().expect("revision");
-        let last_seq = projection.last_seq().expect("last seq");
-
-        let error = projection
-            .apply(&mem_deleted(2, "mr-a"))
-            .expect_err("stale memory event");
-        assert!(matches!(error, super::Error::StaleMemoryEvent { .. }));
-        assert_eq!(projection.memory_revision().expect("revision"), revision);
-        assert_eq!(projection.last_seq().expect("last seq"), last_seq);
-        assert!(projection.deleted_memory().expect("feedback").is_empty());
-        assert!(projection.memory_record("mr-a").expect("memory").is_some());
-    }
-
-    #[test]
-    fn consolidation_rows_keep_this_sessions_own_rows_with_time_and_outcomes() {
-        let mut projection = Projection::in_memory().expect("open");
-        projection.apply(&session_created(0)).expect("apply");
-        projection
-            .apply(&message_appended(1, "question"))
-            .expect("apply");
-
-        let mut fork = session_created(2);
-        let Some(event::Payload::Session(SessionEvent {
-            event: Some(session_event::Event::SessionCreated(created)),
-        })) = &mut fork.payload
-        else {
-            panic!("session");
-        };
-        created.session_id = "child".to_owned();
-        created.parent_session = "s-01".to_owned();
-        created.fork_point = 1;
-        projection.apply(&fork).expect("apply");
-
-        projection
-            .apply(&tool_call(3, "c-1", 0, "{\"q\":1}"))
-            .expect("apply");
-        projection
-            .apply(&tool_result(
-                4,
-                "c-1",
-                ToolOutcome::Error as i32,
-                "boom",
-                true,
-            ))
-            .expect("apply");
-        projection
-            .apply(&Event {
-                seq: 5,
-                ts: None,
-                source: Source::Model as i32,
-                payload: Some(event::Payload::Session(SessionEvent {
-                    event: Some(session_event::Event::MessageAppended(MessageAppended {
-                        session_id: "child".to_owned(),
-                        role: Role::Assistant as i32,
-                        content: "done".to_owned(),
-                        partial: true,
-                        ..Default::default()
-                    })),
-                })),
-            })
-            .expect("apply");
-
-        let parent = projection.consolidation_rows("s-01").expect("rows");
-        assert_eq!(
-            parent.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
-            [1, 3, 4],
-            "own rows only, in log order"
-        );
-        assert!(parent.iter().all(|entry| entry.ts == Some(micros())));
-        assert_eq!(
-            parent[0].row,
-            MessageRow::Message {
-                role: Role::User as i32,
-                content: "question".to_owned(),
-                partial: false,
-                turn_id: String::new(),
-                source: Source::User as i32,
-                input_tokens: 0,
-                output_tokens: 0,
-                elapsed_ms: 0,
-                grounding_json: String::new(),
-                attachments: Vec::new(),
-            }
-        );
-        assert_eq!(
-            parent[2].row,
-            MessageRow::ToolResult {
-                call_id: "c-1".to_owned(),
-                outcome: ToolOutcome::Error as i32,
-                content: "boom".to_owned(),
-                truncated: true,
-                turn_id: "t-01".to_owned(),
-            },
-            "tool outcomes and truncation survive"
-        );
-        assert!(matches!(
-            &parent[1].row,
-            MessageRow::ToolCall { call_id, .. } if call_id == "c-1"
-        ));
-
-        let child = projection.consolidation_rows("child").expect("rows");
-        assert_eq!(
-            child.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
-            [5],
-            "a fork contributes only its own rows"
-        );
-        assert_eq!(child[0].ts, None, "a missing timestamp stays unknown");
-        assert!(matches!(
-            &child[0].row,
-            MessageRow::Message { partial: true, source, .. }
-                if *source == Source::Model as i32
-        ));
     }
 
     fn build_rebuild_log(dir: &Path) -> Log {
@@ -5279,23 +4376,6 @@ mod tests {
         let mut projection = Projection::open(index_path).expect("open live index");
         let log = Log::open(log_dir).expect("reopen log");
         replay(log.reader().expect("reader"), &mut projection).expect("replay");
-    }
-
-    #[test]
-    fn a_read_only_reader_reports_changes_and_revision_together() {
-        let log_dir = TempDir::new().expect("log dir");
-        build_rebuild_log(log_dir.path());
-        let index_dir = TempDir::new().expect("index dir");
-        let index_path = index_dir.path().join("index.db");
-        build_live_index(log_dir.path(), &index_path);
-
-        let reader = Reader::open(&index_path).expect("open reader");
-        let changes = reader.memory_changes().expect("changes");
-
-        assert_eq!(changes.revision, 6, "the latest memory event");
-        assert_eq!(changes.changes.len(), 3);
-        assert_eq!(changes.changes[0].action(), memory_change::Action::Removed);
-        assert_eq!(changes.changes[2].action(), memory_change::Action::Saved);
     }
 
     #[test]

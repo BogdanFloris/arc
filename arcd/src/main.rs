@@ -13,14 +13,12 @@ mod config;
 mod daemon;
 mod dirs;
 mod identity;
-mod jobs;
-mod llama;
 mod login;
 mod rebuild;
-mod reload;
 mod roles;
 mod server;
 mod telemetry;
+mod turns;
 
 use std::process::ExitCode;
 
@@ -60,18 +58,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
 
     let dirs = DataDirs::new(&config.data_dir);
 
-    telemetry::init(dirs.traces())?;
+    if cli.command != Command::Models {
+        telemetry::init(dirs.traces())?;
+    }
 
     match cli.command {
-        Command::Run => {
-            let launch = daemon::Launch {
-                config,
-                path: cli.config.clone(),
-                identity: None,
-                sidecar_endpoint: None,
-            };
-            daemon::run(launch, dirs).await
+        Command::Models => {
+            let menus = roles::menus(
+                &config,
+                &arc_core::secrets::Secrets::new(dirs.secrets()),
+                None,
+            )
+            .await?;
+            for (slug, runner) in &menus[&arc_proto::v1::SessionRole::Chat] {
+                println!(
+                    "{slug} {} {:?}",
+                    runner.context_window.unwrap_or_default(),
+                    runner.provider.supported_efforts(slug)
+                );
+            }
+            Ok(())
         }
+        Command::Run => daemon::run(config, dirs).await,
         Command::Rebuild => rebuild::run(&dirs),
         Command::Login => login::codex(&config, &dirs).await,
     }

@@ -1,8 +1,4 @@
 pub mod codex;
-pub mod gemini;
-pub mod openai;
-pub mod opencode_go;
-pub mod sidecar;
 pub mod sse;
 pub(crate) mod stream;
 
@@ -23,8 +19,6 @@ pub struct CompletionRequest {
     pub system: Option<String>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
-    pub seed: Option<u64>,
-    pub web: bool,
 
     /// A stable id for the conversation the request belongs to, for providers
     /// that route prompt-cache lookups by key. The session id in practice.
@@ -38,8 +32,6 @@ pub struct CompletionRequest {
 pub enum Thinking {
     #[default]
     Default,
-    /// As little as the provider allows. Not always none: Gemini has no level
-    /// below MINIMAL, and Qwen reads `/no_think` out of the prompt.
     Minimal,
     Low,
     Medium,
@@ -75,39 +67,6 @@ impl Thinking {
             "max" => Self::Max,
             _ => return None,
         })
-    }
-}
-
-pub fn supported_thinking(provider: &str, model: &str) -> &'static [Thinking] {
-    const NONE: &[Thinking] = &[];
-    const SOL: &[Thinking] = &[
-        Thinking::Low,
-        Thinking::Medium,
-        Thinking::High,
-        Thinking::Xhigh,
-        Thinking::Max,
-    ];
-    const LUNA: &[Thinking] = &[
-        Thinking::None,
-        Thinking::Low,
-        Thinking::Medium,
-        Thinking::High,
-        Thinking::Xhigh,
-        Thinking::Max,
-    ];
-    const GEMINI: &[Thinking] = &[Thinking::Low, Thinking::Medium, Thinking::High];
-    const OPENAI_COMPAT: &[Thinking] = &[
-        Thinking::Default,
-        Thinking::Low,
-        Thinking::Medium,
-        Thinking::High,
-    ];
-    match (provider, model) {
-        ("codex", "gpt-6-astra" | "gpt-6.1-sol") => SOL,
-        ("codex", "gpt-6-luna") => LUNA,
-        ("gemini", "gemini-flash") => GEMINI,
-        ("openai-compat", _) => OPENAI_COMPAT,
-        _ => NONE,
     }
 }
 
@@ -238,6 +197,10 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         Box::pin(async { Ok(None) })
     }
 
+    fn supported_efforts(&self, _model: &str) -> Vec<Thinking> {
+        Vec::new()
+    }
+
     fn supports_images(&self) -> bool {
         false
     }
@@ -250,6 +213,11 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "Codex catalog: {received} returned, {listed} listed with a slug, none with a usable context window"
+    )]
+    EmptyCatalog { received: usize, listed: usize },
+
     #[error("provider cannot send this request: {0}")]
     InvalidRequest(String),
 
@@ -343,26 +311,8 @@ mod tests {
 
     use super::{
         CompletionDelta, CompletionRequest, CompletionStream, Error, MAX_BODY_SNIPPET, Message,
-        Provider, Role, SessionRole, Stop, Thinking, ToolCall, Usage, supported_thinking,
+        Provider, Role, SessionRole, Stop, Thinking, ToolCall, Usage,
     };
-
-    #[test]
-    fn openai_compat_supported_thinking_spans_models() {
-        let expected = [
-            Thinking::Default,
-            Thinking::Low,
-            Thinking::Medium,
-            Thinking::High,
-        ];
-        assert_eq!(
-            supported_thinking("openai-compat", "glm-5.3-flash"),
-            expected
-        );
-        assert_eq!(
-            supported_thinking("openai-compat", "deepseek-v4.1-flash"),
-            expected
-        );
-    }
 
     #[derive(Debug)]
     struct MockProvider {
@@ -423,10 +373,8 @@ mod tests {
                 reasoning: None,
             }],
             tools: Vec::new(),
-            seed: None,
             thinking: Thinking::Default,
             thinking_updates: Vec::new(),
-            web: false,
             cache_key: None,
         }
     }

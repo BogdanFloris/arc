@@ -1,10 +1,9 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::{Workspace, resolve_path};
+use super::resolve_path;
 use crate::provider::ToolDefinition;
 use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool, ToolReply, ToolSource, TurnContext};
 
@@ -13,14 +12,12 @@ const DEFAULT_LIMIT: usize = 2000;
 const FOOTER_BYTES: usize = 192;
 
 pub struct Read {
-    workspace: Arc<Workspace>,
     output_budget: usize,
 }
 
-impl Read {
-    pub fn new(workspace: Arc<Workspace>) -> Self {
+impl Default for Read {
+    fn default() -> Self {
         Self {
-            workspace,
             output_budget: DEFAULT_MAX_RESULT_BYTES,
         }
     }
@@ -67,7 +64,7 @@ impl Tool for Read {
     fn execute(
         &self,
         arguments_json: String,
-        ctx: TurnContext,
+        _ctx: TurnContext,
     ) -> Pin<Box<dyn Future<Output = ToolReply> + Send + '_>> {
         Box::pin(async move {
             let args: ReadArgs = match serde_json::from_str(&arguments_json) {
@@ -113,8 +110,6 @@ impl Tool for Read {
                 Err(reason) => return ToolReply::error(format!("ERROR: {reason}")),
             };
 
-            self.workspace
-                .record_read(&ctx.session_id, &resolved, &bytes);
             ToolReply::ok(window)
         })
     }
@@ -197,12 +192,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::Read;
-    use crate::tool::workspace::{Grant, Grants, Mode, Workspace};
+    use crate::tool::workspace::{Grant, Grants, Mode};
     use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool as _, TurnContext};
-
-    fn workspace() -> Arc<Workspace> {
-        Arc::new(Workspace::new())
-    }
 
     fn ctx(session_id: &str, root: &std::path::Path, mode: Mode) -> TurnContext {
         let grants = Grants::new(vec![Grant::new(root, mode)]).expect("grants");
@@ -211,7 +202,6 @@ mod tests {
             turn_id: String::new(),
             grants: Some(Arc::new(grants)),
             command_prefix: Vec::new(),
-            namespaces: None,
         }
     }
 
@@ -225,7 +215,7 @@ mod tests {
         let path = dir.path().join("f.txt");
         fs::write(&path, "hello").expect("write");
 
-        let reply = Read::new(workspace())
+        let reply = Read::default()
             .execute(
                 serde_json::json!({ "file_path": path }).to_string(),
                 ctx("s-1", dir.path(), Mode::ReadOnly),
@@ -241,8 +231,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let lines: Vec<String> = (1..=10).map(|n| format!("line {n}")).collect();
         fs::write(dir.path().join("f.txt"), lines.join("\n")).expect("write");
-        let ws = workspace();
-        let tool = Read::new(ws);
+        let tool = Read::default();
 
         let request = serde_json::json!({
             "path": dir.path().join("f.txt"),
@@ -269,8 +258,7 @@ mod tests {
             .map(|n| format!("{n:04}-{}", "x".repeat(1020)))
             .collect();
         fs::write(dir.path().join("f.txt"), lines.join("\n")).expect("write");
-        let ws = workspace();
-        let tool = Read::new(ws);
+        let tool = Read::default();
 
         let request = serde_json::json!({
             "path": dir.path().join("f.txt"),
@@ -305,7 +293,7 @@ mod tests {
         let line = "é".repeat(40_000);
         fs::write(dir.path().join("f.txt"), &line).expect("write");
 
-        let reply = Read::new(workspace())
+        let reply = Read::default()
             .execute(
                 args(&dir.path().join("f.txt")),
                 ctx("s-1", dir.path(), Mode::ReadOnly),
@@ -333,8 +321,7 @@ mod tests {
     async fn an_offset_past_the_end_of_file_is_a_named_error() {
         let dir = TempDir::new().expect("tmp");
         fs::write(dir.path().join("f.txt"), "only line").expect("write");
-        let ws = workspace();
-        let tool = Read::new(ws);
+        let tool = Read::default();
 
         let request = serde_json::json!({
             "path": dir.path().join("f.txt"),
@@ -354,8 +341,7 @@ mod tests {
     async fn non_utf8_bytes_are_a_named_error() {
         let dir = TempDir::new().expect("tmp");
         fs::write(dir.path().join("f.bin"), [0xff, 0xfe, 0x00, 0xff]).expect("write");
-        let ws = workspace();
-        let tool = Read::new(ws);
+        let tool = Read::default();
 
         let reply = tool
             .execute(

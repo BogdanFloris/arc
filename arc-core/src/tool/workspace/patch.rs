@@ -3,11 +3,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::{Workspace, resolve_path, to_crlf, to_lf, uses_crlf};
+use super::{resolve_path, to_crlf, to_lf, uses_crlf};
 use crate::provider::ToolDefinition;
 use crate::tool::{Tool, ToolReply, ToolSource, TurnContext};
 
@@ -15,15 +14,7 @@ pub const NAME: &str = "apply_patch";
 
 /// The freeform patch tool GPT-5 class models are trained on, in Codex's
 /// grammar: one `*** Begin Patch` block of add, delete, and update hunks.
-pub struct ApplyPatch {
-    workspace: Arc<Workspace>,
-}
-
-impl ApplyPatch {
-    pub fn new(workspace: Arc<Workspace>) -> Self {
-        Self { workspace }
-    }
-}
+pub struct ApplyPatch;
 
 #[derive(Deserialize)]
 struct PatchArgs {
@@ -94,8 +85,7 @@ impl Tool for ApplyPatch {
 
             let mut reply = ToolReply::ok("Applied the patch:".to_owned());
             for change in planned {
-                if let Err(reason) = self.commit(&change, &ctx.session_id, &mut reply.changed_paths)
-                {
+                if let Err(reason) = Self::commit(&change, &mut reply.changed_paths) {
                     reply.ok = false;
                     reply.content = format!(
                         "ERROR: {reason} This patch may be partly applied. The changed paths \
@@ -242,12 +232,7 @@ impl ApplyPatch {
         }
     }
 
-    fn commit(
-        &self,
-        change: &Change,
-        session_id: &str,
-        changed_paths: &mut Vec<String>,
-    ) -> Result<(), String> {
+    fn commit(change: &Change, changed_paths: &mut Vec<String>) -> Result<(), String> {
         let mut write = |path: &Path, bytes: &[u8]| {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
@@ -256,7 +241,6 @@ impl ApplyPatch {
             std::fs::write(path, bytes)
                 .map_err(|error| format!("could not write {} ({error}).", path.display()))?;
             record_path(changed_paths, path);
-            self.workspace.record_read(session_id, path, bytes);
             Ok::<(), String>(())
         };
         match change {
@@ -582,7 +566,7 @@ mod tests {
 
     use super::{ApplyPatch, parse};
     use crate::tool::workspace::read::Read;
-    use crate::tool::workspace::{Grant, Grants, Mode, Workspace};
+    use crate::tool::workspace::{Grant, Grants, Mode};
     use crate::tool::{Tool as _, TurnContext};
 
     fn ctx(root: &std::path::Path, mode: Mode) -> TurnContext {
@@ -592,7 +576,6 @@ mod tests {
             turn_id: String::new(),
             grants: Some(Arc::new(grants)),
             command_prefix: Vec::new(),
-            namespaces: None,
         }
     }
 
@@ -600,8 +583,8 @@ mod tests {
         serde_json::json!({ "input": patch }).to_string()
     }
 
-    async fn read(ws: &Arc<Workspace>, root: &std::path::Path, path: &std::path::Path) {
-        let reply = Read::new(Arc::clone(ws))
+    async fn read(root: &std::path::Path, path: &std::path::Path) {
+        let reply = Read::default()
             .execute(
                 serde_json::json!({ "path": path }).to_string(),
                 ctx(root, Mode::ReadWrite),
@@ -615,7 +598,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("f.txt"), "a\r\nb\r\nc\r\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -636,7 +619,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("f.txt"), "a\r\nb\r\nc\r\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -659,7 +642,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("m.txt"), "a\r\nb\r\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -682,7 +665,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("f.txt"), "a\nb\r\nc\r\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -703,7 +686,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("f.txt"), "a — b\nsecond\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -726,7 +709,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("f.txt"), "“quoted”\nsecond\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -790,11 +773,10 @@ mod tests {
         fs::write(root.join("keep.txt"), "hello world\n").expect("write");
         fs::write(root.join("gone.txt"), "bye\n").expect("write");
         fs::write(root.join("old.txt"), "moving\n").expect("write");
-        let ws = Arc::new(Workspace::new());
         for name in ["keep.txt", "gone.txt", "old.txt"] {
-            read(&ws, root, &root.join(name)).await;
+            read(root, &root.join(name)).await;
         }
-        let tool = ApplyPatch::new(Arc::clone(&ws));
+        let tool = ApplyPatch;
         let patch = format!(
             "*** Begin Patch\n\
              *** Add File: sub/new.txt\n\
@@ -870,7 +852,7 @@ mod tests {
     async fn a_later_patch_failure_keeps_completed_file_operations() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
         let patch = "*** Begin Patch\n*** Add File: a\n+first\n*** Add File: a/child\n+second\n*** End Patch";
         let reply = tool.execute(args(patch), ctx(root, Mode::ReadWrite)).await;
         assert!(!reply.ok);
@@ -889,15 +871,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let source = dir.path().join("missing");
         let destination = dir.path().join("destination");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
         let mut paths = Vec::new();
-        let result = tool.commit(
+        let result = ApplyPatch::commit(
             &super::Change::Update {
                 path: source,
                 moved_to: Some(destination.clone()),
                 content: b"saved\n".to_vec(),
             },
-            "child",
             &mut paths,
         );
         assert!(result.is_err());
@@ -909,8 +889,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("a.txt"), "one\ntwo\nthree\n").expect("write");
-        let ws = Arc::new(Workspace::new());
-        let tool = ApplyPatch::new(Arc::clone(&ws));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -933,7 +912,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("gone.txt"), "bye\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -951,7 +930,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("a.txt"), "a\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -978,7 +957,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("f.txt"), "a\nb\nc\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -998,7 +977,7 @@ mod tests {
     async fn an_added_file_can_be_updated_later_in_the_same_patch() {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1018,7 +997,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("g.txt"), "x\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1038,7 +1017,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("d.txt"), "old\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1058,7 +1037,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("m.txt"), "a\n").expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1078,7 +1057,7 @@ mod tests {
     async fn adding_the_same_path_twice_is_refused_before_writing() {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1103,7 +1082,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("blob.bin"), [0xff, 0xfe, 0x00]).expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1121,7 +1100,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::create_dir(root.join("sub")).expect("mkdir");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1143,7 +1122,7 @@ mod tests {
         let root = dir.path();
         let blob = root.join("blob.bin");
         fs::write(&blob, [0xff, 0xfe]).expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1165,7 +1144,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::create_dir(root.join("sub")).expect("mkdir");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1188,7 +1167,7 @@ mod tests {
         fs::write(root.join("m.txt"), "a\n").expect("write");
         let blob = root.join("blob.bin");
         fs::write(&blob, [0xff, 0xfe]).expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1213,7 +1192,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let root = dir.path();
         fs::write(root.join("blob.bin"), [0xff, 0xfe]).expect("write");
-        let tool = ApplyPatch::new(Arc::new(Workspace::new()));
+        let tool = ApplyPatch;
 
         let reply = tool
             .execute(
@@ -1235,14 +1214,13 @@ mod tests {
         let root = dir.path();
         let file = root.join("a.txt");
         fs::write(&file, "a\n").unwrap();
-        let ws = Arc::new(Workspace::new());
-        Read::new(Arc::clone(&ws))
+        Read::default()
             .execute(
                 serde_json::json!({"path": file}).to_string(),
                 TurnContext::default(),
             )
             .await;
-        let tool = ApplyPatch::new(ws);
+        let tool = ApplyPatch;
         let patch = format!(
             "*** Begin Patch\n*** Update File: {}\n-a\n+A\n*** End Patch",
             file.display()

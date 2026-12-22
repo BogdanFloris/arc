@@ -10,8 +10,8 @@
 )]
 
 mod app;
+mod herdr;
 mod markdown;
-mod memory_browser;
 mod net;
 mod syntax;
 mod theme;
@@ -21,7 +21,6 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;
-use arc_core::herdr::{AgentState, Reporter};
 use base64::Engine as _;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
@@ -45,9 +44,9 @@ keys:
   insert mode    enter sends; ctrl-j adds a newline; esc leaves
   normal mode    ctrl-n new session; ctrl-p sessions
                  / filters; enter opens the match
-                 v/V selects; y yanks; R rewinds; :compact compacts
+                 v/V selects; y yanks; :compact compacts
                  j/k scroll; ctrl-u/ctrl-d page; gg/G top/end
-                 M models; J jobs; Q review; m memory; ? help
+                 Tab or :model picks model and thinking; ? help
   running turn   type to steer; esc esc stops from insert mode
   attachments    :attach <path>; :attach clear
   any mode       ctrl-o toggles session details; pageup/pagedown scroll; ctrl-c quits";
@@ -60,12 +59,14 @@ async fn main() -> Result<()> {
     };
     let terminal = ratatui::init();
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
-    let mut herdr = Reporter::from_env();
-    let result = run(terminal, url, &mut herdr).await;
+    let mut reporter = herdr::Reporter::from_env();
+    let result = run(terminal, url, reporter.as_mut()).await;
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     let _ = crossterm::execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
-    herdr.shutdown().await;
+    if let Some(reporter) = reporter {
+        reporter.shutdown().await;
+    }
     result
 }
 
@@ -98,10 +99,9 @@ fn launch_dir(url: &str) -> Option<std::path::PathBuf> {
 async fn run(
     mut terminal: ratatui::DefaultTerminal,
     url: String,
-    herdr: &mut Reporter,
+    mut reporter: Option<&mut herdr::Reporter>,
 ) -> Result<()> {
     let mut app = App::new();
-    app.herdr_enabled = herdr.is_enabled();
     app.set_launch_dir(launch_dir(&url));
 
     let (commands, command_rx) = mpsc::unbounded_channel();
@@ -128,6 +128,14 @@ async fn run(
     let mut clock = display_clock();
 
     while !app.quit {
+        if let Some(reporter) = reporter.as_deref_mut() {
+            let title = app
+                .session_id
+                .as_ref()
+                .and_then(|id| app.sessions.iter().find(|s| s.id == *id))
+                .map_or("", |s| s.title.as_str());
+            reporter.update(app.status, title);
+        }
         status_session.send_if_modified(|id| {
             if *id == app.session_id {
                 return false;
@@ -160,15 +168,12 @@ async fn run(
                     if matches!(&event, NetEvent::Reconnected) {
                         metadata_commands.send(()).expect("metadata task alive");
                         let _ = status_session.send(app.session_id.clone());
-                        for command in recovery_commands() {
-                            let _ = commands.send(command);
-                        }
                     }
                     app.on_net(event)
                 },
                 None => anyhow::bail!("the connection task died"),
             },
-            _ = clock.tick(), if app.has_running_job() || app.status == Status::Streaming => None,
+            _ = clock.tick(), if app.status == Status::Streaming => None,
         };
 
         if !status_open && matches!(app.overlay, app::Overlay::SessionStatus) {
@@ -186,9 +191,6 @@ async fn run(
             cursor = app.mode;
             set_cursor_style(cursor);
         }
-
-        herdr.state(agent_state(app.status));
-        herdr.metadata(session_title(&app), app.running_job_count());
     }
     Ok(())
 }
@@ -200,21 +202,6 @@ fn display_clock() -> tokio::time::Interval {
     clock
 }
 
-// arc never says done: herdr derives it from working→idle and clears it on
-// pane focus, which is also what makes its finished-turn notification fire
-fn agent_state(status: Status) -> AgentState {
-    match status {
-        Status::Streaming => AgentState::Working,
-        Status::Reconnecting => AgentState::Blocked,
-        Status::Idle => AgentState::Idle,
-    }
-}
-
-// the lists a restart could have changed under an open view
-fn recovery_commands() -> [Command; 2] {
-    [Command::ListJobs, Command::ListModels]
-}
-
 fn needs_session_metadata(app: &App, event: &NetEvent) -> bool {
     if matches!(event, NetEvent::SessionAppended { .. }) {
         return true;
@@ -224,19 +211,11 @@ fn needs_session_metadata(app: &App, event: &NetEvent) -> bool {
         ..
     }
     | NetEvent::Accepted { session_id }
-    | NetEvent::SessionCreated { session_id }
-    | NetEvent::SessionForked { session_id }) = event
+    | NetEvent::SessionCreated { session_id }) = event
     else {
         return false;
     };
     !app.sessions.iter().any(|session| session.id == *session_id)
-}
-
-fn session_title(app: &App) -> &str {
-    app.session_id
-        .as_deref()
-        .and_then(|id| app.sessions.iter().find(|session| session.id == id))
-        .map_or("", |session| session.title.as_str())
 }
 
 // OSC 52 to the same stdout ratatui draws through, not a separate handle
@@ -292,9 +271,6 @@ mod tests {
             NetEvent::SessionCreated {
                 session_id: "new".into(),
             },
-            NetEvent::SessionForked {
-                session_id: "new".into(),
-            },
         ] {
             let mut app = App::new();
             assert!(needs_session_metadata(&app, &event));
@@ -315,13 +291,6 @@ mod tests {
             &App::new(),
             &NetEvent::Delta("text".into())
         ));
-    }
-
-    #[test]
-    fn recovery_reloads_the_lists_a_restart_changes() {
-        let commands = recovery_commands();
-        assert!(commands.contains(&Command::ListJobs));
-        assert!(commands.contains(&Command::ListModels));
     }
 
     #[test]

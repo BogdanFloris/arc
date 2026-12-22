@@ -6,3 +6,4 @@ Cargo.lock.bak
 
 # ARC runtime state (event log, SQLite index, identity file)
 /data/
+/arc-web/

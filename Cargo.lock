@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "arc"
-version = "0.1.0"
+version = "2026.12.22"
 dependencies = [
  "anyhow",
  "arc-core",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "arc-core"
-version = "0.1.0"
+version = "2026.12.22"
 dependencies = [
  "anyhow",
  "arc-proto",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "arc-proto"
-version = "0.1.0"
+version = "2026.12.22"
 dependencies = [
  "prost",
  "prost-build",
@@ -102,16 +102,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "arc-voice"
-version = "0.1.0"
-dependencies = [
- "arc-core",
- "arc-proto",
-]
-
-[[package]]
 name = "arcd"
-version = "0.1.0"
+version = "2026.12.22"
 dependencies = [
  "anyhow",
  "arc-core",

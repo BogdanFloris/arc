@@ -1,4 +1,0 @@
-data: {"candidates": [{"content": {"parts": [{"functionCall": {"name": "get_time","args": {"timezone": "UTC"},"id": "call_2418851"},"thoughtSignature": "EmYKZAERTTIP2MLMZbPHqgwBDC6savpLHTZiJ9/xDFlDHhwkbGky9v4mD0cVB4JGVmYNXKJETe4lbl/8L4b5nIgEWsHRJ2lA+b5LmIXmfgwaKWSX1m4PDui7bJiuOk1kZs14ab+40do="}],"role": "model"},"index": 0}],"usageMetadata": {"promptTokenCount": 51,"candidatesTokenCount": 16,"totalTokenCount": 67,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 51}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "6GOMasyGMY-kvdIPkdyr-Qc"}
-
-data: {"candidates": [{"content": {"parts": [{"text": ""}],"role": "model"},"finishReason": "STOP","index": 0}],"usageMetadata": {"promptTokenCount": 51,"candidatesTokenCount": 16,"totalTokenCount": 67,"promptTokensDetails": [{"modality": "TEXT","tokenCount": 51}],"serviceTier": "standard"},"modelVersion": "gemini-3.6-flash","responseId": "6GOMasyGMY-kvdIPkdyr-Qc"}
-

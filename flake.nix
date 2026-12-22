@@ -24,7 +24,7 @@
       };
 
       # Perfetto's trace_processor, for checking what arcd writes to
-      # data/traces/ (DESIGN.md §8): it parses a .pftrace and answers SQL
+      # data/traces/: it parses a .pftrace and answers SQL
       # over it, so a trace can be verified without opening a browser.
       # nixpkgs has no perfetto package, so this is the upstream prebuilt,
       # pinned by hash. Bump `version` and the hashes together; they come
@@ -80,14 +80,10 @@
             pkgs.just
             pkgs.python3
             pkgs.ripgrep
-            pkgs.nodejs_24
-            pkgs.librsvg
-            pkgs.buf
           ]
           ++ pkgs.lib.optional (traceProcessorBinaries ? ${system}) traceProcessor;
 
         RUST_BACKTRACE = "1";
-        PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = "/run/current-system/sw/bin/google-chrome-stable";
       };
     });
 }

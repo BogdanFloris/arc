@@ -4,14 +4,13 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use arc_proto::v1::{Role, SessionRole, memory_event, session_event};
+use arc_proto::v1::{Role, SessionRole, session_event};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use futures::stream;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
-use crate::archive::Archive;
 use crate::log::{Log, LogReader, discover_segments};
 use crate::projection::Projection;
 use crate::provider::{
@@ -178,18 +177,6 @@ pub fn engine_with_role(
     )
 }
 
-// create_direct_session/create_bound_session require a known project
-pub fn engine_with_role_and_project(
-    provider: &Arc<ScriptedProvider>,
-    dir: &TempDir,
-    role: SessionRole,
-) -> (Engine, Runner) {
-    let (engine, runner) = engine_with_role(provider, dir, role);
-    let mut projects = BTreeMap::new();
-    projects.insert("arc".to_owned(), crate::session::ProjectSpec::default());
-    (engine.with_projects(projects), runner)
-}
-
 pub fn engine_with_tools(
     provider: &Arc<ScriptedProvider>,
     dir: &TempDir,
@@ -274,56 +261,6 @@ pub fn seed_events(dir: &TempDir, events: impl IntoIterator<Item = arc_proto::v1
     }
 }
 
-pub fn seed_memory_log(dir: &TempDir, events: Vec<memory_event::Event>) {
-    seed_log_payloads(
-        dir,
-        events
-            .into_iter()
-            .map(|event| {
-                arc_proto::v1::event::Payload::Memory(arc_proto::v1::MemoryEvent {
-                    event: Some(event),
-                })
-            })
-            .collect(),
-    );
-}
-
-pub fn seed_memory_log_at(dir: &TempDir, events: Vec<memory_event::Event>, at_micros: i64) {
-    let mut log = Log::open(dir.path()).expect("open log");
-    for event in events {
-        log.append(arc_proto::v1::Event {
-            seq: 0,
-            ts: Some(prost_types::Timestamp {
-                seconds: at_micros / 1_000_000,
-                nanos: i32::try_from((at_micros % 1_000_000) * 1_000).expect("in range"),
-            }),
-            source: arc_proto::v1::Source::System as i32,
-            payload: Some(arc_proto::v1::event::Payload::Memory(
-                arc_proto::v1::MemoryEvent { event: Some(event) },
-            )),
-        })
-        .expect("append");
-    }
-}
-
-pub fn seed_memory_log_each(dir: &TempDir, events: Vec<(memory_event::Event, i64)>) {
-    let mut log = Log::open(dir.path()).expect("open log");
-    for (event, at_micros) in events {
-        log.append(arc_proto::v1::Event {
-            seq: 0,
-            ts: Some(prost_types::Timestamp {
-                seconds: at_micros / 1_000_000,
-                nanos: i32::try_from((at_micros % 1_000_000) * 1_000).expect("in range"),
-            }),
-            source: arc_proto::v1::Source::System as i32,
-            payload: Some(arc_proto::v1::event::Payload::Memory(
-                arc_proto::v1::MemoryEvent { event: Some(event) },
-            )),
-        })
-        .expect("append");
-    }
-}
-
 pub fn seed_log_payloads(dir: &TempDir, payloads: Vec<arc_proto::v1::event::Payload>) {
     let mut log = Log::open(dir.path()).expect("open log");
     for payload in payloads {
@@ -347,15 +284,6 @@ pub fn drain(rx: &mut mpsc::Receiver<EngineEvent>) -> Vec<EngineEvent> {
         events.push(event);
     }
     events
-}
-
-pub fn archive_at(dir: &TempDir) -> Arc<Archive> {
-    let log = Log::open(dir.path()).expect("open log");
-    let index = dir.path().join("index.db");
-    let mut projection = Projection::open(&index).expect("open projection");
-    crate::projection::replay(log.reader().expect("reader"), &mut projection).expect("replay");
-    drop(projection);
-    Arc::new(Archive::open(&index).expect("open archive"))
 }
 
 pub fn replay_events(dir: &std::path::Path) -> Vec<arc_proto::v1::Event> {

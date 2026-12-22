@@ -1,15 +1,10 @@
 pub mod bash;
-pub mod edit;
 pub mod patch;
 pub mod read;
-pub mod write;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use crate::tool::Tool;
 
@@ -108,39 +103,6 @@ pub(crate) fn resolve_path(path: &str) -> Result<PathBuf, String> {
     }
 }
 
-pub struct Workspace {
-    reads: Mutex<HashMap<(String, PathBuf), u64>>,
-}
-
-impl Default for Workspace {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Workspace {
-    pub fn new() -> Self {
-        Self {
-            reads: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn record_read(&self, session_id: &str, path: &Path, bytes: &[u8]) {
-        self.reads
-            .lock()
-            .expect("reads lock poisoned")
-            .insert((session_id.to_owned(), path.to_path_buf()), hash_of(bytes));
-    }
-
-    pub(crate) fn recorded_hash(&self, session_id: &str, path: &Path) -> Option<u64> {
-        self.reads
-            .lock()
-            .expect("reads lock poisoned")
-            .get(&(session_id.to_owned(), path.to_path_buf()))
-            .copied()
-    }
-}
-
 pub(crate) fn uses_crlf(text: &str) -> bool {
     let newlines = text.matches('\n').count();
     newlines > 0 && text.matches("\r\n").count() == newlines
@@ -162,42 +124,11 @@ pub(crate) fn to_crlf(text: &str) -> Cow<'_, str> {
     }
 }
 
-pub(crate) fn hash_of(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// A tool that modifies an existing file must be working from a fresh read.
-pub(crate) fn ensure_fresh(
-    workspace: &Workspace,
-    session_id: &str,
-    path: &Path,
-    current_bytes: &[u8],
-) -> Result<(), String> {
-    match workspace.recorded_hash(session_id, path) {
-        None => Err(format!(
-            "{} has not been read in this session. Read it using the `read` tool before \
-             modifying it. Reading through Bash does not count. Read records reset when the \
-             daemon restarts.",
-            path.display()
-        )),
-        Some(hash) if hash != hash_of(current_bytes) => Err(format!(
-            "{} has changed since it was last read in this session. Read it again using \
-             the `read` tool before modifying it. Reading through Bash does not count.",
-            path.display()
-        )),
-        Some(_) => Ok(()),
-    }
-}
-
-pub fn tools(workspace: Arc<Workspace>) -> Vec<Box<dyn Tool>> {
+pub fn tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(bash::Bash::new()),
-        Box::new(edit::Edit::new(Arc::clone(&workspace))),
-        Box::new(read::Read::new(Arc::clone(&workspace))),
-        Box::new(write::Write::new(Arc::clone(&workspace))),
-        Box::new(patch::ApplyPatch::new(workspace)),
+        Box::new(read::Read::default()),
+        Box::new(patch::ApplyPatch),
     ]
 }
 
@@ -208,7 +139,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{Workspace, resolve_path, to_crlf, to_lf, uses_crlf};
+    use super::{resolve_path, to_crlf, to_lf, uses_crlf};
     use crate::tool::ToolSource;
 
     #[test]
@@ -225,34 +156,16 @@ mod tests {
     }
 
     #[test]
-    fn freshness_errors_name_the_read_tool() {
-        let workspace = Workspace::new();
-        let path = std::path::Path::new("/workspace/file");
-        let unread = super::ensure_fresh(&workspace, "s1", path, b"old").unwrap_err();
-        workspace.record_read("s1", path, b"old");
-        let stale = super::ensure_fresh(&workspace, "s1", path, b"new").unwrap_err();
-        for error in [unread, stale] {
-            assert!(error.contains("the `read` tool"), "{error}");
-            assert!(
-                error.contains("Reading through Bash does not count."),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
     fn the_workspace_tools_have_distinct_editing_sources() {
-        let tools = super::tools(std::sync::Arc::new(Workspace::new()));
+        let tools = super::tools();
 
         let names: Vec<String> = tools.iter().map(|tool| tool.definition().name).collect();
-        assert_eq!(names, ["bash", "edit", "read", "write", "apply_patch"]);
+        assert_eq!(names, ["bash", "read", "apply_patch"]);
         assert_eq!(
             tools.iter().map(|tool| tool.source()).collect::<Vec<_>>(),
             [
                 ToolSource::Workspace,
-                ToolSource::Replacement,
                 ToolSource::Workspace,
-                ToolSource::Replacement,
                 ToolSource::Patch,
             ]
         );

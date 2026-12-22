@@ -1,8 +1,8 @@
 use arc_core::client::{Client, Error, Turn, TurnEvent};
-use arc_proto::v1::{MemoryRecord, Notification, Source, notification};
+use arc_proto::v1::{Notification, notification};
 use tokio::sync::mpsc;
 
-use crate::app::{Command, MemoryChange, NetEvent, RecordDetail, ReviewEntry};
+use crate::app::{Command, NetEvent};
 
 pub async fn run_status(
     url: String,
@@ -41,14 +41,6 @@ pub async fn run_status(
             client = None;
             let _ = events.send(NetEvent::StatusUnavailable(id));
         }
-    }
-}
-
-fn branch_label(branch: &arc_proto::v1::BranchPointer) -> String {
-    if branch.title.is_empty() {
-        branch.session_id.chars().take(8).collect()
-    } else {
-        branch.title.clone()
     }
 }
 
@@ -119,7 +111,7 @@ pub async fn run(
             };
             match wake {
                 Wake::Command(None) => return,
-                Wake::Command(Some(command)) => match connect(&url, &events).await {
+                Wake::Command(Some(command)) => match connect(&url).await {
                     Ok(fresh) => {
                         reconnected(&mut retry, &events);
                         client = handle_or_send(fresh, command, &url, &events).await;
@@ -130,7 +122,7 @@ pub async fn run(
                         });
                     }
                 },
-                Wake::Retry => match connect(&url, &events).await {
+                Wake::Retry => match connect(&url).await {
                     Ok(fresh) => {
                         tracing::debug!("reconnected after a lost connection");
                         reconnected(&mut retry, &events);
@@ -152,32 +144,11 @@ pub async fn run(
             },
             result = connected.next_notification() => match result {
                 Ok(notification) => {
-                    let mut refetch = review_changed(&notification);
                     dispatch(notification, &events);
                     while let Some(next) = connected.poll_notification() {
-                        refetch |= review_changed(&next);
                         dispatch(next, &events);
                     }
-                    if refetch {
-                        match memory_changes(&mut connected).await {
-                            Ok(event) => {
-                                let _ = events.send(event);
-                                Some(connected)
-                            }
-                            Err(Error::Server { code, msg }) => {
-                                let _ = events.send(NetEvent::RequestFailed { code, msg });
-                                Some(connected)
-                            }
-                            Err(error) => {
-                                let _ = events.send(NetEvent::Disconnected {
-                                    reason: error.to_string(),
-                                });
-                                None
-                            }
-                        }
-                    } else {
-                        Some(connected)
-                    }
+                    Some(connected)
                 }
                 Err(error) => {
                     let _ = events.send(NetEvent::Disconnected {
@@ -293,9 +264,7 @@ pub async fn run_control(
     let mut client: Option<Client> = None;
     while let Some(command) = commands.recv().await {
         let scope = match &command {
-            Command::SendLive { session_id, .. }
-            | Command::FetchThinkingStatus { session_id }
-            | Command::SetThinking { session_id, .. } => Some(session_id.clone()),
+            Command::SendLive { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
         let steer = match &command {
@@ -343,22 +312,6 @@ pub async fn run_control(
             Command::CancelTurn { session_id } => {
                 connected.cancel_turn(&session_id).await.map(|()| true)
             }
-            Command::FetchThinkingStatus { session_id } => {
-                connected.fetch_status(&session_id).await.map(|status| {
-                    let _ = events.send(NetEvent::SessionStatus(status));
-                    true
-                })
-            }
-            Command::SetThinking {
-                session_id,
-                thinking,
-            } => connected
-                .set_session_thinking(&session_id, &thinking)
-                .await
-                .map(|status| {
-                    let _ = events.send(NetEvent::ThinkingSet(status));
-                    true
-                }),
             Command::SendLive {
                 session_id,
                 content,
@@ -393,29 +346,10 @@ pub async fn run_control(
     }
 }
 
-async fn connect(url: &str, events: &mpsc::UnboundedSender<NetEvent>) -> Result<Client, Error> {
+async fn connect(url: &str) -> Result<Client, Error> {
     let mut client = Client::connect(url).await?;
     client.subscribe().await?;
-    if let Ok(event) = memory_changes(&mut client).await {
-        let _ = events.send(event);
-    }
-    // best-effort: the indicator seeds on the next push if this fails
-    let since = chrono::Utc::now().timestamp_micros() - arc_core::projection::REVIEW_WINDOW_MICROS;
-    if let Ok(items) = client.review_items(since).await {
-        let pending = u32::try_from(items.len()).unwrap_or(u32::MAX);
-        let _ = events.send(NetEvent::ReviewChanged(pending));
-    }
-    if let Ok(projects) = client.projects().await {
-        let _ = events.send(NetEvent::ProjectsSeeded(projects));
-    }
     Ok(client)
-}
-
-fn review_changed(notification: &Notification) -> bool {
-    matches!(
-        notification.event,
-        Some(notification::Event::ReviewChanged(_))
-    )
 }
 
 fn dispatch(notification: Notification, events: &mpsc::UnboundedSender<NetEvent>) {
@@ -425,25 +359,15 @@ fn dispatch(notification: Notification, events: &mpsc::UnboundedSender<NetEvent>
                 session_id: appended.session_id,
             });
         }
-        Some(notification::Event::JobChanged(job)) => {
-            let _ = events.send(NetEvent::JobChanged(job));
-        }
-        Some(notification::Event::ReviewChanged(changed)) => {
-            let _ = events.send(NetEvent::ReviewChanged(changed.pending));
-        }
-        Some(notification::Event::JobReasoning(delta)) => {
-            let _ = events.send(NetEvent::JobReasoning {
-                session_id: delta.session_id,
-                text: delta.text,
-            });
-        }
-        Some(notification::Event::ModelsChanged(list)) => {
-            let _ = events.send(NetEvent::ModelItems(list.choices));
-        }
-        Some(notification::Event::ProjectsChanged(list)) => {
-            let _ = events.send(NetEvent::ProjectsSeeded(list.projects));
-        }
-        Some(notification::Event::SessionActivity(_)) | None => {}
+        Some(
+            notification::Event::ModelsChanged(_)
+            | notification::Event::JobChanged(_)
+            | notification::Event::JobReasoning(_)
+            | notification::Event::ProjectsChanged(_)
+            | notification::Event::SessionActivity(_)
+            | notification::Event::ReviewChanged(_),
+        )
+        | None => {}
     }
 }
 
@@ -452,12 +376,6 @@ async fn handle(
     command: Command,
     events: &mpsc::UnboundedSender<NetEvent>,
 ) -> Option<Client> {
-    if matches!(
-        command,
-        Command::ReviewDelete { .. } | Command::MemoryRestore { .. }
-    ) {
-        return memory_action(client, command, events).await;
-    }
     let mut client = client;
     let result = match command {
         Command::List => client
@@ -465,83 +383,49 @@ async fn handle(
             .await
             .map(|sessions| Some(NetEvent::Sessions(sessions))),
         Command::History { session_id } => history(&mut client, &session_id).await.map(Some),
-        Command::ReviewList { since_micros } => {
-            review_list(&mut client, since_micros).await.map(Some)
+        Command::ListModels(session_id) => {
+            async {
+                let mut items = client.models().await?;
+                if let Some(id) = session_id {
+                    let status = client.fetch_status(&id).await?;
+                    for item in &mut items {
+                        item.selected = item.model == status.model;
+                        if item.selected {
+                            item.thinking.clone_from(&status.effective_thinking);
+                        }
+                    }
+                }
+                Ok(Some(NetEvent::ModelItems(items)))
+            }
+            .await
         }
-        Command::MemoryList => memory_list(&mut client).await.map(Some),
-        Command::MemoryChanges => memory_changes(&mut client).await.map(Some),
-        Command::FetchRecord {
-            record_id,
-            generation,
-        } => fetch_record(&mut client, record_id, generation)
-            .await
-            .map(Some),
-        Command::ReviewAccept { record_id } => {
-            client.review_accept(&record_id).await.map(|()| None)
-        }
-        Command::ListJobs => client
-            .jobs()
-            .await
-            .map(|jobs| Some(NetEvent::JobItems(jobs))),
-        Command::ListModels => client
-            .models()
-            .await
-            .map(|items| Some(NetEvent::ModelItems(items))),
-        Command::SelectModel { role, choice } => client
-            .select_model(role, &choice)
-            .await
-            .map(|items| Some(NetEvent::ModelItems(items))),
-        Command::CancelJob { session_id } => client.cancel_job(&session_id).await.map(|()| None),
-        Command::DropSteers { session_id } => client.drop_steers(&session_id).await.map(|()| None),
         Command::CreateSession {
             role,
             project,
             choice,
             working_directory,
+            thinking,
         } => client
-            .create_session_in_directory(role, &project, &choice, &working_directory)
+            .create_session_in_directory(role, &project, &choice, &working_directory, &thinking)
             .await
             .map(|session_id| Some(NetEvent::SessionCreated { session_id })),
-        Command::ForkSession {
-            session_id,
-            fork_point,
-            choice,
-        } => client
-            .fork_session_with_choice(&session_id, fork_point, &choice)
-            .await
-            .map(|session_id| Some(NetEvent::SessionForked { session_id })),
-        Command::MarkBranch {
-            session_id,
-            disposition,
-        } => match client.mark_branch(&session_id, disposition).await {
-            Ok(()) => client
-                .list_sessions()
-                .await
-                .map(|sessions| Some(NetEvent::Sessions(sessions))),
-            Err(error) => Err(error),
-        },
         Command::CompactSession { session_id } => client
             .compact_session(&session_id)
             .await
             .map(|()| Some(NetEvent::Compacted { session_id })),
-        Command::FetchThinkingStatus { session_id } => client
-            .fetch_status(&session_id)
-            .await
-            .map(|status| Some(NetEvent::SessionStatus(status))),
-        Command::SetThinking {
+        Command::SetModel {
             session_id,
+            choice,
             thinking,
         } => client
-            .set_session_thinking(&session_id, &thinking)
+            .set_session_model(&session_id, &choice, &thinking)
             .await
-            .map(|status| Some(NetEvent::ThinkingSet(status))),
+            .map(|status| Some(NetEvent::ModelSet(status))),
         // main.rs writes the OSC 52 sequence itself; this never reaches the
         // socket, and CancelTurn/SendLive go to run_control's own connection
         Command::Send { .. }
         | Command::CancelTurn { .. }
         | Command::SendLive { .. }
-        | Command::ReviewDelete { .. }
-        | Command::MemoryRestore { .. }
         | Command::Yank(_) => Ok(None),
     };
     match result {
@@ -564,197 +448,12 @@ async fn handle(
     }
 }
 
-// Other errors can follow a durable append.
-fn definite_refusal(code: &str) -> bool {
-    matches!(
-        code,
-        "unknown_record" | "memory_conflict" | "unknown_deletion"
-    )
-}
-
-async fn memory_action(
-    mut client: Client,
-    command: Command,
-    events: &mpsc::UnboundedSender<NetEvent>,
-) -> Option<Client> {
-    let (name, outcome) = match command {
-        Command::ReviewDelete { record_id } => (
-            "removal",
-            client
-                .review_delete(&record_id)
-                .await
-                .map(|()| NetEvent::MemoryRemoved { record_id }),
-        ),
-        Command::MemoryRestore {
-            record_id,
-            deleted_seq,
-        } => (
-            "undo",
-            client
-                .review_restore(&record_id, deleted_seq)
-                .await
-                .map(|()| NetEvent::MemoryRestored { record_id }),
-        ),
-        _ => unreachable!("only memory actions reach here"),
-    };
-    match outcome {
-        Ok(event) => {
-            let _ = events.send(event);
-            Some(client)
-        }
-        Err(Error::Server { code, msg }) => {
-            let msg = if definite_refusal(&code) {
-                msg
-            } else {
-                format!("{msg} — the {name} may or may not have been applied; refresh to check")
-            };
-            let _ = events.send(NetEvent::RequestFailed { code, msg });
-            Some(client)
-        }
-        Err(error) => {
-            let _ = events.send(NetEvent::RequestFailed {
-                code: "uncertain".to_owned(),
-                msg: format!(
-                    "connection lost during the {name}; the daemon may have applied it — refresh to check ({error})"
-                ),
-            });
-            None
-        }
-    }
-}
-
 async fn history(client: &mut Client, session_id: &str) -> Result<NetEvent, Error> {
     let answer = client.fetch_history(session_id).await?;
     Ok(NetEvent::History {
-        branches: answer
-            .branches
-            .into_iter()
-            .map(|b| (b.fork_point, branch_label(&b)))
-            .collect(),
         session_id: session_id.to_owned(),
         entries: answer.entries,
-        parent_session: answer.parent_session,
-        fork_point: answer.fork_point,
     })
-}
-
-#[tracing::instrument(name = "net.review_list", skip_all, fields(since_micros))]
-async fn review_list(client: &mut Client, since_micros: i64) -> Result<NetEvent, Error> {
-    let items = client.review_items(since_micros).await?;
-    let entries = items
-        .into_iter()
-        .filter_map(|item| {
-            let record = item.record?;
-            Some(ReviewEntry {
-                id: record.id,
-                kind: record.kind,
-                namespace: record.namespace,
-                title: record.title,
-                summary: record.summary,
-                body: record.body,
-                supersedes: item
-                    .supersedes
-                    .into_iter()
-                    .map(|p| (p.id, p.title))
-                    .collect(),
-            })
-        })
-        .collect();
-    Ok(NetEvent::ReviewItems(entries))
-}
-
-#[tracing::instrument(name = "net.memory_changes", skip_all, fields(changes = tracing::field::Empty, revision = tracing::field::Empty))]
-async fn memory_changes(client: &mut Client) -> Result<NetEvent, Error> {
-    let answer = client.memory_changes().await?;
-    let span = tracing::Span::current();
-    span.record("changes", answer.changes.len());
-    span.record("revision", answer.revision);
-    Ok(NetEvent::MemoryChanges {
-        changes: answer.changes.into_iter().map(memory_change).collect(),
-        revision: answer.revision,
-    })
-}
-
-#[tracing::instrument(name = "net.record", skip_all, fields(record_id, found = tracing::field::Empty))]
-async fn fetch_record(
-    client: &mut Client,
-    record_id: String,
-    generation: u64,
-) -> Result<NetEvent, Error> {
-    let record = client
-        .active_memory_records()
-        .await?
-        .into_iter()
-        .find(|record| record.id == record_id)
-        .map(record_detail);
-    tracing::Span::current().record("found", record.is_some());
-    Ok(NetEvent::RecordFetched {
-        record_id,
-        generation,
-        record,
-    })
-}
-
-fn memory_change(change: arc_proto::v1::MemoryChange) -> MemoryChange {
-    MemoryChange {
-        seq: change.seq,
-        at: change.at.as_ref().map(micros),
-        source: Source::try_from(change.source).unwrap_or(Source::Unspecified),
-        action: change.action,
-        record_id: change.record_id,
-        superseded_id: change.superseded_id,
-        namespace: change.namespace,
-        kind: change.kind,
-        title: change.title,
-        summary: change.summary,
-    }
-}
-
-fn record_detail(record: MemoryRecord) -> RecordDetail {
-    RecordDetail {
-        provenance: record
-            .provenance
-            .map(|provenance| {
-                provenance
-                    .entries
-                    .into_iter()
-                    .map(|entry| (entry.session_id, entry.ts.as_ref().map(micros)))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        id: record.id,
-        kind: record.kind,
-        namespace: record.namespace,
-        title: record.title,
-        summary: record.summary,
-        body: record.body,
-        status: record.status,
-    }
-}
-
-fn micros(ts: &prost_types::Timestamp) -> i64 {
-    ts.seconds
-        .saturating_mul(1_000_000)
-        .saturating_add(i64::from(ts.nanos) / 1_000)
-}
-
-#[tracing::instrument(name = "net.memory_list", skip_all)]
-async fn memory_list(client: &mut Client) -> Result<NetEvent, Error> {
-    let entries = client
-        .active_memory_records()
-        .await?
-        .into_iter()
-        .map(|record| ReviewEntry {
-            id: record.id,
-            kind: record.kind,
-            namespace: record.namespace,
-            title: record.title,
-            summary: record.summary,
-            body: record.body,
-            supersedes: Vec::new(),
-        })
-        .collect();
-    Ok(NetEvent::MemoryItems(entries))
 }
 
 async fn send(
@@ -911,11 +610,9 @@ pub(crate) fn map_turn_event(event: TurnEvent) -> NetEvent {
 mod tests {
     use std::time::Duration;
 
-    use super::definite_refusal;
-
     use arc_proto::v1::{
-        ClientFrame, Delta, JobInfo, JobList, MemoryChanges, MemoryReviewItems, MessageAccepted,
-        ProjectList, ServerFrame, SessionList, StreamEnd, client_frame, server_frame,
+        ClientFrame, Delta, MessageAccepted, ServerFrame, SessionList, StreamEnd, client_frame,
+        server_frame,
     };
     use futures::{SinkExt as _, StreamExt as _};
     use prost::Message as _;
@@ -975,42 +672,6 @@ mod tests {
             ),
             "a browsing connection subscribes before anything else"
         );
-        let changes = expect_frame(ws).await;
-        assert!(matches!(
-            changes.msg,
-            Some(client_frame::Msg::ListMemoryChanges(_))
-        ));
-        reply(
-            ws,
-            changes.request_id,
-            server_frame::Msg::MemoryChanges(MemoryChanges {
-                changes: vec![],
-                revision: 0,
-            }),
-        )
-        .await;
-        let review = expect_frame(ws).await;
-        assert!(matches!(
-            review.msg,
-            Some(client_frame::Msg::MemoryReviewList(_))
-        ));
-        reply(
-            ws,
-            review.request_id,
-            server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
-        )
-        .await;
-        let projects = expect_frame(ws).await;
-        assert!(matches!(
-            projects.msg,
-            Some(client_frame::Msg::ListProjects(_))
-        ));
-        reply(
-            ws,
-            projects.request_id,
-            server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
-        )
-        .await;
     }
 
     #[tokio::test]
@@ -1153,42 +814,6 @@ mod tests {
                 expect_frame(&mut browsing).await.msg,
                 Some(client_frame::Msg::Subscribe(_))
             ));
-            let changes = expect_frame(&mut browsing).await;
-            assert!(matches!(
-                changes.msg,
-                Some(client_frame::Msg::ListMemoryChanges(_))
-            ));
-            reply(
-                &mut browsing,
-                changes.request_id,
-                server_frame::Msg::MemoryChanges(MemoryChanges {
-                    changes: vec![],
-                    revision: 0,
-                }),
-            )
-            .await;
-            let review = expect_frame(&mut browsing).await;
-            assert!(matches!(
-                review.msg,
-                Some(client_frame::Msg::MemoryReviewList(_))
-            ));
-            reply(
-                &mut browsing,
-                review.request_id,
-                server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
-            )
-            .await;
-            let projects = expect_frame(&mut browsing).await;
-            assert!(matches!(
-                projects.msg,
-                Some(client_frame::Msg::ListProjects(_))
-            ));
-            reply(
-                &mut browsing,
-                projects.request_id,
-                server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
-            )
-            .await;
             let (stream, _) = listener.accept().await.expect("turn connection");
             let mut turn = tokio_tungstenite::accept_async(stream)
                 .await
@@ -1285,18 +910,6 @@ mod tests {
                 attachments: Vec::new(),
             })
             .expect("send");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
         assert!(matches!(
             next_event(&mut events).await,
             NetEvent::Accepted { .. }
@@ -1323,250 +936,30 @@ mod tests {
         metadata_task.await.expect("metadata task");
     }
 
-    #[tokio::test]
-    async fn jobs_and_history_remain_available_before_the_parent_stream_finishes() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("ws://{}", listener.local_addr().expect("address"));
-        let (release, wait) = tokio::sync::oneshot::channel();
-        let job = JobInfo {
-            session_id: "job".into(),
-            parent_session: "parent".into(),
-            ..Default::default()
-        };
-        let expected = job.clone();
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.expect("browse");
-            let mut browse = tokio_tungstenite::accept_async(socket)
-                .await
-                .expect("handshake");
-            let subscription = expect_frame(&mut browse).await;
-            assert!(matches!(
-                subscription.msg,
-                Some(client_frame::Msg::Subscribe(_))
-            ));
-            let changes = expect_frame(&mut browse).await;
-            assert!(matches!(
-                changes.msg,
-                Some(client_frame::Msg::ListMemoryChanges(_))
-            ));
-            reply(
-                &mut browse,
-                changes.request_id,
-                server_frame::Msg::MemoryChanges(MemoryChanges {
-                    changes: vec![],
-                    revision: 0,
-                }),
-            )
-            .await;
-            let review = expect_frame(&mut browse).await;
-            reply(
-                &mut browse,
-                review.request_id,
-                server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
-            )
-            .await;
-            let projects = expect_frame(&mut browse).await;
-            reply(
-                &mut browse,
-                projects.request_id,
-                server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
-            )
-            .await;
-
-            let (socket, _) = listener.accept().await.expect("turn");
-            let mut turn = tokio_tungstenite::accept_async(socket)
-                .await
-                .expect("handshake");
-            let send = expect_frame(&mut turn).await;
-            assert!(matches!(send.msg, Some(client_frame::Msg::SendMessage(_))));
-            reply(
-                &mut turn,
-                send.request_id,
-                server_frame::Msg::MessageAccepted(MessageAccepted {
-                    session_id: "parent".into(),
-                }),
-            )
-            .await;
-            reply(
-                &mut browse,
-                subscription.request_id,
-                server_frame::Msg::Notification(Notification {
-                    event: Some(notification::Event::JobChanged(job.clone())),
-                }),
-            )
-            .await;
-
-            let list = expect_frame(&mut browse).await;
-            assert!(matches!(list.msg, Some(client_frame::Msg::ListJobs(_))));
-            reply(
-                &mut browse,
-                list.request_id,
-                server_frame::Msg::JobList(JobList { jobs: vec![job] }),
-            )
-            .await;
-            let history = expect_frame(&mut browse).await;
-            assert!(
-                matches!(&history.msg, Some(client_frame::Msg::FetchHistory(request)) if request.session_id == "job")
-            );
-            reply(
-                &mut browse,
-                history.request_id,
-                server_frame::Msg::SessionHistory(arc_proto::v1::SessionHistory {
-                    session_id: "job".into(),
-                    ..Default::default()
-                }),
-            )
-            .await;
-
-            wait.await.expect("parent held open through history");
-            reply(
-                &mut turn,
-                send.request_id,
-                server_frame::Msg::Delta(Delta {
-                    session_id: "parent".into(),
-                    text: "parent continues".into(),
-                }),
-            )
-            .await;
-            reply(
-                &mut turn,
-                send.request_id,
-                server_frame::Msg::StreamEnd(StreamEnd {
-                    session_id: "parent".into(),
-                    ..Default::default()
-                }),
-            )
-            .await;
-        });
-
-        let (commands, rx) = mpsc::unbounded_channel();
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let task = tokio::spawn(run(url, rx, tx));
-        commands
-            .send(Command::Send {
-                session_id: Some("parent".into()),
-                content: "dispatch".into(),
-                attachments: vec![],
-            })
-            .expect("send");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
-        assert_eq!(
-            tokio::time::timeout(PATIENCE, events.recv())
-                .await
-                .expect("accepted before timeout")
-                .expect("accepted"),
-            NetEvent::Turn {
-                session_id: Some("parent".into()),
-                acknowledged: true,
-                event: TurnEvent::Accepted {
-                    session_id: "parent".into()
-                },
-            }
-        );
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::JobChanged(expected.clone())
-        );
-        commands.send(Command::ListJobs).expect("jobs");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::JobItems(vec![expected])
-        );
-        commands
-            .send(Command::History {
-                session_id: "job".into(),
-            })
-            .expect("history");
-        assert!(
-            matches!(next_event(&mut events).await, NetEvent::History { session_id, .. } if session_id == "job")
-        );
-        release.send(()).expect("release");
-        assert_eq!(
-            tokio::time::timeout(PATIENCE, events.recv())
-                .await
-                .expect("delta before timeout")
-                .expect("delta"),
-            NetEvent::Turn {
-                session_id: Some("parent".into()),
-                acknowledged: true,
-                event: TurnEvent::Delta("parent continues".into()),
-            }
-        );
-        assert!(matches!(
-            next_event(&mut events).await,
-            NetEvent::End { .. }
-        ));
-        drop(commands);
-        task.await.expect("net task");
-        server.await.expect("server");
-    }
-
     // a daemon restart looks like: the same address answers, but a fresh
     // accept — the client must re-dial and re-subscribe on its own
-    #[test]
-    fn only_the_three_refusal_codes_mean_nothing_was_written() {
-        for code in ["unknown_record", "memory_conflict", "unknown_deletion"] {
-            assert!(definite_refusal(code), "{code} is a refusal");
-        }
-        for code in ["internal", "uncertain", "provider"] {
-            assert!(!definite_refusal(code), "{code} may follow a durable write");
-        }
-    }
-
     #[tokio::test]
     async fn a_browsing_command_reconnects_after_the_daemon_restarts() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let url = format!("ws://{}", listener.local_addr().expect("local addr"));
 
-        let job = JobInfo {
-            session_id: "s-job".to_owned(),
-            ..Default::default()
-        };
-        let job_for_server = job.clone();
-
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept 1");
-            let mut ws = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("handshake 1");
-            serve_subscription(&mut ws).await;
-            let list = expect_frame(&mut ws).await;
-            assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
-            reply(
-                &mut ws,
-                list.request_id,
-                server_frame::Msg::SessionList(SessionList { sessions: vec![] }),
-            )
-            .await;
-            ws.close(None).await.expect("close conn 1");
-            drop(ws);
-
-            let (stream, _) = listener.accept().await.expect("accept 2");
-            let mut ws = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("handshake 2");
-            serve_subscription(&mut ws).await;
-            let jobs = expect_frame(&mut ws).await;
-            assert!(matches!(jobs.msg, Some(client_frame::Msg::ListJobs(_))));
-            reply(
-                &mut ws,
-                jobs.request_id,
-                server_frame::Msg::JobList(JobList {
-                    jobs: vec![job_for_server],
-                }),
-            )
-            .await;
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("handshake");
+                serve_subscription(&mut ws).await;
+                let list = expect_frame(&mut ws).await;
+                assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
+                reply(
+                    &mut ws,
+                    list.request_id,
+                    server_frame::Msg::SessionList(SessionList { sessions: vec![] }),
+                )
+                .await;
+                ws.close(None).await.expect("close");
+            }
         });
 
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -1574,49 +967,13 @@ mod tests {
         tokio::spawn(run(url, command_rx, event_tx));
 
         commands.send(Command::List).expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            },
-            "connecting seeds the bounded change history"
-        );
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ReviewChanged(0),
-            "connecting seeds the review indicator before the command runs"
-        );
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![]),
-            "connecting also seeds the project list for local matching"
-        );
         assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
         assert!(
             matches!(next_event(&mut events).await, NetEvent::Disconnected { .. }),
             "the daemon closing the socket surfaces on its own, with no command in flight"
         );
 
-        commands.send(Command::ListJobs).expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            },
-            "the reconnect re-reads the change history"
-        );
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ReviewChanged(0),
-            "the reconnect seeds the indicator again"
-        );
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![]),
-            "the reconnect seeds the project list again too"
-        );
+        commands.send(Command::List).expect("net task alive");
         assert_eq!(
             next_event(&mut events).await,
             NetEvent::Reconnected,
@@ -1624,7 +981,7 @@ mod tests {
         );
         assert_eq!(
             next_event(&mut events).await,
-            NetEvent::JobItems(vec![job]),
+            NetEvent::Sessions(vec![]),
             "a browsing command, not a send, drove the reconnect"
         );
 
@@ -1674,18 +1031,6 @@ mod tests {
                 attachments: Vec::new(),
             })
             .expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
         assert_eq!(
             next_event(&mut events).await,
             NetEvent::SendUnconfirmed {
@@ -1782,37 +1127,12 @@ mod tests {
         tokio::spawn(run(url, command_rx, event_tx));
 
         commands.send(Command::List).expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
         assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
         assert!(
             matches!(next_event(&mut events).await, NetEvent::Disconnected { .. }),
             "the restart surfaces as a lost socket"
         );
 
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            },
-            "the retry re-dials and reseeds without a command"
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
         assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
         if let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
             panic!("recovery says nothing the app did not ask for: {event:?}");
@@ -1862,18 +1182,6 @@ mod tests {
         tokio::spawn(run(url, command_rx, event_tx));
 
         commands.send(Command::List).expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
         assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
         assert!(matches!(
             next_event(&mut events).await,
@@ -1882,18 +1190,9 @@ mod tests {
 
         assert_eq!(
             next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            },
+            NetEvent::Reconnected,
             "a refused attempt is not the end of the retries"
         );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert!(
-            matches!(next_event(&mut events).await, NetEvent::ProjectsSeeded(_)),
-            "the retry that handshakes recovers"
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
 
         tokio::time::timeout(PATIENCE, server)
             .await
@@ -1956,19 +1255,6 @@ mod tests {
                 attachments: vec![picture.clone()],
             })
             .expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
-
         let mut restored = 0;
         let mut unconfirmed = false;
         let mut lost = false;
@@ -1994,116 +1280,11 @@ mod tests {
         }
         assert_eq!(restored, 1, "a picture comes back exactly once");
 
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert!(matches!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(_)
-        ));
         assert_eq!(next_event(&mut events).await, NetEvent::Reconnected);
         if let Ok(event) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
             panic!("the dropped send produces no second attempt: {event:?}");
         }
         release.send(()).expect("release the server");
-
-        tokio::time::timeout(PATIENCE, server)
-            .await
-            .expect("server finishes within PATIENCE")
-            .expect("server task");
-    }
-
-    #[tokio::test]
-    async fn a_projects_changed_notification_reseeds_the_project_list() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("ws://{}", listener.local_addr().expect("local addr"));
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let mut ws = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("handshake");
-            let subscription = expect_frame(&mut ws).await;
-            assert!(matches!(
-                subscription.msg,
-                Some(client_frame::Msg::Subscribe(_))
-            ));
-            let changes = expect_frame(&mut ws).await;
-            reply(
-                &mut ws,
-                changes.request_id,
-                server_frame::Msg::MemoryChanges(MemoryChanges {
-                    changes: vec![],
-                    revision: 0,
-                }),
-            )
-            .await;
-            let review = expect_frame(&mut ws).await;
-            reply(
-                &mut ws,
-                review.request_id,
-                server_frame::Msg::MemoryReviewItems(MemoryReviewItems { items: vec![] }),
-            )
-            .await;
-            let projects = expect_frame(&mut ws).await;
-            reply(
-                &mut ws,
-                projects.request_id,
-                server_frame::Msg::ProjectList(ProjectList { projects: vec![] }),
-            )
-            .await;
-            let list = expect_frame(&mut ws).await;
-            assert!(matches!(list.msg, Some(client_frame::Msg::ListSessions(_))));
-            reply(
-                &mut ws,
-                list.request_id,
-                server_frame::Msg::SessionList(SessionList { sessions: vec![] }),
-            )
-            .await;
-            reply(
-                &mut ws,
-                subscription.request_id,
-                server_frame::Msg::Notification(Notification {
-                    event: Some(notification::Event::ProjectsChanged(ProjectList {
-                        projects: vec![arc_proto::v1::ProjectInfo {
-                            name: "arc".to_owned(),
-                            description: "harness".to_owned(),
-                            root: "/home/bogdan/arc".to_owned(),
-                        }],
-                    })),
-                }),
-            )
-            .await;
-        });
-
-        let (commands, command_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut events) = mpsc::unbounded_channel();
-        tokio::spawn(run(url, command_rx, event_tx));
-
-        commands.send(Command::List).expect("net task alive");
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::MemoryChanges {
-                changes: vec![],
-                revision: 0
-            }
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::ReviewChanged(0));
-        assert_eq!(
-            next_event(&mut events).await,
-            NetEvent::ProjectsSeeded(vec![])
-        );
-        assert_eq!(next_event(&mut events).await, NetEvent::Sessions(vec![]));
-        let NetEvent::ProjectsSeeded(projects) = next_event(&mut events).await else {
-            panic!("a runtime reload reseeds the projects")
-        };
-        assert_eq!(projects[0].name, "arc");
-        assert_eq!(projects[0].root, "/home/bogdan/arc");
 
         tokio::time::timeout(PATIENCE, server)
             .await

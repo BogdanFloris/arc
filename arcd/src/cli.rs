@@ -6,6 +6,7 @@ pub enum Command {
     Run,
     Rebuild,
     Login,
+    Models,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +51,13 @@ fn installed_config(
 
 pub const USAGE: &str = "\
 usage: arcd run [--config <path>]
+       arcd models [--config <path>]
        arcd rebuild [--config <path>]
        arcd login codex [--config <path>]
 
 commands:
   run             start the daemon (default)
+  models          check Codex discovery without starting the daemon
   rebuild         replay the log into a fresh index and diff it against the
                   live one, read-only
   login codex     sign in to the ChatGPT plan with a device code and save the
@@ -70,6 +73,7 @@ enum Name {
     Run,
     Rebuild,
     Login,
+    Models,
 }
 
 pub fn parse<I, S>(args: I) -> Result<Parsed, String>
@@ -92,6 +96,7 @@ where
                     return Err("--config given twice".to_owned());
                 }
             }
+            Some("models") if command.is_none() => command = Some(Name::Models),
             Some("run") if command.is_none() => command = Some(Name::Run),
             Some("rebuild") if command.is_none() => command = Some(Name::Rebuild),
             Some("login") if command.is_none() => {
@@ -117,6 +122,7 @@ where
     }
 
     let command = match command.unwrap_or(Name::Run) {
+        Name::Models => Command::Models,
         Name::Run => Command::Run,
         Name::Rebuild => Command::Rebuild,
         Name::Login => Command::Login,
@@ -157,6 +163,11 @@ mod tests {
             "an empty XDG_CONFIG_HOME is unset per the spec"
         );
         assert_eq!(installed_config(None, None), None);
+    }
+
+    #[test]
+    fn models_checks_discovery_without_running() {
+        assert_eq!(ok(&["arcd", "models"]).command, Command::Models);
     }
 
     #[test]

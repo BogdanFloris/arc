@@ -8,21 +8,10 @@
     clippy::too_many_lines
 )]
 
-pub mod archive;
 pub mod attachment;
 pub mod client;
 pub mod compaction;
-#[cfg(any(test, feature = "testkit"))]
-pub mod compaction_corpus;
-pub mod consolidation;
-pub mod footprint;
-pub mod herdr;
 pub mod log;
-pub mod memory;
-#[cfg(any(test, feature = "testkit"))]
-pub mod memory_corpus;
-#[cfg(any(test, feature = "testkit"))]
-pub mod memory_eval;
 pub mod orphan;
 pub mod projection;
 pub mod provider;

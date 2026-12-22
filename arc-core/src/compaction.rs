@@ -161,8 +161,6 @@ pub fn request(runner: &Runner, session_id: &str, rows: &[SourceRow]) -> Complet
             },
         ],
         tools: Vec::new(),
-        seed: None,
-        web: false,
         cache_key: Some(session_id.to_owned()),
     }
 }
@@ -335,20 +333,14 @@ mod tests {
         }
     }
 
-    fn source_data_with_images(rows: &[SourceRow], supports_images: bool) -> Value {
+    fn source_data(rows: &[SourceRow]) -> Value {
         let provider = ScriptedProvider::scripted(Vec::new());
-        let mut run = runner(&provider);
-        if !supports_images {
-            run.provider = std::sync::Arc::new(crate::provider::openai::OpenAiCompat::new(
-                "http://unused.invalid",
-            ));
-        }
+        let run = runner(&provider);
         let request = request(&run, "synthetic", rows);
         assert_eq!(request.model, run.model);
         assert_eq!(request.thinking, run.thinking);
         assert_eq!(request.system.as_deref(), Some(PROMPT));
         assert!(request.tools.is_empty());
-        assert!(!request.web);
         assert_eq!(request.messages.len(), 2);
         let (role, content) = turn(&request.messages[0]);
         assert_eq!(role, Role::User);
@@ -356,10 +348,6 @@ mod tests {
         assert_eq!(role, Role::User);
         assert!(task.starts_with("Write the continuation checkpoint"));
         serde_json::from_str(content.split_once('\n').unwrap().1).unwrap()
-    }
-
-    fn source_data(rows: &[SourceRow]) -> Value {
-        source_data_with_images(rows, true)
     }
 
     #[test]
@@ -506,8 +494,7 @@ mod tests {
             media_type: "image/png".to_owned(),
             data: b"synthetic-pixels-not-transmitted".to_vec(),
         });
-        let data = source_data_with_images(&[row(1, text)], false);
-        let message = &data["source_messages"][0];
+        let message = super::serialize_row(&row(1, text), &mut Vec::new(), false);
         assert_eq!(message["role"], "unknown");
         assert_eq!(message["source"], "unknown");
         assert_eq!(message["partial"], true);

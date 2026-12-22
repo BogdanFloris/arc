@@ -1,13 +1,10 @@
 use std::collections::VecDeque;
 
 use arc_proto::v1::{
-    CancelJob, CancelTurn, ClientFrame, CompactSession, CreateSession, DropSteers, FetchHistory,
-    ForkSession, ImageAttachment, JobInfo, ListJobs, ListMemoryChanges, ListMemoryRecords,
-    ListModels, ListProjects, ListSessions, MarkBranch, MemoryChanges, MemoryRecord,
-    MemoryReviewAccept, MemoryReviewDelete, MemoryReviewItem, MemoryReviewList,
-    MemoryReviewRestore, ModelChoice, Notification, ProjectInfo, SelectModel, SendMessage,
-    ServerFrame, SessionHistory, SessionInfo, SessionRole, SetSessionThinking, Subscribe,
-    branch_marked, client_frame, server_frame,
+    CancelTurn, ClientFrame, CompactSession, CreateSession, DropSteers, FetchHistory,
+    ImageAttachment, ListModels, ListSessions, ModelChoice, Notification, SelectModel, SendMessage,
+    ServerFrame, SessionHistory, SessionInfo, SessionRole, SetSessionModel, Subscribe,
+    client_frame, server_frame,
 };
 use futures::{SinkExt as _, StreamExt as _};
 use prost::Message as _;
@@ -142,15 +139,17 @@ impl Client {
         }
     }
 
-    #[tracing::instrument(name = "client.set_session_thinking", skip_all, fields(session_id))]
-    pub async fn set_session_thinking(
+    #[tracing::instrument(name = "client.set_session_model", skip_all, fields(session_id))]
+    pub async fn set_session_model(
         &mut self,
         session_id: &str,
+        choice: &str,
         thinking: &str,
     ) -> Result<arc_proto::v1::SessionStatus, Error> {
         match self
-            .request(client_frame::Msg::SetSessionThinking(SetSessionThinking {
+            .request(client_frame::Msg::SetSessionModel(SetSessionModel {
                 session_id: session_id.to_owned(),
+                choice: choice.to_owned(),
                 thinking: thinking.to_owned(),
             }))
             .await?
@@ -170,100 +169,6 @@ impl Client {
         {
             server_frame::Msg::SessionHistory(history) => Ok(history),
             other => Err(unexpected("SessionHistory", &other)),
-        }
-    }
-
-    #[tracing::instrument(name = "client.review_items", skip_all, fields(since_micros))]
-    pub async fn review_items(
-        &mut self,
-        since_micros: i64,
-    ) -> Result<Vec<MemoryReviewItem>, Error> {
-        match self
-            .request(client_frame::Msg::MemoryReviewList(MemoryReviewList {
-                since_micros,
-            }))
-            .await?
-        {
-            server_frame::Msg::MemoryReviewItems(items) => Ok(items.items),
-            other => Err(unexpected("MemoryReviewItems", &other)),
-        }
-    }
-
-    #[tracing::instrument(name = "client.active_memory_records", skip_all)]
-    pub async fn active_memory_records(&mut self) -> Result<Vec<MemoryRecord>, Error> {
-        match self
-            .request(client_frame::Msg::ListMemoryRecords(ListMemoryRecords {}))
-            .await?
-        {
-            server_frame::Msg::MemoryRecords(records) => Ok(records.records),
-            other => Err(unexpected("MemoryRecords", &other)),
-        }
-    }
-
-    #[tracing::instrument(name = "client.review_accept", skip_all, fields(record_id))]
-    pub async fn review_accept(&mut self, record_id: &str) -> Result<(), Error> {
-        self.accepted(client_frame::Msg::MemoryReviewAccept(MemoryReviewAccept {
-            record_id: record_id.to_owned(),
-        }))
-        .await
-        .map(|_| ())
-    }
-
-    #[tracing::instrument(name = "client.review_delete", skip_all, fields(record_id))]
-    pub async fn review_delete(&mut self, record_id: &str) -> Result<(), Error> {
-        self.accepted(client_frame::Msg::MemoryReviewDelete(MemoryReviewDelete {
-            record_id: record_id.to_owned(),
-        }))
-        .await
-        .map(|_| ())
-    }
-
-    #[tracing::instrument(
-        name = "client.review_restore",
-        skip_all,
-        fields(record_id, deleted_seq)
-    )]
-    pub async fn review_restore(&mut self, record_id: &str, deleted_seq: u64) -> Result<(), Error> {
-        self.accepted(client_frame::Msg::MemoryReviewRestore(
-            MemoryReviewRestore {
-                record_id: record_id.to_owned(),
-                deleted_seq,
-            },
-        ))
-        .await
-        .map(|_| ())
-    }
-
-    #[tracing::instrument(name = "client.memory_changes", skip_all)]
-    pub async fn memory_changes(&mut self) -> Result<MemoryChanges, Error> {
-        match self
-            .request(client_frame::Msg::ListMemoryChanges(ListMemoryChanges {}))
-            .await?
-        {
-            server_frame::Msg::MemoryChanges(changes) => Ok(changes),
-            other => Err(unexpected("MemoryChanges", &other)),
-        }
-    }
-
-    #[tracing::instrument(name = "client.jobs", skip_all)]
-    pub async fn jobs(&mut self) -> Result<Vec<JobInfo>, Error> {
-        match self
-            .request(client_frame::Msg::ListJobs(ListJobs {}))
-            .await?
-        {
-            server_frame::Msg::JobList(list) => Ok(list.jobs),
-            other => Err(unexpected("JobList", &other)),
-        }
-    }
-
-    #[tracing::instrument(name = "client.projects", skip_all)]
-    pub async fn projects(&mut self) -> Result<Vec<ProjectInfo>, Error> {
-        match self
-            .request(client_frame::Msg::ListProjects(ListProjects {}))
-            .await?
-        {
-            server_frame::Msg::ProjectList(list) => Ok(list.projects),
-            other => Err(unexpected("ProjectList", &other)),
         }
     }
 
@@ -291,15 +196,6 @@ impl Client {
             server_frame::Msg::ModelList(list) => Ok(list.choices),
             other => Err(unexpected("ModelList", &other)),
         }
-    }
-
-    #[tracing::instrument(name = "client.cancel_job", skip_all, fields(session_id))]
-    pub async fn cancel_job(&mut self, session_id: &str) -> Result<(), Error> {
-        self.accepted(client_frame::Msg::CancelJob(CancelJob {
-            session_id: session_id.to_owned(),
-        }))
-        .await
-        .map(|_| ())
     }
 
     #[tracing::instrument(name = "client.cancel_turn", skip_all, fields(session_id))]
@@ -340,7 +236,7 @@ impl Client {
         project: &str,
         choice: &str,
     ) -> Result<String, Error> {
-        self.create_session_in_directory(role, project, choice, "")
+        self.create_session_in_directory(role, project, choice, "", "")
             .await
     }
 
@@ -350,57 +246,16 @@ impl Client {
         project: &str,
         choice: &str,
         working_directory: &str,
+        thinking: &str,
     ) -> Result<String, Error> {
         self.accepted(client_frame::Msg::CreateSession(CreateSession {
             role: role as i32,
             project: project.to_owned(),
             choice: choice.to_owned(),
             working_directory: working_directory.to_owned(),
+            thinking: thinking.to_owned(),
         }))
         .await
-    }
-
-    #[tracing::instrument(name = "client.fork_session", skip_all, fields(session_id))]
-    pub async fn fork_session(
-        &mut self,
-        session_id: &str,
-        fork_point: u64,
-    ) -> Result<String, Error> {
-        self.fork_session_with_choice(session_id, fork_point, "")
-            .await
-    }
-
-    #[tracing::instrument(
-        name = "client.fork_session_with_choice",
-        skip_all,
-        fields(session_id, choice)
-    )]
-    pub async fn fork_session_with_choice(
-        &mut self,
-        session_id: &str,
-        fork_point: u64,
-        choice: &str,
-    ) -> Result<String, Error> {
-        self.accepted(client_frame::Msg::ForkSession(ForkSession {
-            session_id: session_id.to_owned(),
-            fork_point,
-            choice: choice.to_owned(),
-        }))
-        .await
-    }
-
-    #[tracing::instrument(name = "client.mark_branch", skip_all, fields(session_id))]
-    pub async fn mark_branch(
-        &mut self,
-        session_id: &str,
-        disposition: branch_marked::Disposition,
-    ) -> Result<(), Error> {
-        self.accepted(client_frame::Msg::MarkBranch(MarkBranch {
-            session_id: session_id.to_owned(),
-            disposition: disposition as i32,
-        }))
-        .await
-        .map(|_| ())
     }
 
     #[tracing::instrument(name = "client.compact_session", skip_all, fields(session_id))]
@@ -612,9 +467,8 @@ mod tests {
     use std::time::Duration;
 
     use arc_proto::v1::{
-        Delta, Error as WireError, MemoryChange, MemoryChanges, MemoryReviewItems, MessageAccepted,
-        Notification, ReasoningDelta, SessionAppended, SessionList, Source, StreamEnd,
-        ToolCallEnded, ToolCallStarted, ToolOutcome, memory_change, memory_record, notification,
+        Delta, Error as WireError, MessageAccepted, Notification, ReasoningDelta, SessionAppended,
+        SessionList, StreamEnd, ToolCallEnded, ToolCallStarted, ToolOutcome, notification,
     };
     use prost_types::Timestamp;
     use tokio::net::TcpListener;
@@ -760,91 +614,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_items_round_trips() {
-        let item = MemoryReviewItem {
-            record: Some(arc_proto::v1::MemoryRecord {
-                id: "m-01".to_owned(),
-                ..Default::default()
-            }),
-            changed_at_micros: 1_700_000_000_000_000,
-            supersedes: Vec::new(),
-        };
-        let items = server_frame::Msg::MemoryReviewItems(MemoryReviewItems {
-            items: vec![item.clone()],
-        });
-        let (url, handle) = server(vec![vec![echo(items)]]).await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        let listed = client.review_items(123).await.expect("review_items");
-
-        assert_eq!(listed, [item]);
-        let frames = received(handle).await;
-        match &frames[0].msg {
-            Some(client_frame::Msg::MemoryReviewList(list)) => {
-                assert_eq!(list.since_micros, 123);
-            }
-            other => panic!("expected MemoryReviewList, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn active_memory_records_round_trip_separately_from_review() {
-        let record = arc_proto::v1::MemoryRecord {
-            id: "m-accepted".to_owned(),
-            ..Default::default()
-        };
-        let response = server_frame::Msg::MemoryRecords(arc_proto::v1::MemoryRecords {
-            records: vec![record.clone()],
-        });
-        let (url, handle) = server(vec![vec![echo(response)]]).await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        assert_eq!(
-            client.active_memory_records().await.expect("list"),
-            [record]
-        );
-        let frames = received(handle).await;
-        assert!(matches!(
-            frames[0].msg,
-            Some(client_frame::Msg::ListMemoryRecords(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn jobs_round_trips() {
-        let job = arc_proto::v1::JobInfo {
-            session_id: "s-job".to_owned(),
-            role: arc_proto::v1::SessionRole::Executor as i32,
-            project: "arc".to_owned(),
-            state: arc_proto::v1::job_info::State::Running as i32,
-            spent_tokens: 12,
-            budget_tokens: 100,
-            elapsed_seconds: 4,
-            budget_seconds: 60,
-            title: String::new(),
-            tool_steps: 3,
-            idle_seconds: 1,
-            parent_session: "s-parent".to_owned(),
-            queued_steers: 2,
-            last_call: "bash cargo test".to_owned(),
-        };
-        let list = server_frame::Msg::JobList(arc_proto::v1::JobList {
-            jobs: vec![job.clone()],
-        });
-        let (url, handle) = server(vec![vec![echo(list)]]).await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        let jobs = client.jobs().await.expect("jobs");
-
-        assert_eq!(jobs, [job]);
-        let frames = received(handle).await;
-        assert!(matches!(
-            frames[0].msg,
-            Some(client_frame::Msg::ListJobs(_))
-        ));
-    }
-
-    #[tokio::test]
     async fn create_session_round_trips_the_new_sessions_id() {
         let (url, handle) = server(vec![vec![echo(accepted("s-code"))]]).await;
 
@@ -880,93 +649,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fork_session_round_trips_the_new_sessions_id() {
-        let (url, handle) = server(vec![vec![echo(accepted("s-fork"))]]).await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        let session_id = client
-            .fork_session("s-parent", 7)
-            .await
-            .expect("fork_session");
-
-        assert_eq!(session_id, "s-fork");
-        let frames = received(handle).await;
-        match &frames[0].msg {
-            Some(client_frame::Msg::ForkSession(fork)) => {
-                assert_eq!(fork.session_id, "s-parent");
-                assert_eq!(fork.fork_point, 7);
-            }
-            other => panic!("expected ForkSession, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn fork_session_surfaces_the_daemons_refusal() {
-        let (url, handle) =
-            server(vec![vec![echo(error("unknown_session", "no such parent"))]]).await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        let err = client
-            .fork_session("ghost", 1)
-            .await
-            .expect_err("an unknown parent is refused");
-
-        assert!(matches!(err, Error::Server { code, .. } if code == "unknown_session"));
-        received(handle).await;
-    }
-
-    #[tokio::test]
-    async fn mark_branch_acks_and_a_refusal_is_a_server_error() {
-        let (url, handle) = server(vec![
-            vec![echo(accepted(""))],
-            vec![echo(error(
-                "not_a_branch",
-                "session s-root is a root conversation",
-            ))],
-        ])
-        .await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        client
-            .mark_branch("s-fork", branch_marked::Disposition::Real)
-            .await
-            .expect("mark");
-        match client
-            .mark_branch("s-root", branch_marked::Disposition::Abandoned)
-            .await
-        {
-            Err(Error::Server { code, .. }) => assert_eq!(code, "not_a_branch"),
-            other => panic!("expected Error::Server, got {other:?}"),
-        }
-
-        let sent: Vec<_> = received(handle)
-            .await
-            .into_iter()
-            .map(|frame| frame.msg.expect("a message"))
-            .collect();
-        assert!(
-            matches!(
-                &sent[0],
-                client_frame::Msg::MarkBranch(m)
-                    if m.session_id == "s-fork"
-                        && m.disposition == branch_marked::Disposition::Real as i32
-            ),
-            "got: {:?}",
-            sent[0]
-        );
-        assert!(
-            matches!(
-                &sent[1],
-                client_frame::Msg::MarkBranch(m)
-                    if m.session_id == "s-root"
-                        && m.disposition == branch_marked::Disposition::Abandoned as i32
-            ),
-            "got: {:?}",
-            sent[1]
-        );
-    }
-
-    #[tokio::test]
     async fn cancel_turn_acks_and_a_refusal_is_a_server_error() {
         let (url, handle) = server(vec![
             vec![echo(accepted("s-live"))],
@@ -996,100 +678,6 @@ mod tests {
         );
         assert!(
             matches!(&sent[1], client_frame::Msg::CancelTurn(c) if c.session_id == "s-idle"),
-            "got: {:?}",
-            sent[1]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_review_verdict_acks_and_a_refusal_is_a_server_error() {
-        let ack = || accepted("");
-        let (url, handle) = server(vec![
-            vec![echo(ack())],
-            vec![echo(ack())],
-            vec![echo(error("unknown_record", "no memory record m-9"))],
-        ])
-        .await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        client.review_accept("m-1").await.expect("accept");
-        client.review_delete("m-2").await.expect("delete");
-        match client.review_accept("m-9").await {
-            Err(Error::Server { code, .. }) => assert_eq!(code, "unknown_record"),
-            other => panic!("expected Error::Server, got {other:?}"),
-        }
-
-        let sent: Vec<_> = received(handle)
-            .await
-            .into_iter()
-            .map(|frame| frame.msg.expect("a message"))
-            .collect();
-        assert!(
-            matches!(&sent[0], client_frame::Msg::MemoryReviewAccept(a) if a.record_id == "m-1"),
-            "got: {:?}",
-            sent[0]
-        );
-        assert!(
-            matches!(&sent[1], client_frame::Msg::MemoryReviewDelete(d) if d.record_id == "m-2"),
-            "got: {:?}",
-            sent[1]
-        );
-    }
-
-    #[tokio::test]
-    async fn memory_changes_and_restore_use_the_new_requests_and_surface_refusals() {
-        let change = MemoryChange {
-            seq: 7,
-            at: None,
-            source: Source::Model as i32,
-            action: memory_change::Action::Saved as i32,
-            record_id: "mr-a".to_owned(),
-            superseded_id: String::new(),
-            namespace: "global".to_owned(),
-            kind: memory_record::Kind::Preference as i32,
-            title: "Terse replies".to_owned(),
-            summary: "User prefers short answers".to_owned(),
-        };
-        let (url, handle) = server(vec![
-            vec![echo(server_frame::Msg::MemoryChanges(MemoryChanges {
-                changes: vec![change.clone()],
-                revision: 7,
-            }))],
-            vec![echo(accepted(""))],
-            vec![echo(error(
-                "memory_conflict",
-                "memory record m-a is still active; only a deletion can be undone",
-            ))],
-        ])
-        .await;
-
-        let mut client = Client::connect(&url).await.expect("connect");
-        let changes = client.memory_changes().await.expect("changes");
-        assert_eq!(changes.revision, 7);
-        assert_eq!(changes.changes, vec![change]);
-
-        client.review_restore("mr-a", 3).await.expect("restore");
-        match client.review_restore("mr-a", 3).await {
-            Err(Error::Server { code, .. }) => assert_eq!(code, "memory_conflict"),
-            other => panic!("expected Error::Server, got {other:?}"),
-        }
-
-        let sent: Vec<_> = received(handle)
-            .await
-            .into_iter()
-            .map(|frame| frame.msg.expect("a message"))
-            .collect();
-        assert!(
-            matches!(&sent[0], client_frame::Msg::ListMemoryChanges(_)),
-            "got: {:?}",
-            sent[0]
-        );
-        assert!(
-            matches!(
-                &sent[1],
-                client_frame::Msg::MemoryReviewRestore(r)
-                    if r.record_id == "mr-a" && r.deleted_seq == 3
-            ),
             "got: {:?}",
             sent[1]
         );
