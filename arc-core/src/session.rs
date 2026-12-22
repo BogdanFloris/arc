@@ -297,12 +297,6 @@ impl Engine {
     }
 
     #[must_use]
-    pub fn with_compaction_runners(self, runners: Vec<(String, Runner)>) -> Self {
-        self.runtime.update(|view| view.compaction = runners);
-        self
-    }
-
-    #[must_use]
     pub fn with_role_identities(
         self,
         role_identities: BTreeMap<SessionRole, (String, String)>,
@@ -702,12 +696,7 @@ impl Engine {
     }
 
     fn supported_efforts(view: &View, provider: &str, model: &str) -> Vec<Thinking> {
-        let mut runners = view
-            .menus
-            .values()
-            .flatten()
-            .map(|(_, runner)| runner)
-            .chain(view.compaction.iter().map(|(_, runner)| runner));
+        let mut runners = view.menus.values().flatten().map(|(_, runner)| runner);
         runners
             .find(|runner| runner.provider.name() == provider)
             .map_or_else(Vec::new, |runner| runner.provider.supported_efforts(model))
@@ -986,8 +975,20 @@ impl Engine {
             session_id,
         };
 
-        let mut attempted_compaction = None;
+        let mut recovered = false;
+        let mut check_budget = true;
         loop {
+            if check_budget {
+                let changed = tokio::select! {
+                    _ = cancel_rx.changed() => return Err(Error::Cancelled),
+                    result = self.compact_locked(runner,session_id,"",None,true) => result?,
+                };
+                if changed {
+                    transcript = self.open_turn(runner, session_id)?.0;
+                    self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)?;
+                }
+            }
+            check_budget = true;
             // the last step offers no tools, so the model has to answer
             let last_step = steps >= max_tool_steps(runner.role);
             let request = self.completion_request(
@@ -1014,10 +1015,53 @@ impl Engine {
                     }),
                 )?;
             }
-            let over_budget = runner
-                .compact_at
-                .is_some_and(|limit| step_usage.is_some_and(|usage| usage.input_tokens >= limit));
-
+            let recoverable = match &ending {
+                Ending::Failed(error) => error.context_overflow(),
+                Ending::Done(Stop::Truncated) => true,
+                _ => false,
+            };
+            if recoverable && !recovered {
+                let omitted = if text.is_empty() {
+                    None
+                } else {
+                    Some(self.append_reply(
+                        session_id,
+                        turn_id,
+                        &text,
+                        true,
+                        total_usage,
+                        elapsed_ms_since(turn_start),
+                    )?)
+                };
+                let compacted = tokio::select! {
+                    _ = cancel_rx.changed() => return Err(Error::Cancelled),
+                    result = self.compact_locked(runner,session_id,"",omitted,false) => result?,
+                };
+                if compacted {
+                    recovered = true;
+                    check_budget = false;
+                    transcript = self.open_turn(runner, session_id)?.0;
+                    self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)?;
+                    continue;
+                }
+                if let Some(seq) = omitted {
+                    if let Ending::Failed(error) = ending {
+                        return Err(error.into());
+                    }
+                    if self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)? {
+                        transcript = self.open_turn(runner, session_id)?.0;
+                        continue;
+                    }
+                    return Ok(Reply {
+                        session_id: session_id.to_owned(),
+                        seq,
+                        usage: total_usage,
+                        partial: true,
+                        step_capped: last_step,
+                        grounding_json: String::new(),
+                    });
+                }
+            }
             let completed_seq = match ending {
                 Ending::Done(Stop::ToolCalls) if !last_step && !calls.is_empty() => {
                     steps += 1;
@@ -1131,21 +1175,20 @@ impl Engine {
                     break Err(error.into());
                 }
             };
-            if over_budget && completed_seq.is_none_or(|(_, stop)| !stop.is_incomplete()) {
-                let cutoff = self.compaction_cutoff(session_id)?;
-                if cutoff > attempted_compaction {
-                    attempted_compaction = cutoff;
-                    if self.compact_in(view, runner, session_id, turn_id).await?
-                        && completed_seq.is_none()
-                    {
-                        let rows = self
-                            .with_store(|store| store.projection().lineage_messages(session_id))?;
-                        transcript = rebuild_transcript(&rows);
-                    }
-                }
-            }
             if let Some((seq, stop)) = completed_seq {
                 let partial = stop.is_incomplete();
+                if !partial {
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {},
+                        result = self.compact_locked(runner,session_id,"",None,true) => {
+                            if let Err(error) = result {tracing::warn!(%error,"post-turn compaction failed");}
+                        }
+                    }
+                    if self.drain_inbox(session_id, turn_id, &mut inbox_rx, &mut transcript)? {
+                        transcript = self.open_turn(runner, session_id)?.0;
+                        continue;
+                    }
+                }
                 span.record("outcome", if partial { stop.outcome() } else { "done" });
                 span.record("assistant_seq", seq);
                 break Ok(Reply {
@@ -1167,7 +1210,18 @@ impl Engine {
         total_usage: &mut Option<Usage>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(Ending, String, String, Vec<ToolCall>, Option<Usage>), Error> {
-        let mut stream = runner.provider.complete(request).await?;
+        let mut stream = match runner.provider.complete(request).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Ok((
+                    Ending::Failed(error),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    None,
+                ));
+            }
+        };
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls = Vec::new();
@@ -1599,185 +1653,112 @@ impl Engine {
         )
     }
 
-    /// Compacts an eligible prefix; failures leave its history untouched.
-    #[tracing::instrument(
-        name = "session.compact",
-        skip_all,
-        fields(
-            role = provider::role_label(runner.role),
-            session_id,
-            turn_id = %turn_id,
-            through_seq = tracing::field::Empty,
-            model = tracing::field::Empty,
-            input_tokens = tracing::field::Empty,
-            output_tokens = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-        )
-    )]
     pub async fn compact(
         &self,
         runner: &Runner,
         session_id: &str,
-        turn_id: &str,
+        instructions: &str,
     ) -> Result<bool, Error> {
-        self.compact_in(&self.runtime(), runner, session_id, turn_id)
+        let guard = self.turn_guard(session_id);
+        let _lock = guard.try_lock().map_err(|_| Error::ThinkingWhileBusy {
+            session_id: session_id.into(),
+        })?;
+        self.enforce_pin(runner, session_id)?;
+        self.compact_locked(runner, session_id, instructions, None, false)
             .await
     }
 
-    pub async fn compact_in(
+    #[tracing::instrument(name = "session.compact", skip_all, fields(session_id, model = runner.model, automatic, through_seq = tracing::field::Empty))]
+    async fn compact_locked(
         &self,
-        view: &View,
-        _runner: &Runner,
+        runner: &Runner,
         session_id: &str,
-        _turn_id: &str,
+        instructions: &str,
+        omitted_seq: Option<u64>,
+        automatic: bool,
     ) -> Result<bool, Error> {
-        let span = tracing::Span::current();
-
-        let Some(through_seq) = self.compaction_cutoff(session_id)? else {
-            tracing::info!(session_id, "nothing to compact");
-            span.record("outcome", "nothing_to_compact");
+        if automatic && runner.compact_at.is_none() {
+            return Ok(false);
+        }
+        let plan = self.with_store(|store| -> Result<_, projection::Error> {
+            let projection = store.projection();
+            let mut rows = projection.lineage_messages_with_seq(session_id)?;
+            if let Some(seq) = omitted_seq {
+                rows.retain(|(n, _)| *n != seq);
+            }
+            if automatic && !compaction::over_budget(
+                &rows,
+                projection.measurement(session_id)?,
+                runner.system.as_deref(),
+                runner.compact_at.unwrap_or(u32::MAX),
+            ) {
+                return Ok(None);
+            }
+            Ok(compaction::cutoff(&rows).map(|seq| {
+                let next = rows.iter().find(|(n, _)| *n > seq);
+                let split = !matches!(next, Some((_, MessageRow::Message {role,..})) if *role == Role::User as i32);
+                (seq, split)
+            }))
+        })?;
+        let Some((through_seq, split)) = plan else {
             return Ok(false);
         };
-        span.record("through_seq", through_seq);
-
-        let prefix =
-            self.with_store(|store| store.projection().compaction_rows(session_id, through_seq))?;
-        if prefix.is_empty() {
-            tracing::info!(session_id, "nothing to compact");
-            span.record("outcome", "nothing_to_compact");
-            return Ok(false);
-        }
-        let original_rows =
-            self.with_store(|store| store.projection().original_lineage_rows(session_id))?;
-        let users_words = recent_user_words(&original_rows, through_seq);
-        let preserved_bytes = render_compaction_summary("", &users_words).len();
-
-        let choice = self
-            .current_choice_in(view, SessionRole::Archivist)?
-            .ok_or_else(|| Error::NoRunner {
-                role: "archivist".to_owned(),
-            })?;
-        let compact_runner = view
-            .compaction
-            .iter()
-            .find(|(name, _)| *name == choice.name)
-            .map(|(_, runner)| runner)
-            .ok_or_else(|| Error::NoRunner {
-                role: "archivist compaction".to_owned(),
-            })?;
-        span.record("model", &compact_runner.model);
-        let request = compaction::request(compact_runner, session_id, &prefix);
-
-        let (mut model_text, usage) = self
-            .compaction_completion(compact_runner, request)
-            .await
-            .map_err(|reason| {
-                span.record("outcome", "provider_error");
-                tracing::warn!(session_id, %reason, "compaction call failed");
-                Error::CompactionFailed { reason }
-            })?;
-        span.record("input_tokens", usage.input_tokens);
-        span.record("output_tokens", usage.output_tokens);
-        tracing::info!(draft_bytes = model_text.len(), "compaction draft received");
-
-        let mut summary = render_compaction_summary(&model_text, &users_words);
-        if let Err(reason) = compaction::validate(&model_text, &summary) {
-            if model_text.trim().is_empty() {
-                span.record("outcome", "empty_draft");
-                return Err(Error::CompactionFailed { reason });
+        tracing::Span::current().record("through_seq", through_seq);
+        let (prefix, files) = self.with_store(|store| {
+            Ok::<_, projection::Error>((
+                store
+                    .projection()
+                    .compaction_rows(session_id, through_seq)?,
+                store.projection().file_summary(session_id, through_seq)?,
+            ))
+        })?;
+        let at = if split {
+            compaction::split_at(&prefix)
+        } else {
+            prefix.len()
+        };
+        let (history, turn) = prefix.split_at(at);
+        let mut model = runner.clone();
+        model.thinking = self.session_thinking(session_id, runner.thinking)?;
+        let summarize = |rows, partial| {
+            let req = compaction::request(&model, session_id, rows, partial, instructions);
+            self.compaction_completion(&model, req)
+        };
+        let mut summary = match history {
+            [] => String::new(),
+            [
+                compaction::SourceRow {
+                    row: MessageRow::Checkpoint { content },
+                    ..
+                },
+            ] => content.clone(),
+            _ => {
+                summarize(history, false)
+                    .await
+                    .map_err(|reason| Error::CompactionFailed { reason })?
+                    .0
             }
-            let mut draft_end = model_text.len().min(MAX_COMPACTION_SUMMARY_BYTES);
-            while !model_text.is_char_boundary(draft_end) {
-                draft_end -= 1;
-            }
-            let repair = CompletionRequest {
-                model: compact_runner.model.clone(),
-                role: compact_runner.role,
-                thinking: compact_runner.thinking,
-                thinking_updates: Vec::new(),
-                system: Some(compaction::REPAIR_PROMPT.to_owned()),
-                messages: vec![Message::Text {
-                    role: Role::User,
-                    content: format!(
-                        "Validation error: {reason}\n\
-                         Maximum summary bytes before ARC appends user messages: {}\n\n\
-                         Draft:\n{}",
-                        MAX_COMPACTION_SUMMARY_BYTES - preserved_bytes,
-                        &model_text[..draft_end]
-                    ),
-                    reasoning: None,
-                }],
-                tools: Vec::new(),
-                cache_key: Some(session_id.to_owned()),
-            };
-            (model_text, _) = self
-                .compaction_completion(compact_runner, repair)
+        };
+        if !turn.is_empty() {
+            let (early, _) = summarize(turn, true)
                 .await
-                .map_err(|reason| {
-                    span.record("outcome", "repair_error");
-                    tracing::warn!(session_id, %reason, "compaction repair failed");
-                    Error::CompactionFailed { reason }
-                })?;
-            tracing::info!(
-                repair_bytes = model_text.len(),
-                "compaction repair received"
-            );
-            summary = render_compaction_summary(&model_text, &users_words);
-            compaction::validate(&model_text, &summary).map_err(|reason| {
-                span.record("outcome", "invalid_repair");
-                tracing::warn!(session_id, %reason, "compaction repair failed validation");
-                Error::CompactionFailed { reason }
-            })?;
+                .map_err(|reason| Error::CompactionFailed { reason })?;
+            summary.push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
+            summary.push_str(&early);
         }
-
+        summary.push_str(&files);
         self.record(
             Source::Model,
             session_event::Event::SessionCompacted(SessionCompacted {
                 session_id: session_id.to_owned(),
                 through_seq,
                 summary,
-                prompt_version: COMPACTION_PROMPT_VERSION.to_owned(),
-                model: compact_runner.model.clone(),
+                omitted_seq,
+                prompt_version: compaction::PROMPT_VERSION.into(),
+                model: model.model,
             }),
         )?;
-        span.record("outcome", "compacted");
         Ok(true)
-    }
-
-    fn compaction_cutoff(&self, session_id: &str) -> Result<Option<u64>, Error> {
-        let (own_user_seqs, rows) = self.with_store(|store| {
-            Ok::<_, Error>((
-                store.projection().own_user_message_seqs(session_id)?,
-                store.projection().lineage_messages_with_seq(session_id)?,
-            ))
-        })?;
-        let exchange_cutoff = if own_user_seqs.len() >= 3 {
-            own_user_seqs.get(own_user_seqs.len() - 2)
-        } else {
-            own_user_seqs.last()
-        }
-        .and_then(|seq| seq.checked_sub(1));
-        let mut open = std::collections::HashSet::new();
-        let mut batches = Vec::new();
-        for (seq, row) in &rows {
-            match row {
-                MessageRow::ToolCall { call_id, .. } => {
-                    open.insert(call_id);
-                }
-                MessageRow::ToolResult { call_id, .. }
-                    if open.remove(call_id) && open.is_empty() =>
-                {
-                    batches.push(*seq);
-                }
-                _ => {}
-            }
-        }
-        let batch_cutoff = batches.len().checked_sub(3).map(|i| batches[i]);
-        let cutoff = exchange_cutoff.max(batch_cutoff);
-        Ok(cutoff.filter(|cutoff| {
-            rows.iter()
-                .any(|(seq, row)| *seq <= *cutoff && !matches!(row, MessageRow::Checkpoint { .. }))
-        }))
     }
 
     /// A single non-streamed completion for the compaction pass: no tools
@@ -1835,6 +1816,9 @@ impl Engine {
         }
         if !finished {
             return Err("stream cut before the model finished".to_owned());
+        }
+        if text.trim().is_empty() {
+            return Err("empty summary".into());
         }
         Ok((text, usage))
     }
@@ -1960,67 +1944,12 @@ impl Engine {
     }
 }
 
-pub const COMPACTION_PROMPT_VERSION: &str = compaction::PROMPT_VERSION;
-
-const USERS_WORDS_HEADING: &str = "Recent user's words";
-
-const MAX_COMPACTION_SUMMARY_BYTES: usize = compaction::MAX_SUMMARY_BYTES;
-const MAX_COPIED_USER_BYTES: usize = 8 * 1024;
-
 fn tool_sources() -> Vec<ToolSource> {
     vec![
         ToolSource::Workspace,
         ToolSource::Patch,
         ToolSource::Builtin,
     ]
-}
-
-fn recent_user_words(rows: &[(u64, MessageRow)], through_seq: u64) -> Vec<&str> {
-    let mut words = Vec::new();
-    let mut bytes = 0;
-    for (_, row) in rows.iter().filter(|(seq, _)| *seq <= through_seq).rev() {
-        let MessageRow::Message {
-            role,
-            content,
-            source,
-            partial,
-            ..
-        } = row
-        else {
-            continue;
-        };
-        if *role != Role::User as i32 || *source != Source::User as i32 || *partial {
-            continue;
-        }
-        let next = content.len() + 2;
-        if bytes + next > MAX_COPIED_USER_BYTES {
-            break;
-        }
-        words.push(content.as_str());
-        bytes += next;
-        if words.len() == 2 {
-            break;
-        }
-    }
-    words.reverse();
-    words
-}
-
-fn render_compaction_summary(model_text: &str, users_words: &[&str]) -> String {
-    let mut summary = model_text.trim().to_owned();
-    summary.push_str("\n\n");
-    summary.push_str(USERS_WORDS_HEADING);
-    summary.push('\n');
-    if users_words.is_empty() {
-        summary.push_str("(none)\n");
-    } else {
-        for message in users_words {
-            summary.push('\n');
-            summary.push_str(message);
-            summary.push('\n');
-        }
-    }
-    summary
 }
 
 // DeepSeek at long context sometimes thinks in the content channel and
@@ -2270,7 +2199,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{Engine, EngineEvent, Error, Runner, max_tool_steps};
-    use crate::compaction;
     use crate::log::Log;
     use crate::projection::Projection;
     use crate::provider::{
@@ -2280,8 +2208,8 @@ mod tests {
     use crate::testkit::{
         Canned, Gated, ScriptedProvider, Step, appended, call, call_carrying, channel, done_reply,
         drain, engine, engine_with_tools, engine_with_tools_at, issued, reopened_engine,
-        replay_events, replay_log, resulted, runner, runner_with_role, seed_events, seed_log,
-        tool_stop, tools, turn, usage,
+        replay_events, replay_log, resulted, runner, seed_events, seed_log, tool_stop, tools, turn,
+        usage,
     };
     use crate::tool::{Registry, ToolSource};
 
@@ -4087,538 +4015,106 @@ mod tests {
             "the two turns land whole, in order, with nothing interleaved"
         );
     }
-
-    fn compacted_event(
-        events: &[session_event::Event],
-    ) -> Option<&arc_proto::v1::SessionCompacted> {
-        events.iter().find_map(|event| match event {
-            session_event::Event::SessionCompacted(compacted) => Some(compacted),
-            _ => None,
-        })
-    }
-
-    async fn hi_then_more(engine: &Engine, run: &Runner) -> String {
-        let (tx, _rx) = channel();
-        let reply = engine.send_message(run, None, "hi", tx).await.unwrap();
-        let (tx, _rx) = channel();
-        engine
-            .send_message(run, Some(&reply.session_id), "more", tx)
-            .await
-            .unwrap();
-        reply.session_id
-    }
-
-    fn checkpoint(goal: &str) -> String {
-        compaction::HEADINGS
-            .iter()
-            .enumerate()
-            .map(|(index, heading)| {
-                format!("{heading}\n{}\n", if index == 0 { goal } else { "none" })
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[test]
-    fn copied_user_tail_skips_partial_and_non_user_source_messages() {
-        let message = |seq, role, source, partial, content: &str| {
-            (
-                seq,
-                crate::projection::MessageRow::Message {
-                    role: role as i32,
-                    source: source as i32,
-                    partial,
-                    content: content.to_owned(),
-                    turn_id: "turn".to_owned(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    elapsed_ms: 0,
-                    grounding_json: String::new(),
-                    attachments: Vec::new(),
-                },
-            )
-        };
-        let rows = [
-            message(1, Role::User, Source::User, false, "first original"),
-            message(2, Role::User, Source::Model, false, "model brief"),
-            message(3, Role::User, Source::System, false, "job handback"),
-            message(4, Role::User, Source::User, true, "partial user text"),
-            message(5, Role::Assistant, Source::User, false, "not a request"),
-            message(6, Role::User, Source::User, false, "second original"),
-            message(7, Role::User, Source::User, false, "after the cutoff"),
-        ];
-        assert_eq!(
-            super::recent_user_words(&rows, 6),
-            vec!["first original", "second original"]
-        );
-    }
-
     #[tokio::test]
-    async fn one_user_request_compacts_twice_without_losing_instructions_or_tool_pairs() {
-        const LIMIT: u32 = 42;
-        let mut script = Vec::new();
-        for step in 0..5 {
-            script.push(vec![
-                Ok(call(&format!("c{step}-a"), 0, "lookup", "{}")),
-                Ok(call(&format!("c{step}-b"), 1, "lookup", "{}")),
-                Ok(CompletionDelta::Done {
-                    usage: Usage {
-                        input_tokens: if step == 2 || step == 4 { LIMIT } else { 1 },
-                        output_tokens: 5,
-                    },
-                    stop: Stop::ToolCalls,
-                }),
-            ]);
-            if step == 2 || step == 4 {
-                script.push(done_reply(&checkpoint("Continue the work.")));
-            }
-        }
-        script.push(done_reply("finished"));
-        let provider = ScriptedProvider::scripted(script);
-        let dir = TempDir::new().expect("temp dir");
-        let (engine, _) =
-            engine_with_tools(&provider, &dir, tools(&[("lookup", "found it", true)]));
-        let run = Runner {
-            compact_at: Some(LIMIT),
-            context_window: None,
-            ..runner_with_role(&provider, SessionRole::Chat)
-        };
+    async fn compact_overflow_splits_the_turn_without_reexecuting_a_batch() {
+        let dir = TempDir::new().unwrap();
+        let provider = ScriptedProvider::scripted(vec![
+            vec![
+                Ok(call("a", 0, "read", r#"{"path":"/tmp/source"}"#)),
+                Ok(tool_stop()),
+            ],
+            vec![
+                Ok(call("b", 0, "read", "{}")),
+                Ok(call("c", 1, "read", "{}")),
+                Ok(tool_stop()),
+            ],
+            vec![Err(ProviderError::Refused(
+                "context_length_exceeded".into(),
+            ))],
+            done_reply("early progress"),
+            done_reply("finished"),
+        ]);
+        let mut registry = Registry::new(32_768);
+        registry.register(Box::new(Canned {
+            name: "read",
+            content: "x".repeat(32_000).leak(),
+            ok: true,
+            source: ToolSource::Builtin,
+        }));
+        let (engine, run) = engine_with_tools(&provider, &dir, registry);
         let (tx, _rx) = channel();
-        let reply = engine
-            .send_message(&run, None, "Keep the public API unchanged.", tx)
-            .await
-            .expect("long turn");
-        let events = conversation_log(dir.path());
-        let compactions: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                session_event::Event::SessionCompacted(event) => Some(event),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(compactions.len(), 2);
-        assert!(compactions[0].through_seq < compactions[1].through_seq);
-        for compacted in &compactions {
-            assert_eq!(
-                compacted
-                    .summary
-                    .matches("Keep the public API unchanged.")
-                    .count(),
-                1
-            );
-        }
+        engine.send_message(&run, None, "start", tx).await.unwrap();
         let requests = provider.requests();
-        let checkpoints: Vec<_> = requests
-            .iter()
-            .filter(|request| request.system.as_deref() == Some(compaction::PROMPT))
-            .map(|request| {
-                let (_, content) = turn(&request.messages[0]);
-                serde_json::from_str::<serde_json::Value>(content.split_once('\n').unwrap().1)
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(checkpoints.len(), 2);
-        assert!(checkpoints[0]["previous_checkpoint"].is_null());
-        assert_eq!(
-            checkpoints[1]["previous_checkpoint"]["content"],
-            compactions[0].summary
-        );
+        assert_eq!(requests.len(), 5);
+        assert!(requests[3].tools.is_empty());
+        let summary = turn(&requests[4].messages[0]).1;
+        assert!(summary.contains("early progress") && summary.contains("/tmp/source"));
         assert!(
-            checkpoints[1]["source_messages"]
-                .as_array()
-                .unwrap()
+            matches!(requests[4].messages.as_slice(), [Message::Text { .. }, Message::ToolCalls { calls, .. }, Message::ToolResult { call_id: b, .. }, Message::ToolResult { call_id: c, .. }] if calls.len() == 2 && b == "b" && c == "c")
+        );
+        assert_eq!(
+            conversation_log(dir.path())
                 .iter()
-                .all(|message| message["content"] != "Keep the public API unchanged."),
-            "the older requirement arrives in the previous checkpoint, not as a new request"
+                .filter(|e| matches!(e, session_event::Event::ToolCallIssued(_)))
+                .count(),
+            3
         );
-        for request in &requests {
-            let mut open = std::collections::HashSet::new();
-            for message in &request.messages {
-                match message {
-                    Message::ToolCalls { calls, .. } => {
-                        open.extend(calls.iter().map(|call| call.id.as_str()));
-                    }
-                    Message::ToolResult { call_id, .. } => {
-                        assert!(open.remove(call_id.as_str()), "result without call");
-                    }
-                    Message::Text { .. } | Message::UserWithAttachments { .. } => {}
-                }
-            }
-            assert!(open.is_empty(), "call without result");
-        }
-        let mut rebuilt = Projection::in_memory().expect("projection");
-        for event in replay_events(dir.path()) {
-            rebuilt.apply(&event).expect("replay");
-        }
-        let actual = rebuilt
-            .lineage_messages(&reply.session_id)
-            .expect("lineage");
-        let expected = engine
-            .with_store(|store| store.projection().lineage_messages(&reply.session_id))
-            .expect("live lineage");
-        assert_eq!(actual, expected);
-        assert_eq!(requests.len(), 8);
     }
-
     #[tokio::test]
-    async fn an_unstructured_checkpoint_gets_one_draft_only_repair() {
-        let provider = ScriptedProvider::scripted(vec![
-            done_reply("one"),
-            done_reply("two"),
-            done_reply("three"),
-            done_reply("A status report without a continuation checkpoint."),
-            done_reply(&checkpoint("Continue the original task.")),
-        ]);
+    async fn compact_and_retry_keeps_partial_history_but_never_replays_the_failed_attempt() {
         let dir = TempDir::new().unwrap();
-        let (engine, run) = engine(&provider, &dir);
-        let (tx, _rx) = channel();
-        let id = engine
-            .send_message_from_with_attachments(
-                &run,
-                None,
-                "source-only-secret-marker-for-this-test",
-                Source::User,
-                vec![ImageAttachment {
-                    name: "synthetic.png".to_owned(),
-                    media_type: "image/png".to_owned(),
-                    data: b"\x89PNG\r\n\x1a\nsynthetic bytes".to_vec(),
-                }],
-                tx,
-            )
-            .await
-            .unwrap()
-            .session_id;
-        for content in ["more", "third"] {
-            let (tx, _rx) = channel();
-            engine
-                .send_message(&run, Some(&id), content, tx)
-                .await
-                .unwrap();
-        }
-        assert!(engine.compact(&run, &id, "manual").await.unwrap());
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 5);
-        assert!(matches!(
-            &requests[3].messages[0],
-            Message::UserWithAttachments { attachments, .. } if attachments.len() == 1
-        ));
-        assert!(
-            turn(&requests[3].messages[0])
-                .1
-                .contains("source-only-secret-marker-for-this-test")
-        );
-        let repair = &requests[4];
-        assert_eq!(repair.system.as_deref(), Some(compaction::REPAIR_PROMPT));
-        assert_eq!(repair.messages.len(), 1);
-        assert!(matches!(repair.messages[0], Message::Text { .. }));
-        let (_, content) = turn(&repair.messages[0]);
-        assert!(content.contains("missing, empty or out-of-order section:"));
-        assert!(content.contains("A status report without a continuation checkpoint."));
-        assert!(!content.contains("source-only-secret-marker-for-this-test"));
-        assert!(content.contains("Maximum summary bytes"));
-        let events = conversation_log(dir.path());
-        let compacted = compacted_event(&events).unwrap();
-        assert_eq!(compacted.prompt_version, compaction::PROMPT_VERSION);
-        assert!(compacted.summary.contains("Continue the original task."));
-    }
-
-    #[tokio::test]
-    async fn a_structurally_invalid_repair_does_not_replace_history() {
-        for draft in ["status without headings", ""] {
-            let mut script = vec![done_reply("one"), done_reply("two"), done_reply("three")];
-            script.push(done_reply(draft));
-            if !draft.is_empty() {
-                script.push(done_reply("Still not a checkpoint."));
-            }
-            let provider = ScriptedProvider::scripted(script);
-            let dir = TempDir::new().unwrap();
-            let (engine, run) = engine(&provider, &dir);
-            let id = hi_then_more(&engine, &run).await;
-            let (tx, _rx) = channel();
-            engine
-                .send_message(&run, Some(&id), "third", tx)
-                .await
-                .unwrap();
-            let before = engine
-                .with_store(|store| store.projection().lineage_messages(&id))
-                .unwrap();
-            assert!(matches!(
-                engine.compact(&run, &id, "manual").await.unwrap_err(),
-                Error::CompactionFailed { .. }
-            ));
-            assert_eq!(
-                provider.requests().len(),
-                if draft.is_empty() { 4 } else { 5 }
-            );
-            assert!(compacted_event(&conversation_log(dir.path())).is_none());
-            assert_eq!(
-                engine
-                    .with_store(|store| store.projection().lineage_messages(&id))
-                    .unwrap(),
-                before
-            );
-            let (reopened, _) = reopened_engine(&provider, &dir, Registry::new(512));
-            assert_eq!(
-                reopened
-                    .with_store(|store| store.projection().lineage_messages(&id))
-                    .unwrap(),
-                before
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failed_compaction_repairs_once_then_surfaces_an_error() {
-        const LIMIT: u32 = 42;
-        let provider = ScriptedProvider::scripted(vec![
-            done_reply("reply1"),
-            done_reply("reply2"),
+        let recent = "x".repeat(80_000);
+        seed_log(
+            &dir,
             vec![
-                Ok(call("c1", 0, "lookup", "{}")),
+                seeded_session(),
+                seeded_message(Role::User, "old request"),
+                seeded_message(Role::Assistant, "old answer"),
+                seeded_message(Role::User, &recent),
+            ],
+        );
+        let provider = ScriptedProvider::scripted(vec![
+            vec![
+                Ok(CompletionDelta::Text("interrupted".into())),
                 Ok(CompletionDelta::Done {
-                    usage: Usage {
-                        input_tokens: LIMIT,
-                        output_tokens: 5,
-                    },
-                    stop: Stop::ToolCalls,
+                    usage: usage(),
+                    stop: Stop::Truncated,
                 }),
             ],
-            done_reply(&format!(
-                "x{}",
-                "🦀".repeat(super::MAX_COMPACTION_SUMMARY_BYTES / 4 + 1)
-            )),
-            done_reply(&"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1)),
+            done_reply("summary"),
+            done_reply("retry"),
+            done_reply("updated summary"),
+            done_reply("done"),
         ]);
-        let dir = TempDir::new().expect("temp dir");
-        let (engine, _) =
-            engine_with_tools(&provider, &dir, tools(&[("lookup", "found it", true)]));
-        let run = Runner {
-            compact_at: Some(LIMIT),
-            context_window: None,
-            ..runner_with_role(&provider, SessionRole::Chat)
-        };
-
-        let session_id = hi_then_more(&engine, &run).await;
-        let (tx, mut rx) = channel();
-        let error = engine
-            .send_message(&run, Some(&session_id), "third question", tx)
-            .await
-            .expect_err("the turn stops rather than retrying an expensive prefix");
-        drain(&mut rx);
-
-        assert!(matches!(error, Error::CompactionFailed { .. }));
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 5);
-        assert_eq!(
-            requests[4].system.as_deref(),
-            Some(compaction::REPAIR_PROMPT)
-        );
-        assert_eq!(requests[4].messages.len(), 1);
-        let (_, repair_input) = turn(&requests[4].messages[0]);
-        assert!(
-            repair_input.len() < super::MAX_COMPACTION_SUMMARY_BYTES + 256,
-            "the repair request never repeats the history or an unbounded draft"
-        );
-        assert!(repair_input.ends_with('🦀'));
-        assert!(
-            compacted_event(&conversation_log(dir.path())).is_none(),
-            "an invalid summary writes nothing to the log"
-        );
-    }
-
-    #[tokio::test]
-    async fn incomplete_compaction_and_repair_leave_context_unchanged() {
-        for stop in [
-            Some(Stop::Truncated),
-            Some(Stop::Filtered),
-            Some(Stop::Incomplete),
-            Some(Stop::ToolCalls),
-            None,
-        ] {
-            for measured in [false, true] {
-                for repair in [false, true] {
-                    let mut script =
-                        vec![done_reply("one"), done_reply("two"), done_reply("three")];
-                    if repair {
-                        script.push(done_reply(
-                            &"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1),
-                        ));
-                    }
-                    let mut draft = vec![Ok(CompletionDelta::Text(
-                        "a short unfinished checkpoint".to_owned(),
-                    ))];
-                    if let Some(stop) = stop {
-                        draft.push(Ok(if measured {
-                            CompletionDelta::Done {
-                                usage: usage(),
-                                stop,
-                            }
-                        } else {
-                            CompletionDelta::UnmeasuredDone { stop }
-                        }));
-                    }
-                    script.push(draft);
-                    let provider = ScriptedProvider::scripted(script);
-                    let dir = TempDir::new().unwrap();
-                    let (engine, run) = engine(&provider, &dir);
-                    let id = hi_then_more(&engine, &run).await;
-                    let (tx, _rx) = channel();
-                    engine
-                        .send_message(&run, Some(&id), "third", tx)
-                        .await
-                        .unwrap();
-                    let before = engine
-                        .with_store(|store| store.projection().lineage_messages(&id))
-                        .unwrap();
-                    let error = engine.compact(&run, &id, "manual").await.unwrap_err();
-                    let Error::CompactionFailed { reason } = error else {
-                        panic!("{error:?}");
-                    };
-                    assert!(
-                        reason.contains(match stop {
-                            Some(Stop::ToolCalls) => "tool calls",
-                            Some(stop) => stop.outcome(),
-                            None => "stream cut",
-                        }),
-                        "{reason}"
-                    );
-                    assert!(compacted_event(&conversation_log(dir.path())).is_none());
-                    assert_eq!(
-                        engine
-                            .with_store(|store| store.projection().lineage_messages(&id))
-                            .unwrap(),
-                        before,
-                        "{stop:?}, measured={measured}, repair={repair}"
-                    );
-                    assert_eq!(provider.requests().len(), 4 + usize::from(repair));
-                    let mut projection = Projection::in_memory().unwrap();
-                    for event in replay_events(dir.path()) {
-                        projection.apply(&event).unwrap();
-                    }
-                    assert_eq!(projection.lineage_messages(&id).unwrap(), before);
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn unmeasured_completed_compaction_can_install_a_checkpoint() {
-        let provider = ScriptedProvider::scripted(vec![
-            done_reply("one"),
-            done_reply("two"),
-            done_reply("three"),
-            vec![
-                Ok(CompletionDelta::Text(checkpoint("completed checkpoint"))),
-                Ok(CompletionDelta::UnmeasuredDone {
-                    stop: Stop::EndTurn,
-                }),
-            ],
-        ]);
-        let dir = TempDir::new().unwrap();
-        let (engine, run) = engine(&provider, &dir);
-        let id = hi_then_more(&engine, &run).await;
+        let (engine, mut run) = reopened_engine(&provider, &dir, Registry::default());
+        run.thinking = Thinking::High;
         let (tx, _rx) = channel();
         engine
-            .send_message(&run, Some(&id), "third", tx)
+            .send_message(&run, Some("s-01"), "continue", tx)
             .await
             .unwrap();
-        assert!(engine.compact(&run, &id, "manual").await.unwrap());
-        assert!(
-            compacted_event(&conversation_log(dir.path()))
-                .unwrap()
-                .summary
-                .starts_with("## Goal and current request\ncompleted checkpoint")
-        );
-    }
-
-    #[tokio::test]
-    async fn archivist_repairs_compaction_without_changing_the_session_model() {
-        const LIMIT: u32 = 42;
-        let provider = ScriptedProvider::scripted(vec![
-            done_reply("reply1"),
-            done_reply("reply2"),
-            vec![
-                Ok(call("c1", 0, "lookup", "{}")),
-                Ok(CompletionDelta::Done {
-                    usage: Usage {
-                        input_tokens: LIMIT,
-                        output_tokens: 5,
-                    },
-                    stop: Stop::ToolCalls,
-                }),
-            ],
-            done_reply("final answer"),
-        ]);
-        let archivist = ScriptedProvider::scripted(vec![
-            done_reply(&"x".repeat(super::MAX_COMPACTION_SUMMARY_BYTES + 1)),
-            done_reply(&checkpoint("Keep working on the open tasks.")),
-        ]);
-        let unused = ScriptedProvider::scripted(vec![]);
-        let dir = TempDir::new().expect("temp dir");
-        let (engine, _) =
-            engine_with_tools(&provider, &dir, tools(&[("lookup", "found it", true)]));
-        let engine = engine
-            .with_role_choices(BTreeMap::from([(
-                SessionRole::Archivist,
-                vec![
-                    super::ModelChoice {
-                        name: "unused".to_owned(),
-                        provider: unused.name().to_owned(),
-                        model: "unused-model".to_owned(),
-                        thinking: Thinking::Default,
-                        editing: crate::tool::Editing::Replacement,
-                    },
-                    super::ModelChoice {
-                        name: "cheap".to_owned(),
-                        provider: archivist.name().to_owned(),
-                        model: "archivist-model".to_owned(),
-                        thinking: Thinking::Low,
-                        editing: crate::tool::Editing::Replacement,
-                    },
-                ],
-            )]))
-            .with_compaction_runners(vec![
-                (
-                    "unused".to_owned(),
-                    runner_with_role(&unused, SessionRole::Archivist),
-                ),
-                (
-                    "cheap".to_owned(),
-                    Runner {
-                        model: "archivist-model".to_owned(),
-                        thinking: Thinking::Low,
-                        ..runner_with_role(&archivist, SessionRole::Archivist)
-                    },
-                ),
-            ]);
-        engine
-            .select_model(SessionRole::Archivist, "cheap")
-            .expect("selected archivist is used at compaction time");
-        let run = Runner {
-            compact_at: Some(LIMIT),
-            ..runner_with_role(&provider, SessionRole::Chat)
-        };
-        let session_id = hi_then_more(&engine, &run).await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].thinking, Thinking::High);
+        assert!(requests[1].tools.is_empty());
+        assert!(turn(&requests[1].messages[0]).1.contains("old request"));
+        assert_eq!(requests[2].messages.len(), 3);
+        assert!(turn(&requests[2].messages[0]).1.contains("summary"));
+        assert!(turn(&requests[2].messages[1]).1.ends_with(&recent));
+        assert!(conversation_log(dir.path()).iter().any(|e| matches!(e,session_event::Event::MessageAppended(m) if m.partial && m.content=="interrupted")));
+        drop(engine);
+        let (engine, mut run) = reopened_engine(&provider, &dir, Registry::default());
+        run.compact_at = Some(19_999);
         let (tx, _rx) = channel();
         engine
-            .send_message(&run, Some(&session_id), "third", tx)
+            .send_message(&run, Some("s-01"), &recent, tx)
             .await
-            .expect("repair succeeded");
-
-        assert_eq!(provider.requests().len(), 4, "only turns use executor");
-        assert!(unused.requests().is_empty());
-        assert_eq!(archivist.requests().len(), 2);
-        let repair = &archivist.requests()[1];
-        assert_eq!(repair.role, SessionRole::Archivist);
-        assert_eq!(repair.model, "archivist-model");
-        assert_eq!(repair.messages.len(), 1, "repair does not resend history");
-        let compacted = compacted_event(&conversation_log(dir.path()))
-            .expect("repaired compaction is durable")
-            .clone();
-        assert_eq!(compacted.model, "archivist-model");
-        assert!(compacted.summary.contains("hi"));
-        let (provider_name, model) = engine.session_identity(&session_id).unwrap().unwrap();
-        assert_eq!(provider_name, provider.name());
-        assert_eq!(model, "test-model");
+            .unwrap();
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 5);
+        let update = turn(&requests[3].messages[0]).1;
+        assert!(update.contains("summary") && update.contains("retry"));
+        assert!(!update.contains("old request") && !update.contains("interrupted"));
+        assert!(turn(&requests[4].messages[0]).1.contains("updated summary"));
     }
 }

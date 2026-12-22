@@ -248,6 +248,28 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn context_overflow(&self) -> bool {
+        let reason = match self {
+            Self::Http {
+                status: 400 | 413,
+                body,
+            }
+            | Self::Refused(body) => body,
+            _ => return false,
+        }
+        .to_ascii_lowercase();
+        [
+            "context_length_exceeded",
+            "context_window_exceeded",
+            "exceeds the context window",
+            "exceeds the model's context window",
+            "maximum context length",
+            "input is too long",
+        ]
+        .iter()
+        .any(|needle| reason.contains(needle))
+    }
+
     pub fn http(status: u16, body: &str) -> Self {
         let end = if body.len() <= MAX_BODY_SNIPPET {
             body.len()

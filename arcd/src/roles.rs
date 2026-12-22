@@ -10,14 +10,6 @@ use arc_proto::v1::SessionRole;
 
 use crate::config::Config;
 
-const COMPACT_FRACTION: f64 = 0.9;
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn compact_at_for(context_window: u32, fraction: f64) -> u32 {
-    (f64::from(context_window) * fraction).round() as u32
-}
-
-/// Codex's discovered models, keyed by slug, for the assistant and compaction.
 pub async fn menus(
     _config: &Config,
     secrets: &Secrets,
@@ -56,7 +48,11 @@ fn build(
                 model: model.slug.clone(),
                 thinking: model.thinking,
                 system,
-                compact_at: Some(compact_at_for(model.context_window, COMPACT_FRACTION)),
+                compact_at: Some(
+                    model
+                        .context_window
+                        .saturating_sub(arc_core::compaction::RESERVE),
+                ),
                 context_window: Some(model.context_window),
                 editing,
             };
@@ -66,19 +62,12 @@ fn build(
         .iter()
         .map(|model| runner(SessionRole::Chat, model, identity.map(str::to_owned)))
         .collect();
-    let archivist = catalog
-        .iter()
-        .map(|model| runner(SessionRole::Archivist, model, None))
-        .collect();
-    Ok(BTreeMap::from([
-        (SessionRole::Chat, chat),
-        (SessionRole::Archivist, archivist),
-    ]))
+    Ok(BTreeMap::from([(SessionRole::Chat, chat)]))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build, compact_at_for, load};
+    use super::{build, load};
     use arc_core::provider::Thinking;
     use arc_core::provider::codex::{self, CatalogModel, Codex};
     use arc_core::secrets::Secrets;
@@ -136,15 +125,10 @@ mod tests {
         assert_eq!(first.thinking, Thinking::High);
         assert_eq!(first.system.as_deref(), Some("You are ARC.\n"));
         assert_eq!(first.context_window, Some(272_000));
-        assert_eq!(first.compact_at, Some(244_800));
+        assert_eq!(first.compact_at, Some(255_616));
         assert_eq!(first.editing, arc_core::tool::Editing::Patch);
 
-        let archivist = &menus[&SessionRole::Archivist];
-        assert_eq!(archivist[0].0, "gpt-6.1-sol");
-        assert_eq!(archivist[0].1.role, SessionRole::Archivist);
-        assert_eq!(archivist[0].1.system, None);
-        assert!(Arc::ptr_eq(&first.provider, &archivist[0].1.provider));
-        assert_eq!(compact_at_for(100_000, 0.9), 90_000);
+        assert_eq!(menus.len(), 1);
     }
 
     #[test]

@@ -318,9 +318,13 @@ async fn request(
             });
             return ControlFlow::Continue(());
         }
-        Some(client_frame::Msg::CompactSession(compact)) => {
-            Ok(compact_session(engine, supervisor, &compact.session_id).await)
-        }
+        Some(client_frame::Msg::CompactSession(compact)) => Ok(compact_session(
+            engine,
+            supervisor,
+            &compact.session_id,
+            &compact.instructions,
+        )
+        .await),
         Some(client_frame::Msg::ListJobs(_) | client_frame::Msg::CancelJob(_)) => Ok(error_frame(
             "unsupported",
             "background jobs are no longer supported",
@@ -552,6 +556,7 @@ async fn compact_session(
     engine: &Engine,
     supervisor: &Supervisor,
     session_id: &str,
+    instructions: &str,
 ) -> server_frame::Msg {
     if engine.turn_is_live(session_id) {
         return error_frame(
@@ -559,17 +564,18 @@ async fn compact_session(
             format!("session {session_id} has a live turn"),
         );
     }
-    let turn_id = uuid::Uuid::new_v4().to_string();
-    let view = engine.runtime();
     let compacted = match supervisor.turn_runner(session_id) {
-        Ok(served_by) => {
-            engine
-                .compact_in(&view, &served_by, session_id, &turn_id)
-                .await
-        }
+        Ok(served_by) => engine.compact(&served_by, session_id, instructions).await,
         Err(error) => Err(error),
     };
-    compacted.map_or_else(session_error, |_| accepted(session_id.to_owned()))
+    match compacted {
+        Ok(true) => accepted(session_id.to_owned()),
+        Ok(false) => error_frame(
+            "nothing_to_compact",
+            "No older messages outside the recent context.",
+        ),
+        Err(error) => session_error(error),
+    }
 }
 
 fn create_session(
@@ -1991,6 +1997,7 @@ mod tests {
             &mut compact_ws,
             2,
             client_frame::Msg::CompactSession(CompactSession {
+                instructions: String::new(),
                 session_id: session_id.clone(),
             }),
         )
@@ -2011,7 +2018,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_session_on_an_idle_session_is_accepted() {
+    async fn compact_session_reports_when_everything_is_recent() {
         let mut harness = Harness::start(Script::Echo).await;
         let mut ws = harness.connect().await;
 
@@ -2022,17 +2029,14 @@ mod tests {
             &mut ws,
             2,
             client_frame::Msg::CompactSession(CompactSession {
+                instructions: String::new(),
                 session_id: session_id.clone(),
             }),
         )
         .await;
         let answer = next_frame(&mut ws).await;
         assert_eq!(answer.request_id, 2);
-        match answer.msg {
-            Some(server_frame::Msg::MessageAccepted(m)) => assert_eq!(m.session_id, session_id),
-            other => panic!("expected MessageAccepted, got {other:?}"),
-        }
-
+        assert_eq!(failed(answer.msg.unwrap()).code, "nothing_to_compact");
         harness.stop().await;
     }
 

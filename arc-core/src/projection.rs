@@ -29,7 +29,8 @@ use crate::log;
 // 18: role_selections records RoleModelSelected, one row per role
 // 26: deleted_memory retains feedback after removal
 // 27: memory_changes records recent content changes without bodies
-pub(crate) const SCHEMA_VERSION: u32 = 27;
+// 28: measurement position and compaction recovery omissions
+pub(crate) const SCHEMA_VERSION: u32 = 28;
 
 const LAST_SEQ_KEY: &str = "last_seq";
 
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS context_status (
     input_tokens INTEGER NOT NULL,
     context_window INTEGER,
     compact_at INTEGER,
-    observed_at INTEGER NOT NULL
+    observed_at INTEGER NOT NULL,
+    seq INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -189,7 +191,8 @@ CREATE TABLE IF NOT EXISTS compactions (
     session_id  TEXT    NOT NULL,
     seq         INTEGER NOT NULL,
     through_seq INTEGER NOT NULL,
-    summary     TEXT    NOT NULL
+    summary     TEXT    NOT NULL,
+    omitted_seq INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS compactions_by_session ON compactions (session_id, seq);
@@ -522,13 +525,14 @@ impl Projection {
                 }
                 session_event::Event::ContextMeasured(measured) => {
                     tx.execute(
-                        "INSERT OR REPLACE INTO context_status VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT OR REPLACE INTO context_status VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         rusqlite::params![
                             measured.session_id,
                             measured.input_tokens,
                             measured.context_window,
                             measured.compact_at,
-                            event.ts.as_ref().map_or(0, |ts| ts.seconds)
+                            event.ts.as_ref().map_or(0, |ts| ts.seconds),
+                            seq_param(event.seq)?
                         ],
                     )?;
                 }
@@ -805,11 +809,71 @@ impl Projection {
         Ok(out)
     }
 
-    /// Seqs of this session's own user-authored messages (`Role::User`,
-    /// `Source::User`), oldest first — never rows inherited from a fork
-    /// parent.
-    pub(crate) fn own_user_message_seqs(&self, session_id: &str) -> Result<Vec<u64>, Error> {
-        own_user_message_seqs(&self.conn, session_id)
+    pub(crate) fn measurement(&self, id: &str) -> Result<Option<(u64, u32)>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq, input_tokens FROM context_status WHERE session_id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        u64::try_from(r.get::<_, i64>(0)?)
+                            .map_err(|_| bad_column(0, "negative seq"))?,
+                        r.get(1)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn file_summary(&self, id: &str, through: u64) -> Result<String, Error> {
+        use std::collections::BTreeSet;
+        use std::fmt::Write as _;
+        let mut read = BTreeSet::new();
+        let mut modified = BTreeSet::new();
+        let mut query = self
+            .conn
+            .prepare("SELECT path FROM tool_changed_paths WHERE result_seq = ?1")?;
+        for (seq, row) in self
+            .original_lineage_rows(id)?
+            .into_iter()
+            .take_while(|(seq, _)| *seq <= through)
+        {
+            match row {
+                MessageRow::ToolCall {
+                    name,
+                    arguments_json,
+                    ..
+                } if name == "read" => {
+                    if let Ok(args) = serde_json::from_str::<serde_json::Value>(&arguments_json) {
+                        if let Some(path) =
+                            args["path"].as_str().or_else(|| args["file_path"].as_str())
+                        {
+                            read.insert(path.to_owned());
+                        }
+                    }
+                }
+                MessageRow::ToolResult { .. } => {
+                    for path in query.query_map([seq_param(seq)?], |r| r.get::<_, String>(0))? {
+                        modified.insert(path?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        read.retain(|p| !modified.contains(p));
+        let mut text = String::new();
+        for (tag, paths) in [("read-files", read), ("modified-files", modified)] {
+            if !paths.is_empty() {
+                write!(
+                    text,
+                    "\n\n<{tag}>\n{}\n</{tag}>",
+                    paths.into_iter().collect::<Vec<_>>().join("\n")
+                )
+                .expect("write to string");
+            }
+        }
+        Ok(text)
     }
 
     /// Which session a seq's row belongs to, and its kind — a fork at an
@@ -1363,7 +1427,21 @@ fn apply_compaction(
     };
     let mut out = Vec::with_capacity(rows.len() + 1);
     out.push((through_seq, None, summary_row(summary)));
-    out.extend(rows.into_iter().filter(|(seq, _, _)| *seq > through_seq));
+    let mut query = conn.prepare("SELECT omitted_seq FROM compactions WHERE session_id = ?1 AND omitted_seq > ?2 AND (?3 IS NULL OR seq <= ?3)")?;
+    let omitted = query
+        .query_map(
+            rusqlite::params![
+                session_id,
+                seq_param(through_seq)?,
+                bound.map(seq_param).transpose()?
+            ],
+            |row| u64::try_from(row.get::<_, i64>(0)?).map_err(|_| bad_column(0, "negative seq")),
+        )?
+        .collect::<Result<HashSet<_>, _>>()?;
+    out.extend(
+        rows.into_iter()
+            .filter(|(seq, _, _)| *seq > through_seq && !omitted.contains(seq)),
+    );
     Ok(out)
 }
 
@@ -1393,27 +1471,6 @@ fn latest_compaction(
         ))
     })
     .transpose()
-}
-
-fn own_user_message_seqs(conn: &Connection, session_id: &str) -> Result<Vec<u64>, Error> {
-    let mut stmt = conn.prepare(
-        "SELECT seq FROM messages
-         WHERE session_id = ?1 AND kind = ?2 AND role = ?3 AND source = ?4
-         ORDER BY seq",
-    )?;
-    let rows = stmt.query_map(
-        rusqlite::params![
-            session_id,
-            KIND_MESSAGE,
-            Role::User as i32,
-            Source::User as i32
-        ],
-        |row| row.get::<_, i64>(0),
-    )?;
-    rows.map(|seq| -> Result<u64, Error> {
-        u64::try_from(seq?).map_err(|_| bad_column(0, "seq out of range").into())
-    })
-    .collect()
 }
 
 fn session_parent(conn: &Connection, session_id: &str) -> Result<Option<(String, u64)>, Error> {
@@ -1742,12 +1799,13 @@ fn insert_compaction(
     compacted: &SessionCompacted,
 ) -> Result<(), Error> {
     tx.execute(
-        "INSERT INTO compactions (session_id, seq, through_seq, summary) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO compactions (session_id, seq, through_seq, summary, omitted_seq) VALUES (?1, ?2, ?3, ?4, ?5)",
         rusqlite::params![
             &compacted.session_id,
             seq_param(event.seq)?,
             seq_param(compacted.through_seq)?,
             &compacted.summary,
+            compacted.omitted_seq.map(seq_param).transpose()?,
         ],
     )?;
     Ok(())
@@ -2377,6 +2435,7 @@ mod tests {
             source: Source::System as i32,
             payload: Some(event::Payload::Session(SessionEvent {
                 event: Some(session_event::Event::SessionCompacted(SessionCompacted {
+                    omitted_seq: None,
                     session_id: "s-01".to_owned(),
                     through_seq: 3,
                     summary: "summary".to_owned(),
@@ -2498,6 +2557,7 @@ mod tests {
                     source: Source::System as i32,
                     payload: Some(event::Payload::Session(SessionEvent {
                         event: Some(session_event::Event::SessionCompacted(SessionCompacted {
+                            omitted_seq: None,
                             session_id: "s-01".to_owned(),
                             through_seq: 3,
                             summary: "summary".to_owned(),
@@ -2898,6 +2958,7 @@ mod tests {
             source: Source::Model as i32,
             payload: Some(event::Payload::Session(SessionEvent {
                 event: Some(session_event::Event::SessionCompacted(SessionCompacted {
+                    omitted_seq: None,
                     session_id: session_id.to_owned(),
                     through_seq,
                     summary: summary.to_owned(),

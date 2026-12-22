@@ -13,11 +13,10 @@ pub struct View {
     pub registry: Arc<Registry>,
     pub choices: BTreeMap<SessionRole, Vec<ModelChoice>>,
     pub menus: BTreeMap<SessionRole, Vec<(String, Runner)>>,
-    pub compaction: Vec<(String, Runner)>,
 }
 
 impl View {
-    /// Menus become choices and compaction runners here only.
+    /// Derive the picker entries from the runners.
     #[must_use]
     pub fn with_menus(mut self, menus: BTreeMap<SessionRole, Vec<(String, Runner)>>) -> Self {
         self.set_menus(menus);
@@ -42,10 +41,6 @@ impl View {
                 )
             })
             .collect();
-        self.compaction = menus
-            .get(&SessionRole::Archivist)
-            .cloned()
-            .unwrap_or_default();
         self.menus = menus;
     }
 }
@@ -161,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn with_menus_derives_choices_and_compaction_from_one_map() {
+    fn with_menus_derives_choices_from_one_map() {
         let runner = |role| Runner {
             role,
             provider: {
@@ -194,8 +189,6 @@ mod tests {
             view.choices[&SessionRole::Chat][0].editing,
             crate::tool::Editing::Patch
         );
-        assert_eq!(view.compaction.len(), 1);
-        assert_eq!(view.compaction[0].0, "reader");
         assert_eq!(
             view.menus[&SessionRole::Archivist][0].0,
             "reader",

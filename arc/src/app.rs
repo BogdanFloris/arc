@@ -45,6 +45,7 @@ pub enum Command {
     },
     CompactSession {
         session_id: String,
+        instructions: String,
     },
     Yank(String),
 }
@@ -990,7 +991,10 @@ impl App {
                     "model" => return self.open_models(),
                     "help" => self.overlay = Overlay::Help { scroll: 0 },
                     "status" => self.overlay = Overlay::SessionStatus,
-                    "compact" => return self.compact_session(),
+                    "compact" => return self.compact_session(""),
+                    cmd if cmd.starts_with("compact ") => {
+                        return self.compact_session(cmd[8..].trim());
+                    }
                     "attach clear" => self.clear_attachments(),
                     cmd => match cmd.strip_prefix("attach ") {
                         Some(path) => self.attach(path.trim()),
@@ -1005,12 +1009,15 @@ impl App {
         None
     }
 
-    fn compact_session(&mut self) -> Option<Command> {
+    fn compact_session(&mut self, instructions: &str) -> Option<Command> {
         let Some(session_id) = self.session_id.clone() else {
             self.last_error = Some("compact: no open session".to_owned());
             return None;
         };
-        Some(Command::CompactSession { session_id })
+        Some(Command::CompactSession {
+            session_id,
+            instructions: instructions.into(),
+        })
     }
 
     fn attach(&mut self, path: &str) {
@@ -4952,12 +4959,13 @@ mod tests {
     fn colon_compact_emits_compact_session_for_the_open_session() {
         let mut app = App::new();
         app.session_id = Some("s-open".to_owned());
-        normal(&mut app, ":compact");
+        normal(&mut app, ":compact focus");
         let command = app.on_key(key(KeyCode::Enter));
 
         assert_eq!(
             command,
             Some(Command::CompactSession {
+                instructions: "focus".into(),
                 session_id: "s-open".to_owned()
             })
         );

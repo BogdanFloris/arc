@@ -259,8 +259,13 @@ impl Client {
     }
 
     #[tracing::instrument(name = "client.compact_session", skip_all, fields(session_id))]
-    pub async fn compact_session(&mut self, session_id: &str) -> Result<(), Error> {
+    pub async fn compact_session(
+        &mut self,
+        session_id: &str,
+        instructions: &str,
+    ) -> Result<(), Error> {
         self.accepted(client_frame::Msg::CompactSession(CompactSession {
+            instructions: instructions.into(),
             session_id: session_id.to_owned(),
         }))
         .await

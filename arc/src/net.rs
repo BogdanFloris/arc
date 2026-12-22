@@ -409,8 +409,11 @@ async fn handle(
             .create_session_in_directory(role, &project, &choice, &working_directory, &thinking)
             .await
             .map(|session_id| Some(NetEvent::SessionCreated { session_id })),
-        Command::CompactSession { session_id } => client
-            .compact_session(&session_id)
+        Command::CompactSession {
+            session_id,
+            instructions,
+        } => client
+            .compact_session(&session_id, &instructions)
             .await
             .map(|()| Some(NetEvent::Compacted { session_id })),
         Command::SetModel {
