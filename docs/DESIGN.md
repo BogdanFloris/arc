@@ -12,7 +12,10 @@ provider and storage. `arc-proto` defines the persisted and wire formats.
   Use the launch directory and `AGENTS.md`, not a project or grant registry.
   No TOML or reload path. Use XDG state, loopback and a fixed tool budget.
   Keep the startup catalog immutable and the provider boundary small enough
-  for scripted tests. Retain the identity file.
+  for scripted tests.
+- Compile ARC's operating prompt from `arc-core/src/prompt.md`. Append the
+  read-only memory index at startup and the session directory and its
+  `AGENTS.md` at turn time. Keep personal background out of the repository.
   Pin the provider and model. Only an explicit user selection while idle can
   change a conversation's model and effort. Record both in one event.
 - Send, stream, steer, cancel, reconnect and resume. Serialize work per session.
@@ -49,7 +52,7 @@ replay tools, retry a completed reply or retry on reconnect.
 ## Durable boundary
 
 - One writer. All durable assistant state changes by appending protobuf events
-  to the CRC-protected log. The identity file is human-owned. Never edit it.
+  to the CRC-protected log.
 - SQLite is a rebuildable projection. Replaying a log performs no external
   actions. Old events including jobs, branches and memory must still decode
   and replay. Preserve all schema field numbers and meanings. A historical

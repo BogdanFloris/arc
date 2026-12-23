@@ -807,7 +807,6 @@ mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(5);
     const NOTIFICATION_BUFFER: usize = 256;
-    const TEST_IDENTITY: &str = "You are ARC, the test edition.";
 
     #[derive(Debug)]
     enum Script {
@@ -972,11 +971,8 @@ mod tests {
                     .with_notifier(notifier.clone()),
             );
             let reads = Arc::new(Reader::open(&index).expect("open reads"));
-            let supervisor = Arc::new(
-                Supervisor::new(Arc::clone(&engine))
-                    .with_notifier(notifier.clone())
-                    .with_identity(Some(TEST_IDENTITY.to_owned())),
-            );
+            let supervisor =
+                Arc::new(Supervisor::new(Arc::clone(&engine)).with_notifier(notifier.clone()));
 
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let addr = listener.local_addr().expect("local addr");
@@ -1048,7 +1044,7 @@ mod tests {
             provider,
             model: "test-model".to_owned(),
             thinking: Thinking::Default,
-            system: Some("be terse".to_owned()),
+            system: Some(arc_core::SYSTEM_PROMPT.to_owned()),
             compact_at: None,
             context_window: None,
             editing: arc_core::tool::Editing::Replacement,
@@ -2048,7 +2044,7 @@ mod tests {
         let system = harness.provider.requests().pop().unwrap().system.unwrap();
         assert!(system.contains("Working directory: "), "{system}");
         assert!(system.contains("Use jj."), "{system}");
-        assert!(system.contains(TEST_IDENTITY), "{system}");
+        assert!(system.starts_with(arc_core::SYSTEM_PROMPT.trim_end()));
         assert!(!system.contains("Project:"), "{system}");
         assert!(harness.logged_events().iter().any(|event| matches!(
             event,

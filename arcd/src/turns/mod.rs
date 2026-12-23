@@ -41,7 +41,6 @@ pub enum SendOutcome {
 #[derive(Clone)]
 pub(crate) struct Shared {
     engine: Arc<Engine>,
-    identity: Option<String>,
     live: Arc<LiveMap>,
     notifier: Option<broadcast::Sender<Notification>>,
     handles: Arc<Handles>,
@@ -56,7 +55,6 @@ impl Supervisor {
         Self {
             shared: Shared {
                 engine,
-                identity: None,
                 live: Arc::new(Mutex::new(HashMap::new())),
                 notifier: None,
                 handles: Arc::new(Mutex::new(Vec::new())),
@@ -67,12 +65,6 @@ impl Supervisor {
     #[must_use]
     pub fn with_notifier(mut self, notifier: broadcast::Sender<Notification>) -> Self {
         self.shared.notifier = Some(notifier);
-        self
-    }
-
-    #[must_use]
-    pub fn with_identity(mut self, identity: Option<String>) -> Self {
-        self.shared.identity = identity;
         self
     }
 
@@ -279,7 +271,7 @@ pub(super) fn runner_for(shared: &Shared, session_id: &str) -> Result<Runner, Se
         if !directory.is_empty() {
             runner.system = Some(prompt::directory_context(
                 Path::new(&directory),
-                shared.identity.as_deref(),
+                runner.system.as_deref(),
             ));
         }
     }

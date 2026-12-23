@@ -11,7 +11,6 @@
 mod cli;
 mod daemon;
 mod dirs;
-mod identity;
 mod login;
 mod rebuild;
 mod roles;
@@ -55,7 +54,7 @@ async fn dispatch(command: Command) -> Result<()> {
     let dirs = DataDirs::from_env()?;
     if command == Command::Models {
         let secrets = arc_core::secrets::Secrets::new(dirs.secrets());
-        for (slug, runner) in roles::catalog(&secrets, None).await? {
+        for (slug, runner) in roles::catalog(&secrets, "").await? {
             println!(
                 "{slug} {} {:?}",
                 runner.context_window.unwrap_or_default(),

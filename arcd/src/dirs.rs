@@ -9,7 +9,6 @@ pub struct DataDirs {
     secrets: PathBuf,
     index: PathBuf,
     traces: PathBuf,
-    identity: PathBuf,
 }
 
 impl DataDirs {
@@ -34,7 +33,6 @@ impl DataDirs {
             secrets: root.join("secrets"),
             index: root.join("index.db"),
             traces: root.join("traces"),
-            identity: root.join("identity.md"),
             root,
         }
     }
@@ -74,10 +72,6 @@ impl DataDirs {
     pub fn secrets(&self) -> &Path {
         &self.secrets
     }
-
-    pub fn identity(&self) -> &Path {
-        &self.identity
-    }
 }
 
 #[cfg(test)]
@@ -95,6 +89,5 @@ mod tests {
         assert!(dirs.log().is_dir());
         assert!(dirs.traces().is_dir());
         assert!(!dirs.index().exists());
-        assert!(!dirs.identity().exists());
     }
 }

@@ -24,3 +24,4 @@ pub mod tool;
 pub mod trace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SYSTEM_PROMPT: &str = include_str!("prompt.md");

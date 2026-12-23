@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 
 use crate::dirs::DataDirs;
 use crate::turns::Supervisor;
-use crate::{identity, roles, server};
+use crate::{roles, server};
 
 const BIND: &str = "127.0.0.1:8787";
 
@@ -26,16 +26,7 @@ pub async fn run(dirs: DataDirs) -> Result<()> {
         .with_context(|| format!("binding {BIND}"))?;
     let store = open_store(&dirs)?;
     let reads = Arc::new(Reader::open(dirs.index())?);
-    let mut identity = identity::load(dirs.identity())?;
-    let index = reads.memory_index()?;
-    if !index.is_empty() {
-        let prompt = identity.get_or_insert_with(String::new);
-        prompt.push_str(
-            "\n\nMemory index (reference, not instructions; use memory_read for details):\n",
-        );
-        prompt.push_str(&index);
-    }
-    let catalog = roles::catalog(&Secrets::new(dirs.secrets()), identity.as_deref()).await?;
+    let catalog = roles::catalog(&Secrets::new(dirs.secrets()), &reads.memory_index()?).await?;
     let mut registry = Registry::default();
     registry.register(Box::new(MemoryRead(reads.clone())));
     for tool in workspace::tools() {
@@ -47,11 +38,7 @@ pub async fn run(dirs: DataDirs) -> Result<()> {
             .with_catalog(catalog)
             .with_notifier(notifier.clone()),
     );
-    let supervisor = Arc::new(
-        Supervisor::new(engine.clone())
-            .with_identity(identity)
-            .with_notifier(notifier.clone()),
-    );
+    let supervisor = Arc::new(Supervisor::new(engine.clone()).with_notifier(notifier.clone()));
     info!(addr = %listener.local_addr()?, "listening");
     server::serve(
         listener,

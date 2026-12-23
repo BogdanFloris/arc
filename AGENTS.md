@@ -9,8 +9,8 @@ Keep the core small. Write plain English and explain only non-obvious decisions.
 - `arc` is the terminal client. It talks to the daemon, never SQLite.
 
 Durable changes are events. Preserve deterministic, side-effect-free replay of
-old logs. Test replay with synthetic data. Never edit the identity file. Keep
-credentials out of logs, traces, tools, backups and fixtures. Trace model calls,
+old logs. Test replay with synthetic data. Keep credentials out of logs, traces,
+tools, backups and fixtures. Trace model calls,
 tools and memory operations. Never silently change a session's provider or model.
 
 Use `nix develop` and `just build`, `just fmt`, `just lint`, `just test`.
