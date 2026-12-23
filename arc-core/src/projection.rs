@@ -611,6 +611,37 @@ impl Projection {
         role_selection(&self.conn, role)
     }
 
+    pub(crate) fn title_exchange(
+        &self,
+        session_id: &str,
+        reply_seq: u64,
+    ) -> Result<Option<(String, String)>, Error> {
+        // A tool preamble is not a completed reply. Only count the last row of a turn.
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT substr(u.content,1,1000), substr(a.content,1,600)
+             FROM sessions s JOIN messages a ON a.session_id = s.id
+             JOIN messages u ON u.session_id = s.id AND u.turn_id = a.turn_id
+             WHERE s.id = ?1 AND coalesce(s.title, '') = ''
+               AND a.seq = ?2 AND a.role = ?3 AND a.partial = 0 AND u.role = ?4
+               AND NOT EXISTS (
+                 SELECT 1 FROM messages m WHERE m.session_id = s.id
+                 AND m.seq < a.seq AND m.turn_id != a.turn_id AND m.role = ?3 AND m.partial = 0
+                 AND NOT EXISTS (SELECT 1 FROM messages n WHERE n.session_id = s.id
+                                 AND n.turn_id = m.turn_id AND n.seq > m.seq))
+             ORDER BY u.seq LIMIT 1",
+                rusqlite::params![
+                    session_id,
+                    seq_param(reply_seq)?,
+                    Role::Assistant as i32,
+                    Role::User as i32
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     // Before working_directory, tools ran in the first recorded grant root.
     pub(crate) fn session_working_directory(
         &self,
@@ -903,27 +934,28 @@ pub struct Reader {
 impl Projection {
     #[tracing::instrument(name = "memory.index", skip_all)]
     pub(crate) fn memory_index(&self) -> Result<String, Error> {
-        let mut query = self.conn.prepare("SELECT id, namespace, title, summary FROM memory_records WHERE status = ?1 ORDER BY namespace, id")?;
-        let rows = query.query_map([memory_record::Status::Active as i32], |row| {
-            let [id, namespace, title, summary]: [String; 4] =
-                [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?];
-            if namespace == crate::tool::memory::TOPIC {
+        let mut query = self.conn.prepare(
+            "SELECT id, title, summary FROM memory_records
+             WHERE status = ?1 AND namespace = ?2 ORDER BY id",
+        )?;
+        let rows = query.query_map(
+            rusqlite::params![
+                memory_record::Status::Active as i32,
+                crate::tool::memory::TOPIC
+            ],
+            |row| {
+                let [id, title, summary]: [String; 3] = [row.get(0)?, row.get(1)?, row.get(2)?];
                 Ok(format!("- [{title}]({id}) — {summary}"))
-            } else {
-                Ok(format!("- {namespace}: {title} — {summary} ({id})"))
-            }
-        })?;
+            },
+        )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
     }
 
     #[tracing::instrument(name = "memory.read", skip_all)]
     pub(crate) fn memory_read(&self, id: &str) -> Result<Option<String>, Error> {
         Ok(self.conn.query_row(
-            "SELECT CASE WHEN namespace = ?3 THEN
-                'Revision: ' || last_event_seq || char(10) || 'Summary: ' || summary || char(10,10) || body
-             ELSE json_object('id', id, 'namespace', namespace, 'title', title, 'summary', summary,
-                'body', body, 'links', json(links), 'provenance', json(provenance)) END
-             FROM memory_records WHERE id = ?1 AND status = ?2",
+            "SELECT 'Revision: ' || last_event_seq || char(10) || 'Summary: ' || summary || char(10,10) || body
+             FROM memory_records WHERE id = ?1 AND status = ?2 AND namespace = ?3",
             rusqlite::params![id, memory_record::Status::Active as i32, crate::tool::memory::TOPIC], |row| row.get(0)
         ).optional()?)
     }
@@ -3690,16 +3722,25 @@ mod tests {
         projection
             .apply(&mem_superseded(2, "mr-1", record("mr-2", "New", "short")))
             .unwrap();
-        let index = projection.memory_index().unwrap();
-        assert_eq!(index, "- global: New — short (mr-2)");
+        let mut topic = record("music.md", "Music", "short");
+        topic.namespace = crate::tool::memory::TOPIC.to_owned();
+        projection.apply(&mem_created(3, topic)).unwrap();
+        assert_eq!(
+            projection.memory_index().unwrap(),
+            "- [Music](music.md) — short"
+        );
         assert!(projection.memory_read("mr-1").unwrap().is_none());
-        let body = projection.memory_read("mr-2").unwrap().unwrap();
-        assert!(body.contains("New, at length"));
-        assert!(body.contains("mr-linked"));
-        assert!(body.contains("s-01"));
-        projection.apply(&mem_deleted(3, "mr-2")).unwrap();
-        assert!(projection.memory_index().unwrap().is_empty());
         assert!(projection.memory_read("mr-2").unwrap().is_none());
+        assert!(
+            projection
+                .memory_read("music.md")
+                .unwrap()
+                .unwrap()
+                .contains("Music, at length")
+        );
+        projection.apply(&mem_deleted(4, "music.md")).unwrap();
+        assert!(projection.memory_index().unwrap().is_empty());
+        assert!(projection.memory_read("music.md").unwrap().is_none());
     }
 
     fn record(id: &str, title: &str, summary: &str) -> MemoryRecord {

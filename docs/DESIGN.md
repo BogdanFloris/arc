@@ -27,8 +27,12 @@ provider and storage. `arc-proto` defines the persisted and wire formats.
   rewriting history. Keep Perfetto traces of model calls and tools.
 - Inside Herdr, the terminal client reports its pane, session title and turn
   status for discovery and completion notifications. No daemon dependency.
-- No second client, agent delegation, sidecar, automatic titles or background
-  model work. No application framework until there is an application to justify it.
+- After the first successful exchange in an untitled chat, generate a short
+  title with the session model, without tools or memory. Don't block the reply.
+  Persist it as `SessionTitled` and keep the preview if generation fails.
+  No backfill on startup or reconnect.
+- No second client, agent delegation, sidecar or other background model work.
+  No application framework until there is an application to justify it.
 
 ## Personal memory
 
@@ -59,10 +63,9 @@ events with the `arc:markdown` namespace. The last event sequence is the
 revision required to replace or retire a topic. Refresh the index at the start
 of each turn, keeping it stable across tool calls.
 
-Legacy records remain readable by id and read-only. For the transition,
-manually synthesise useful material from those records and the ChatGPT export
-once supplied. Review the proposed topics before saving them. Do not convert
-records one by one or rewrite the archive.
+Only active Markdown topics enter the index or memory tools. Retire legacy
+records with deletion events. Keep historical events replayable, without
+rewriting the archive or running migration code at startup.
 
 ## Compaction
 

@@ -63,7 +63,7 @@ impl Tool for MemoryTool {
         let (name, description, properties, required) = match self.op {
             Operation::Read => (
                 "memory_read",
-                "Read an active Markdown topic by path or a read-only legacy record by id.",
+                "Read an active Markdown topic by its path in the memory index.",
                 json!({"id":id}),
                 vec!["id"],
             ),
@@ -133,7 +133,7 @@ fn check_revision(store: &Store, id: &str, expected: Option<u64>) -> Result<(), 
     match current {
         None if expected.is_none() => Ok(()),
         Some((true, version)) if Some(version) == expected => Ok(()),
-        Some((false, _)) => Err("Legacy and inactive records are read-only.".into()),
+        Some((false, _)) => Err("That path is unavailable.".into()),
         _ => Err("Topic changed, already exists or was retired. Read again before editing.".into()),
     }
 }

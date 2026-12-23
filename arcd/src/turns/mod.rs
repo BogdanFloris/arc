@@ -44,6 +44,7 @@ pub(crate) struct Shared {
     live: Arc<LiveMap>,
     notifier: Option<broadcast::Sender<Notification>>,
     handles: Arc<Handles>,
+    auto_title: bool,
 }
 
 pub struct Supervisor {
@@ -58,6 +59,7 @@ impl Supervisor {
                 live: Arc::new(Mutex::new(HashMap::new())),
                 notifier: None,
                 handles: Arc::new(Mutex::new(Vec::new())),
+                auto_title: false,
             },
         }
     }
@@ -65,6 +67,12 @@ impl Supervisor {
     #[must_use]
     pub fn with_notifier(mut self, notifier: broadcast::Sender<Notification>) -> Self {
         self.shared.notifier = Some(notifier);
+        self
+    }
+
+    #[must_use]
+    pub fn with_titles(mut self) -> Self {
+        self.shared.auto_title = true;
         self
     }
 
@@ -426,6 +434,51 @@ mod tests {
             let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{index} "));
             text
         })
+    }
+
+    #[tokio::test]
+    async fn title_is_generated_once_without_holding_the_turn_open() {
+        let dir = TempDir::new().unwrap();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let provider = ScriptedProvider::scripted_steps(vec![
+            Step::Immediate(done_reply("first answer")),
+            Step::Gated {
+                before: vec![],
+                notify: gate.clone(),
+                after: done_reply("Fix stale sessions"),
+            },
+            Step::Immediate(done_reply("second answer")),
+        ]);
+        let engine = scripted_engine(&provider, &dir);
+        let supervisor = Supervisor::new(engine.clone()).with_titles();
+        let SendOutcome::Started { session_id, .. } =
+            supervisor.send(None, "why stale?", vec![], false).unwrap()
+        else {
+            panic!("expected a turn")
+        };
+        wait_until_stopped(&supervisor, &session_id).await;
+        assert!(engine.sessions().unwrap()[0].title.is_empty());
+        gate.notify_one();
+        supervisor.shutdown().await;
+        assert_eq!(engine.sessions().unwrap()[0].title, "Fix stale sessions");
+        let requests = provider.requests();
+        assert!(requests[1].tools.is_empty());
+        assert_eq!(requests[0].model, requests[1].model);
+        assert_eq!(requests[1].messages.len(), 1);
+        assert!(!requests[1].system.as_ref().unwrap().contains("be terse"));
+        supervisor
+            .send(Some(&session_id), "next", vec![], false)
+            .unwrap();
+        supervisor.shutdown().await;
+        assert_eq!(provider.requests().len(), 3);
+        assert_eq!(messages(dir.path(), &session_id).len(), 4);
+        assert_eq!(
+            replay_log(dir.path())
+                .iter()
+                .filter(|e| matches!(e, arc_proto::v1::session_event::Event::SessionTitled(_)))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

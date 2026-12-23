@@ -31,4 +31,4 @@ is authoritative. SQLite is a rebuildable index. ARC compiles its
 ARC keeps personal memory as Markdown topics in the event log. Paths such as
 `learning/music.md` name topics, not files on disk. Ask ARC to show, remember
 or forget something. Forgetting removes it from active memory, not archive
-history. Legacy records are read-only. See [the design](docs/DESIGN.md).
+history. See [the design](docs/DESIGN.md).

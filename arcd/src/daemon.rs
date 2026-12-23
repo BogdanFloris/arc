@@ -38,7 +38,11 @@ pub async fn run(dirs: DataDirs) -> Result<()> {
             .with_catalog(catalog)
             .with_notifier(notifier.clone()),
     );
-    let supervisor = Arc::new(Supervisor::new(engine.clone()).with_notifier(notifier.clone()));
+    let supervisor = Arc::new(
+        Supervisor::new(engine.clone())
+            .with_titles()
+            .with_notifier(notifier.clone()),
+    );
     info!(addr = %listener.local_addr()?, "listening");
     server::serve(
         listener,

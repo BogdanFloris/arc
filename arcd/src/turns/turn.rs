@@ -44,6 +44,17 @@ pub(super) async fn run_task(
             }
         };
 
+        if shared.auto_title && !reply.partial {
+            let engine = shared.engine.clone();
+            let model = runner.clone();
+            let completed = reply.clone();
+            let handle = tokio::spawn(async move {
+                if let Err(error) = engine.title_first_exchange(&model, &completed).await {
+                    warn!(%error, "could not save conversation title");
+                }
+            });
+            shared.handles.lock().expect("handles").push(handle);
+        }
         let next = next_inbound(&shared, &mut inbox_rx, &session_id);
         let done = next.is_none();
         if let Some(next_inbound) = next {
