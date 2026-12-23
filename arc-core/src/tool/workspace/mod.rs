@@ -8,65 +8,17 @@ use std::path::{Path, PathBuf};
 
 use crate::tool::Tool;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    ReadOnly,
-    ReadWrite,
+fn file_path(directory: Option<&Path>, path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || Path::new(path).is_absolute() {
+        return resolve_path(path);
+    }
+    let base = directory
+        .map_or_else(std::env::current_dir, |dir| Ok(dir.to_owned()))
+        .map_err(|error| format!("could not determine working directory ({error})."))?;
+    resolve_path(&base.join(path).to_string_lossy())
 }
 
-#[derive(Debug, Clone)]
-pub struct Grant {
-    pub root: PathBuf,
-    pub mode: Mode,
-}
-
-impl Grant {
-    pub fn new(root: impl Into<PathBuf>, mode: Mode) -> Self {
-        Self {
-            root: root.into(),
-            mode,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Read,
-    Write,
-}
-
-#[derive(Debug)]
-pub struct Grants {
-    roots: Vec<(PathBuf, Mode)>,
-}
-
-impl Grants {
-    pub fn new(grants: Vec<Grant>) -> io::Result<Self> {
-        let roots = grants
-            .into_iter()
-            .map(|grant| std::fs::canonicalize(&grant.root).map(|root| (root, grant.mode)))
-            .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { roots })
-    }
-
-    pub fn from_recorded(roots: Vec<(PathBuf, Mode)>) -> Grants {
-        Self { roots }
-    }
-
-    pub fn canonical_roots(&self) -> &[(PathBuf, Mode)] {
-        &self.roots
-    }
-
-    pub fn resolve(&self, path: &str, _access: Access) -> Result<PathBuf, String> {
-        resolve_path(path)
-    }
-
-    pub fn project_root(&self) -> Option<&Path> {
-        self.roots.first().map(|(root, _)| root.as_path())
-    }
-}
-
-pub(crate) fn resolve_path(path: &str) -> Result<PathBuf, String> {
+fn resolve_path(path: &str) -> Result<PathBuf, String> {
     let requested = Path::new(path);
     if !requested.is_absolute() {
         return Err(format!(

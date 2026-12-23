@@ -216,41 +216,17 @@ impl Client {
         .map(|_| ())
     }
 
-    #[tracing::instrument(name = "client.create_session", skip_all, fields(project))]
+    #[tracing::instrument(name = "client.create_session", skip_all, fields(choice))]
     pub async fn create_session(
         &mut self,
         role: SessionRole,
-        project: &str,
-    ) -> Result<String, Error> {
-        self.create_session_with_choice(role, project, "").await
-    }
-
-    #[tracing::instrument(
-        name = "client.create_session_with_choice",
-        skip_all,
-        fields(project, choice)
-    )]
-    pub async fn create_session_with_choice(
-        &mut self,
-        role: SessionRole,
-        project: &str,
-        choice: &str,
-    ) -> Result<String, Error> {
-        self.create_session_in_directory(role, project, choice, "", "")
-            .await
-    }
-
-    pub async fn create_session_in_directory(
-        &mut self,
-        role: SessionRole,
-        project: &str,
         choice: &str,
         working_directory: &str,
         thinking: &str,
     ) -> Result<String, Error> {
         self.accepted(client_frame::Msg::CreateSession(CreateSession {
             role: role as i32,
-            project: project.to_owned(),
+            project: String::new(),
             choice: choice.to_owned(),
             working_directory: working_directory.to_owned(),
             thinking: thinking.to_owned(),
@@ -624,7 +600,7 @@ mod tests {
 
         let mut client = Client::connect(&url).await.expect("connect");
         let session_id = client
-            .create_session(SessionRole::Executor, "arc")
+            .create_session(SessionRole::Chat, "", "/work", "")
             .await
             .expect("create_session");
 
@@ -632,8 +608,9 @@ mod tests {
         let frames = received(handle).await;
         match &frames[0].msg {
             Some(client_frame::Msg::CreateSession(create)) => {
-                assert_eq!(create.role, SessionRole::Executor as i32);
-                assert_eq!(create.project, "arc");
+                assert_eq!(create.role, SessionRole::Chat as i32);
+                assert_eq!(create.working_directory, "/work");
+                assert!(create.project.is_empty());
             }
             other => panic!("expected CreateSession, got {other:?}"),
         }
@@ -645,9 +622,9 @@ mod tests {
 
         let mut client = Client::connect(&url).await.expect("connect");
         let err = client
-            .create_session(SessionRole::Chat, "arc")
+            .create_session(SessionRole::Executor, "", "", "")
             .await
-            .expect_err("a non-executor role is refused");
+            .expect_err("a non-chat role is refused");
 
         assert!(matches!(err, Error::Server { code, .. } if code == "unsupported_role"));
         received(handle).await;

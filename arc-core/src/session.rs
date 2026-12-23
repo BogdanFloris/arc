@@ -20,7 +20,6 @@ use crate::provider::{
     self, CompletionDelta, CompletionRequest, Message, Provider, Stop, Thinking, ToolCall, Usage,
 };
 use crate::store::{self, Store, now_ts};
-use crate::tool::workspace::{Grants, Mode};
 use crate::tool::{DispatchOutcome, Registry, ToolSource, TurnContext};
 
 const MAX_EXECUTOR_TOOL_STEPS: usize = 256;
@@ -162,9 +161,9 @@ pub enum Error {
     #[error("`{choice}` is not one of the {role} role's model choices")]
     UnknownChoice { role: String, choice: String },
 
-    #[error("project {project}: could not resolve its granted roots: {source}")]
-    Grants {
-        project: String,
+    #[error("could not resolve working directory {directory}: {source}")]
+    WorkingDirectory {
+        directory: String,
         #[source]
         source: std::io::Error,
     },
@@ -382,27 +381,7 @@ impl Engine {
         directory: &str,
         thinking: &str,
     ) -> Result<String, Error> {
-        self.create_session_in(runner, "", runner.role, choice, directory, thinking)
-    }
-
-    pub fn create_direct_session(
-        &self,
-        runner: &Runner,
-        project: &str,
-        role: SessionRole,
-    ) -> Result<String, Error> {
-        self.create_session_in(runner, project, role, "", "", "")
-    }
-
-    fn create_session_in(
-        &self,
-        runner: &Runner,
-        project: &str,
-        role: SessionRole,
-        choice: &str,
-        directory: &str,
-        thinking: &str,
-    ) -> Result<String, Error> {
+        let role = runner.role;
         let (name, runner) = self
             .choice_for(role, choice)?
             .map_or(("", runner), |(name, pick)| (name.as_str(), pick));
@@ -411,8 +390,8 @@ impl Engine {
             String::new()
         } else {
             std::fs::canonicalize(directory)
-                .map_err(|source| Error::Grants {
-                    project: directory.to_owned(),
+                .map_err(|source| Error::WorkingDirectory {
+                    directory: directory.to_owned(),
                     source,
                 })?
                 .to_string_lossy()
@@ -425,7 +404,6 @@ impl Engine {
             role,
             name,
             effort,
-            project,
             directory,
             !choice.is_empty() && role == SessionRole::Chat,
         )?;
@@ -440,7 +418,6 @@ impl Engine {
         role: SessionRole,
         choice: &str,
         thinking: Thinking,
-        project: &str,
         working_directory: String,
         remember_choice: bool,
     ) -> Result<(), Error> {
@@ -451,7 +428,6 @@ impl Engine {
                 provider: runner.provider.name().to_owned(),
                 model: runner.model.clone(),
                 role: role as i32,
-                project: project.to_owned(),
                 working_directory,
                 remember_choice,
                 editing: runner.editing.as_str().to_owned(),
@@ -590,39 +566,6 @@ impl Engine {
         Ok(())
     }
 
-    fn grants(&self, session_id: &str, new_session: bool) -> Result<Option<Arc<Grants>>, Error> {
-        if new_session {
-            return Ok(None);
-        }
-        // a created session keeps its recorded directory
-        if let Some(directory) =
-            self.with_store(|store| store.projection().session_working_directory(session_id))?
-        {
-            if !directory.is_empty() {
-                return Ok(Some(Arc::new(Grants::from_recorded(vec![(
-                    PathBuf::from(directory),
-                    Mode::ReadWrite,
-                )]))));
-            }
-        }
-        let recorded = self.with_store(|store| store.projection().session_grants(session_id))?;
-        if recorded.is_empty() {
-            return Ok(None);
-        }
-        let roots = recorded
-            .into_iter()
-            .map(|(root, read_write)| {
-                let mode = if read_write {
-                    Mode::ReadWrite
-                } else {
-                    Mode::ReadOnly
-                };
-                (PathBuf::from(root), mode)
-            })
-            .collect();
-        Ok(Some(Arc::new(Grants::from_recorded(roots))))
-    }
-
     #[tracing::instrument(
         level = "info",
         name = "session.send_message",
@@ -734,8 +677,13 @@ impl Engine {
             self.enforce_pin(runner, &session_id)?;
         }
         let sources = tool_sources();
-        let command_prefix: Vec<String> = Vec::new();
-        let grants = self.grants(&session_id, new_session)?;
+        let ctx = TurnContext {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            working_directory: self
+                .session_working_directory(&session_id)?
+                .map(PathBuf::from),
+        };
 
         if new_session {
             let choice = self
@@ -754,7 +702,6 @@ impl Engine {
                 runner.role,
                 choice,
                 runner.thinking,
-                "",
                 String::new(),
                 false,
             )?;
@@ -774,32 +721,20 @@ impl Engine {
             )?;
         }
 
-        let reply = self
-            .drive_turn(
-                runner,
-                &session_id,
-                &turn_id,
-                &sources,
-                grants.as_ref(),
-                &command_prefix,
-                &events,
-            )
-            .await;
+        let reply = self.drive_turn(runner, &sources, &ctx, &events).await;
         drop(turn);
         reply
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn drive_turn(
         &self,
         runner: &Runner,
-        session_id: &str,
-        turn_id: &str,
         sources: &[ToolSource],
-        grants: Option<&Arc<Grants>>,
-        command_prefix: &[String],
+        ctx: &TurnContext,
         events: &mpsc::Sender<EngineEvent>,
     ) -> Result<Reply, Error> {
+        let session_id = ctx.session_id.as_str();
+        let turn_id = ctx.turn_id.as_str();
         let _ = events
             .send(EngineEvent::Accepted {
                 session_id: session_id.to_owned(),
@@ -921,14 +856,11 @@ impl Engine {
                     span.record("tool_steps", steps);
                     let cancelled = self
                         .tool_step(
-                            session_id,
-                            turn_id,
                             text,
                             reasoning,
                             calls,
                             sources,
-                            grants,
-                            command_prefix,
+                            ctx,
                             &mut transcript,
                             events,
                             &mut cancel_rx,
@@ -1115,18 +1047,17 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     async fn tool_step(
         &self,
-        session_id: &str,
-        turn_id: &str,
         text: String,
         reasoning: String,
         mut calls: Vec<ToolCall>,
         sources: &[ToolSource],
-        grants: Option<&Arc<Grants>>,
-        command_prefix: &[String],
+        ctx: &TurnContext,
         transcript: &mut Vec<Message>,
         events: &mpsc::Sender<EngineEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<bool, Error> {
+        let session_id = ctx.session_id.as_str();
+        let turn_id = ctx.turn_id.as_str();
         if !text.is_empty() {
             self.record(
                 Source::Model,
@@ -1182,15 +1113,9 @@ impl Engine {
         let mut results = Vec::with_capacity(calls.len());
         let mut cancelled = false;
         for call in &calls {
-            let ctx = TurnContext {
-                session_id: session_id.to_owned(),
-                turn_id: turn_id.to_owned(),
-                grants: grants.cloned(),
-                command_prefix: command_prefix.to_vec(),
-            };
-            let dispatch = self
-                .registry
-                .dispatch(&call.name, call.arguments.clone(), ctx, sources);
+            let dispatch =
+                self.registry
+                    .dispatch(&call.name, call.arguments.clone(), ctx.clone(), sources);
             // Dropping dispatch kills Bash's process group.
             let outcome = tokio::select! {
                 outcome = dispatch => outcome,
@@ -1323,10 +1248,6 @@ impl Engine {
 
     pub fn session_identity(&self, session_id: &str) -> Result<Option<(String, String)>, Error> {
         Ok(self.with_store(|store| store.projection().session_identity(session_id))?)
-    }
-
-    pub fn session_project(&self, session_id: &str) -> Result<Option<String>, Error> {
-        Ok(self.with_store(|store| store.projection().session_project(session_id))?)
     }
 
     pub fn session_working_directory(&self, session_id: &str) -> Result<Option<String>, Error> {
@@ -3421,7 +3342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_direct_session_records_source_user_and_no_dispatch_metadata() {
+    async fn create_session_records_source_user_and_no_dispatch_metadata() {
         let dir = TempDir::new().expect("temp dir");
         let provider = ScriptedProvider::scripted(vec![]);
         let (engine, run) = engine_with_tools(&provider, &dir, Registry::new(512));
@@ -3430,7 +3351,7 @@ mod tests {
         let engine = engine.with_catalog(vec![(picked.model.clone(), picked)]);
 
         let session_id = engine
-            .create_direct_session(&run, "", SessionRole::Chat)
+            .create_session(&run)
             .expect("create a direct session");
 
         let events = conversation_log(dir.path());
@@ -3860,6 +3781,60 @@ mod tests {
             "the two turns land whole, in order, with nothing interleaved"
         );
     }
+    #[tokio::test]
+    async fn workspace_tools_share_the_session_directory_after_replay() {
+        let log = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let provider = ScriptedProvider::scripted(vec![
+            vec![
+                Ok(call(
+                    "a",
+                    0,
+                    "apply_patch",
+                    r#"{"input":"*** Begin Patch\n*** Add File: note.txt\n+hello\n*** End Patch"}"#,
+                )),
+                Ok(tool_stop()),
+            ],
+            vec![
+                Ok(call(
+                    "b",
+                    0,
+                    "bash",
+                    r#"{"command":"printf world >> note.txt"}"#,
+                )),
+                Ok(tool_stop()),
+            ],
+            vec![
+                Ok(call("c", 0, "read", r#"{"path":"note.txt"}"#)),
+                Ok(tool_stop()),
+            ],
+            done_reply("done"),
+        ]);
+        let id = {
+            let (engine, run) = engine_with_tools(&provider, &log, Registry::default());
+            engine
+                .create_session_with_directory(&run, "", workspace.path().to_str().unwrap(), "")
+                .unwrap()
+        };
+        let mut registry = Registry::default();
+        for tool in crate::tool::workspace::tools() {
+            registry.register(tool);
+        }
+        let (engine, run) = crate::testkit::engine_with_tools_at(&provider, &log, registry);
+        let (tx, _rx) = channel();
+        engine
+            .send_message(&run, Some(&id), "start", tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+            "hello\nworld"
+        );
+        assert!(
+            matches!(provider.requests()[3].messages.last(), Some(Message::ToolResult{content,..}) if content == "hello\nworld")
+        );
+    }
+
     #[tokio::test]
     async fn compact_overflow_splits_the_turn_without_reexecuting_a_batch() {
         let dir = TempDir::new().unwrap();

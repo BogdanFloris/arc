@@ -3,7 +3,7 @@ use std::pin::Pin;
 
 use serde::Deserialize;
 
-use super::resolve_path;
+use super::file_path;
 use crate::provider::ToolDefinition;
 use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool, ToolReply, ToolSource, TurnContext};
 
@@ -35,7 +35,7 @@ impl Tool for Read {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read".to_owned(),
-            description: "Read a file by absolute path (or file_path), recording the version \
+            description: "Read a file by absolute or working-directory-relative path (or file_path), recording the version \
                           for later edits. \
                           Returns up to limit lines, within one page of output; a truncated \
                           page ends with its next offset, and a line longer than a page is \
@@ -64,7 +64,7 @@ impl Tool for Read {
     fn execute(
         &self,
         arguments_json: String,
-        _ctx: TurnContext,
+        ctx: TurnContext,
     ) -> Pin<Box<dyn Future<Output = ToolReply> + Send + '_>> {
         Box::pin(async move {
             let args: ReadArgs = match serde_json::from_str(&arguments_json) {
@@ -76,7 +76,7 @@ impl Tool for Read {
                 }
             };
 
-            let resolved = match resolve_path(&args.path) {
+            let resolved = match file_path(ctx.working_directory.as_deref(), &args.path) {
                 Ok(path) => path,
                 Err(reason) => return ToolReply::error(format!("ERROR: {reason}")),
             };
@@ -187,21 +187,17 @@ fn floor_char_boundary(text: &str, mut bytes: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
 
     use tempfile::TempDir;
 
     use super::Read;
-    use crate::tool::workspace::{Grant, Grants, Mode};
     use crate::tool::{DEFAULT_MAX_RESULT_BYTES, Tool as _, TurnContext};
 
-    fn ctx(session_id: &str, root: &std::path::Path, mode: Mode) -> TurnContext {
-        let grants = Grants::new(vec![Grant::new(root, mode)]).expect("grants");
+    fn ctx(session_id: &str, root: &std::path::Path) -> TurnContext {
         TurnContext {
             session_id: session_id.to_owned(),
             turn_id: String::new(),
-            grants: Some(Arc::new(grants)),
-            command_prefix: Vec::new(),
+            working_directory: Some(root.to_owned()),
         }
     }
 
@@ -218,7 +214,7 @@ mod tests {
         let reply = Read::default()
             .execute(
                 serde_json::json!({ "file_path": path }).to_string(),
-                ctx("s-1", dir.path(), Mode::ReadOnly),
+                ctx("s-1", dir.path()),
             )
             .await;
 
@@ -239,9 +235,7 @@ mod tests {
             "limit": 3
         })
         .to_string();
-        let reply = tool
-            .execute(request, ctx("s-1", dir.path(), Mode::ReadOnly))
-            .await;
+        let reply = tool.execute(request, ctx("s-1", dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert_eq!(
@@ -266,9 +260,7 @@ mod tests {
             "limit": 100
         })
         .to_string();
-        let reply = tool
-            .execute(request, ctx("s-1", dir.path(), Mode::ReadOnly))
-            .await;
+        let reply = tool.execute(request, ctx("s-1", dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert!(
@@ -294,10 +286,7 @@ mod tests {
         fs::write(dir.path().join("f.txt"), &line).expect("write");
 
         let reply = Read::default()
-            .execute(
-                args(&dir.path().join("f.txt")),
-                ctx("s-1", dir.path(), Mode::ReadOnly),
-            )
+            .execute(args(&dir.path().join("f.txt")), ctx("s-1", dir.path()))
             .await;
 
         assert!(reply.ok, "{}", reply.content);
@@ -328,9 +317,7 @@ mod tests {
             "offset": 50
         })
         .to_string();
-        let reply = tool
-            .execute(request, ctx("s-1", dir.path(), Mode::ReadOnly))
-            .await;
+        let reply = tool.execute(request, ctx("s-1", dir.path())).await;
 
         assert!(!reply.ok);
         assert!(reply.content.contains("beyond"), "{}", reply.content);
@@ -344,10 +331,7 @@ mod tests {
         let tool = Read::default();
 
         let reply = tool
-            .execute(
-                args(&dir.path().join("f.bin")),
-                ctx("s-1", dir.path(), Mode::ReadOnly),
-            )
+            .execute(args(&dir.path().join("f.bin")), ctx("s-1", dir.path()))
             .await;
 
         assert!(!reply.ok);

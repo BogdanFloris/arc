@@ -4,17 +4,14 @@ pub mod workspace;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use crate::provider::ToolDefinition;
-use crate::tool::workspace::Grants;
 
 #[derive(Debug, Clone, Default)]
 pub struct TurnContext {
     pub session_id: String,
     pub turn_id: String,
-    pub grants: Option<Arc<Grants>>,
-    pub command_prefix: Vec<String>,
+    pub working_directory: Option<std::path::PathBuf>,
 }
 
 pub struct ToolReply {
@@ -195,7 +192,6 @@ mod tests {
     use crate::provider::ToolDefinition;
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::Arc;
 
     struct Scripted {
         name: &'static str,
@@ -214,10 +210,8 @@ mod tests {
     }
 
     fn workspace_ctx(root: &std::path::Path) -> TurnContext {
-        use crate::tool::workspace::{Grant, Grants, Mode};
-        let grants = Grants::new(vec![Grant::new(root, Mode::ReadWrite)]).expect("grants");
         TurnContext {
-            grants: Some(Arc::new(grants)),
+            working_directory: Some(root.to_owned()),
             ..Default::default()
         }
     }
@@ -378,7 +372,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_paths_survive_the_tool_result_text_cap() {
-        use crate::tool::workspace::{Grant, Grants, Mode, patch::ApplyPatch};
+        use crate::tool::workspace::patch::ApplyPatch;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         let mut registry = Registry::new(4);
@@ -389,9 +383,7 @@ mod tests {
                 serde_json::json!({"input": format!("*** Begin Patch\n*** Add File: {}\n+a\n*** End Patch", path.display())}).to_string(),
                 TurnContext {
                     session_id: "child".to_owned(),
-                    grants: Some(std::sync::Arc::new(
-                        Grants::new(vec![Grant::new(dir.path(), Mode::ReadWrite)]).unwrap(),
-                    )),
+                    working_directory: Some(dir.path().to_owned()),
                     ..Default::default()
                 },
                 &[ToolSource::Patch],
@@ -498,8 +490,7 @@ mod tests {
         let ctx = TurnContext {
             session_id: "s-77".to_owned(),
             turn_id: "t-42".to_owned(),
-            grants: None,
-            command_prefix: Vec::new(),
+            working_directory: None,
         };
         let outcome = registry
             .dispatch("where_am_i", "{}".into(), ctx, &ToolSource::ALL)

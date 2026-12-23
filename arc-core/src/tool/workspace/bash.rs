@@ -105,24 +105,10 @@ impl Tool for Bash {
                 .unwrap_or(DEFAULT_TIMEOUT_SECS)
                 .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
 
-            let cwd = ctx
-                .grants
-                .as_ref()
-                .and_then(|grants| grants.project_root().map(Path::to_path_buf))
-                .map_or_else(std::env::current_dir, Ok);
-            let cwd = match cwd {
-                Ok(cwd) => cwd,
-                Err(error) => {
-                    return ToolReply::error(format!(
-                        "ERROR: could not determine working directory ({error})."
-                    ));
-                }
-            };
             run(
                 &args.command,
-                &cwd,
+                ctx.working_directory.as_deref(),
                 timeout_secs,
-                &ctx.command_prefix,
                 self.output_budget,
             )
             .await
@@ -132,19 +118,20 @@ impl Tool for Bash {
 
 async fn run(
     command: &str,
-    cwd: &Path,
+    cwd: Option<&Path>,
     timeout_secs: u64,
-    command_prefix: &[String],
     output_budget: usize,
 ) -> ToolReply {
     if patches_via_bash(command) {
         tracing::warn!("the command starts apply_patch or applypatch; prefer the apply_patch tool");
     }
-    let (program, mut cmd) = prefixed(
-        cwd,
-        command_prefix,
-        &["bash", "--noprofile", "--norc", "-c", command],
-    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["--noprofile", "--norc", "-c", command]);
+    if let Some(directory) = cwd {
+        cmd.current_dir(directory);
+    }
+    scrub_env(&mut cmd);
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // own process group so a timeout kill reaches every grandchild.
@@ -153,7 +140,7 @@ async fn run(
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
-            return ToolReply::error(format!("ERROR: could not start {program} ({error})."));
+            return ToolReply::error(format!("ERROR: could not start bash ({error})."));
         }
     };
     let pgid = child.id().and_then(|id| i32::try_from(id).ok());
@@ -255,26 +242,6 @@ impl Drop for KillGroup {
     fn drop(&mut self) {
         kill_group(self.0);
     }
-}
-
-// the project's wrapper around argv, with the environment every child tool gets
-pub(crate) fn prefixed<'a>(
-    cwd: &Path,
-    command_prefix: &'a [String],
-    argv: &[&'a str],
-) -> (&'a str, Command) {
-    let program = command_prefix.first().map_or(argv[0], String::as_str);
-    let mut cmd = Command::new(program);
-    if command_prefix.is_empty() {
-        cmd.args(&argv[1..]);
-    } else {
-        cmd.args(&command_prefix[1..]).args(argv);
-    }
-    cmd.current_dir(cwd);
-    scrub_env(&mut cmd);
-    // CLIs block on an open stdin.
-    cmd.stdin(Stdio::null());
-    (program, cmd)
 }
 
 fn scrub_env(cmd: &mut Command) {
@@ -415,40 +382,19 @@ fn compose(header: Option<&str>, stdout: &Captured, stderr: &Captured) -> String
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
     use super::Bash;
     use crate::testkit::WarningCapture;
-    use crate::tool::workspace::{Grant, Grants, Mode};
     use crate::tool::{Tool as _, TurnContext};
 
-    fn ctx(root: &std::path::Path, mode: Mode) -> TurnContext {
-        ctx_with_prefix(root, mode, Vec::new())
-    }
-
-    fn ctx_with_prefix(
-        root: &std::path::Path,
-        mode: Mode,
-        command_prefix: Vec<String>,
-    ) -> TurnContext {
-        let grants = Grants::new(vec![Grant::new(root, mode)]).expect("grants");
+    fn ctx(root: &std::path::Path) -> TurnContext {
         TurnContext {
-            session_id: String::new(),
-            turn_id: String::new(),
-            grants: Some(Arc::new(grants)),
-            command_prefix,
+            working_directory: Some(root.to_owned()),
+            ..Default::default()
         }
-    }
-
-    fn ctx_rw(root: &std::path::Path) -> TurnContext {
-        ctx(root, Mode::ReadWrite)
-    }
-
-    fn ctx_rw_with_prefix(root: &std::path::Path, command_prefix: Vec<String>) -> TurnContext {
-        ctx_with_prefix(root, Mode::ReadWrite, command_prefix)
     }
 
     fn args(command: &str) -> String {
@@ -482,7 +428,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let tool = Bash::new();
 
-        let reply = tool.execute(args("echo hello"), ctx_rw(dir.path())).await;
+        let reply = tool.execute(args("echo hello"), ctx(dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert_eq!(reply.content, "hello\n");
@@ -494,7 +440,7 @@ mod tests {
         let tool = Bash::new();
 
         let reply = tool
-            .execute(args("echo out; echo err >&2; exit 3"), ctx_rw(dir.path()))
+            .execute(args("echo out; echo err >&2; exit 3"), ctx(dir.path()))
             .await;
 
         assert!(!reply.ok);
@@ -516,7 +462,7 @@ mod tests {
             std::env::set_var("ARC_TEST_SECRET", "shh");
         }
 
-        let reply = tool.execute(args("env"), ctx_rw(dir.path())).await;
+        let reply = tool.execute(args("env"), ctx(dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert!(
@@ -542,7 +488,7 @@ mod tests {
             std::env::set_var("XDG_ARC_TEST", "1");
         }
 
-        let reply = tool.execute(args("env"), ctx_rw(dir.path())).await;
+        let reply = tool.execute(args("env"), ctx(dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert!(
@@ -560,7 +506,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("head -c 20000 /dev/zero | tr '\\0' 'x'; echo; echo ERROR: something broke"),
-                ctx_rw(dir.path()),
+                ctx(dir.path()),
             )
             .await;
 
@@ -581,7 +527,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("echo ERROR: at the start; head -c 20000 /dev/zero | tr '\\0' 'y'; echo"),
-                ctx_rw(dir.path()),
+                ctx(dir.path()),
             )
             .await;
 
@@ -679,9 +625,7 @@ mod tests {
         let dir = TempDir::new().expect("tmp");
         let tool = Bash::new();
 
-        let reply = tool
-            .execute(args("printf '\\xff'"), ctx_rw(dir.path()))
-            .await;
+        let reply = tool.execute(args("printf '\\xff'"), ctx(dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert_eq!(reply.content, "(no output)");
@@ -704,7 +648,7 @@ mod tests {
             "cd /tmp && applypatch<<EOF",
             "cd \"/a\\\" && b\" && apply_patch",
         ] {
-            tool.execute(args(command), ctx_rw(dir.path())).await;
+            tool.execute(args(command), ctx(dir.path())).await;
         }
 
         let warnings = capture.warnings();
@@ -727,7 +671,7 @@ mod tests {
             "applypatch_extra",
             "cd \"x\\\" && apply_patch && echo hi\"",
         ] {
-            tool.execute(args(command), ctx_rw(dir.path())).await;
+            tool.execute(args(command), ctx(dir.path())).await;
         }
 
         assert!(capture.warnings().is_empty(), "{}", capture.warnings());
@@ -740,10 +684,7 @@ mod tests {
 
         let start = Instant::now();
         let reply = tool
-            .execute(
-                args_with_timeout("sleep 5; echo late", 1),
-                ctx_rw(dir.path()),
-            )
+            .execute(args_with_timeout("sleep 5; echo late", 1), ctx(dir.path()))
             .await;
         let elapsed = start.elapsed();
 
@@ -758,13 +699,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_only_root_is_still_where_bash_runs() {
+    async fn bash_runs_in_the_session_directory() {
         let dir = TempDir::new().expect("tmp");
         let tool = Bash::new();
 
-        let reply = tool
-            .execute(args("pwd"), ctx(dir.path(), Mode::ReadOnly))
-            .await;
+        let reply = tool.execute(args("pwd"), ctx(dir.path())).await;
 
         assert!(reply.ok, "{}", reply.content);
         let canonical = dir.path().canonicalize().expect("canonicalize");
@@ -795,7 +734,7 @@ mod tests {
         let tool = Bash::new();
         for command in ["sleep 30 & echo up", "sleep 30 >&2 & echo up"] {
             let started = Instant::now();
-            let reply = tool.execute(args(command), ctx_rw(dir.path())).await;
+            let reply = tool.execute(args(command), ctx(dir.path())).await;
             assert!(
                 started.elapsed() < Duration::from_secs(5),
                 "the call must return once bash exits, not when the orphan dies"
@@ -814,7 +753,7 @@ mod tests {
 
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
-            tool.execute(args(&command), ctx_rw(dir.path())),
+            tool.execute(args(&command), ctx(dir.path())),
         )
         .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -840,7 +779,7 @@ mod tests {
         );
         let tool = Bash::new();
 
-        let reply = tool.execute(args(&command), ctx_rw(dir.path())).await;
+        let reply = tool.execute(args(&command), ctx(dir.path())).await;
 
         let pid = std::fs::read_to_string(&pid_file)
             .expect("the background job wrote its pid")
@@ -850,40 +789,5 @@ mod tests {
         kill(&pid);
         assert!(reply.ok, "{}", reply.content);
         assert!(alive, "sleep {pid} did not survive a normal return");
-    }
-
-    #[tokio::test]
-    async fn a_prefix_wraps_the_child_and_produces_the_same_output() {
-        let dir = TempDir::new().expect("tmp");
-        let tool = Bash::new();
-
-        let reply = tool
-            .execute(
-                args("echo hello"),
-                ctx_rw_with_prefix(dir.path(), vec!["env".to_owned()]),
-            )
-            .await;
-
-        assert!(reply.ok, "{}", reply.content);
-        assert_eq!(reply.content, "hello\n");
-    }
-
-    #[tokio::test]
-    async fn a_timeout_kills_a_sleeping_child_under_a_prefix() {
-        let dir = TempDir::new().expect("tmp");
-        let tool = Bash::new();
-
-        let start = Instant::now();
-        let reply = tool
-            .execute(
-                args_with_timeout("sleep 5; echo late", 1),
-                ctx_rw_with_prefix(dir.path(), vec!["env".to_owned()]),
-            )
-            .await;
-        let elapsed = start.elapsed();
-
-        assert!(!reply.ok);
-        assert!(!reply.content.contains("late"), "{}", reply.content);
-        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     }
 }

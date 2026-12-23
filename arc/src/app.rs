@@ -38,7 +38,6 @@ pub enum Command {
     },
     CreateSession {
         role: SessionRole,
-        project: String,
         choice: String,
         working_directory: String,
         thinking: String,
@@ -1140,7 +1139,6 @@ impl App {
         } else {
             Command::CreateSession {
                 role: SessionRole::Chat,
-                project: String::new(),
                 choice: choice.name,
                 thinking: choice.thinking,
                 working_directory: self
@@ -1448,7 +1446,6 @@ impl App {
             self.pending_first = Some((content, attachments));
             return Some(Command::CreateSession {
                 role: SessionRole::Chat,
-                project: String::new(),
                 choice: String::new(),
                 thinking: String::new(),
                 working_directory: self

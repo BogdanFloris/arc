@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use serde::Deserialize;
 
-use super::{resolve_path, to_crlf, to_lf, uses_crlf};
+use super::{file_path, to_crlf, to_lf, uses_crlf};
 use crate::provider::ToolDefinition;
 use crate::tool::{Tool, ToolReply, ToolSource, TurnContext};
 
@@ -29,8 +29,8 @@ impl Tool for ApplyPatch {
                           ends with `*** End Patch`; each hunk is `*** Add File: path` followed \
                           by `+` lines, `*** Delete File: path`, or `*** Update File: path` \
                           (optionally `*** Move to: path`) followed by `@@ context` headers and \
-                          ` `, `-`, `+` lines. Paths are absolute or relative to the project \
-                          root (the daemon's current directory if none). A hunk's context and \
+                          ` `, `-`, `+` lines. Paths are absolute or relative to the working \
+                          directory. A hunk's context and \
                           removed lines must match the file's current content, ignoring \
                           surrounding whitespace and typing variants of dashes, quotes and \
                           spaces; no prior read is \
@@ -134,20 +134,7 @@ impl Change {
 
 impl ApplyPatch {
     fn plan(hunk: Hunk, ctx: &TurnContext, overlay: &mut Overlay) -> Result<Change, String> {
-        let resolve = |path: &str| {
-            let absolute = if Path::new(path).is_absolute() {
-                PathBuf::from(path)
-            } else {
-                let root = ctx
-                    .grants
-                    .as_ref()
-                    .and_then(|grants| grants.project_root().map(Path::to_path_buf))
-                    .map_or_else(std::env::current_dir, Ok)
-                    .map_err(|error| format!("could not determine working directory ({error})."))?;
-                root.join(path)
-            };
-            resolve_path(&absolute.to_string_lossy())
-        };
+        let resolve = |path: &str| file_path(ctx.working_directory.as_deref(), path);
         match hunk {
             Hunk::Add { path, content } => {
                 let resolved = resolve(&path)?;
@@ -560,22 +547,18 @@ fn typed(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
 
     use tempfile::TempDir;
 
     use super::{ApplyPatch, parse};
     use crate::tool::workspace::read::Read;
-    use crate::tool::workspace::{Grant, Grants, Mode};
     use crate::tool::{Tool as _, TurnContext};
 
-    fn ctx(root: &std::path::Path, mode: Mode) -> TurnContext {
-        let grants = Grants::new(vec![Grant::new(root, mode)]).expect("grants");
+    fn ctx(root: &std::path::Path) -> TurnContext {
         TurnContext {
             session_id: "s-1".to_owned(),
             turn_id: String::new(),
-            grants: Some(Arc::new(grants)),
-            command_prefix: Vec::new(),
+            working_directory: Some(root.to_owned()),
         }
     }
 
@@ -585,10 +568,7 @@ mod tests {
 
     async fn read(root: &std::path::Path, path: &std::path::Path) {
         let reply = Read::default()
-            .execute(
-                serde_json::json!({ "path": path }).to_string(),
-                ctx(root, Mode::ReadWrite),
-            )
+            .execute(serde_json::json!({ "path": path }).to_string(), ctx(root))
             .await;
         assert!(reply.ok, "{}", reply.content);
     }
@@ -603,7 +583,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Update File: f.txt\n-b\n+B\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -626,7 +606,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: f.txt\n-a\n+A\n*** Update File: f.txt\n-c\n+C\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -649,7 +629,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: m.txt\n*** Move to: new.txt\n-a\n+A\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -670,7 +650,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Update File: f.txt\n-a\n+A\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -693,7 +673,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: f.txt\n@@ a - b\n-second\n+SECOND\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -716,7 +696,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: f.txt\n@@ \"quoted\"\n-second\n+SECOND\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -793,7 +773,7 @@ mod tests {
             root.join("old.txt").display()
         );
 
-        let reply = tool.execute(args(&patch), ctx(root, Mode::ReadWrite)).await;
+        let reply = tool.execute(args(&patch), ctx(root)).await;
 
         assert!(reply.ok, "{}", reply.content);
         assert_eq!(
@@ -838,7 +818,7 @@ mod tests {
         let again = tool
             .execute(
                 args("*** Begin Patch\n*** Update File: keep.txt\n-hello there\n+hello again\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
         assert!(
@@ -854,7 +834,7 @@ mod tests {
         let root = dir.path();
         let tool = ApplyPatch;
         let patch = "*** Begin Patch\n*** Add File: a\n+first\n*** Add File: a/child\n+second\n*** End Patch";
-        let reply = tool.execute(args(patch), ctx(root, Mode::ReadWrite)).await;
+        let reply = tool.execute(args(patch), ctx(root)).await;
         assert!(!reply.ok);
         assert!(reply.content.contains("partly applied"));
         assert!(
@@ -896,7 +876,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: a.txt\n@@\n two\n-three\n+THREE\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -917,7 +897,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Delete File: gone.txt\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -935,7 +915,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Add File: b.txt\n+b\n*** Update File: a.txt\n-nope\n+A\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -964,7 +944,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: f.txt\n-a\n+A\n*** Update File: f.txt\n-c\n+C\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -984,7 +964,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Add File: n.txt\n+one\n*** Update File: n.txt\n-one\n+two\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1004,7 +984,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: g.txt\n-x\n+y\n*** Delete File: g.txt\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1024,7 +1004,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Delete File: d.txt\n*** Add File: d.txt\n+new\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1044,7 +1024,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: m.txt\n*** Move to: new.txt\n-a\n+b\n*** Update File: new.txt\n-b\n+c\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1064,7 +1044,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Add File: b.txt\n+one\n*** Add File: b.txt\n+two\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1087,7 +1067,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Delete File: blob.bin\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1105,7 +1085,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Delete File: sub\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1127,7 +1107,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Add File: blob.bin\n+x\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1149,7 +1129,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Add File: sub\n+x\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1174,7 +1154,7 @@ mod tests {
                 args(
                     "*** Begin Patch\n*** Update File: m.txt\n*** Move to: blob.bin\n-a\n+b\n*** End Patch",
                 ),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1197,7 +1177,7 @@ mod tests {
         let reply = tool
             .execute(
                 args("*** Begin Patch\n*** Update File: blob.bin\n-a\n+b\n*** End Patch"),
-                ctx(root, Mode::ReadWrite),
+                ctx(root),
             )
             .await;
 
@@ -1209,7 +1189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn absolute_paths_work_without_grants_and_existing_adds_fail() {
+    async fn absolute_paths_work_without_a_directory_and_existing_adds_fail() {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let file = root.join("a.txt");

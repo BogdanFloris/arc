@@ -611,18 +611,7 @@ impl Projection {
         role_selection(&self.conn, role)
     }
 
-    pub(crate) fn session_project(&self, session_id: &str) -> Result<Option<String>, Error> {
-        let project: Option<Option<String>> = self
-            .conn
-            .query_row(
-                "SELECT project FROM sessions WHERE id = ?1",
-                [session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(project.flatten())
-    }
-
+    // Before working_directory, tools ran in the first recorded grant root.
     pub(crate) fn session_working_directory(
         &self,
         session_id: &str,
@@ -630,7 +619,8 @@ impl Projection {
         let directory: Option<Option<String>> = self
             .conn
             .query_row(
-                "SELECT working_directory FROM sessions WHERE id = ?1",
+                "SELECT COALESCE(working_directory, (SELECT root FROM session_grants
+                    WHERE session_id = ?1 ORDER BY rowid LIMIT 1)) FROM sessions WHERE id = ?1",
                 [session_id],
                 |row| row.get(0),
             )
@@ -701,16 +691,6 @@ impl Projection {
         session_id: &str,
     ) -> Result<Vec<(u64, String)>, Error> {
         lineage_thinking_changes(&self.conn, session_id)
-    }
-
-    pub(crate) fn session_grants(&self, session_id: &str) -> Result<Vec<(String, bool)>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT root, read_write FROM session_grants WHERE session_id = ?1 ORDER BY rowid",
-        )?;
-        let rows = stmt.query_map([session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub(crate) fn changed_paths_for_reply(
@@ -2847,7 +2827,19 @@ mod tests {
     #[test]
     fn replay_restores_an_unmatched_sessions_directory() {
         let dir = TempDir::new().expect("directory");
-        let mut event = session_created(0);
+        let mut event = session_created_with_grants(
+            0,
+            vec![WorkspaceGrant {
+                root: "/old".into(),
+                read_write: false,
+            }],
+        );
+        let mut legacy = Projection::in_memory().unwrap();
+        legacy.apply(&event).unwrap();
+        assert_eq!(
+            legacy.session_working_directory("s-01").unwrap().as_deref(),
+            Some("/old")
+        );
         if let Some(event::Payload::Session(SessionEvent {
             event: Some(session_event::Event::SessionCreated(created)),
         })) = event.payload.as_mut()
