@@ -13,9 +13,9 @@ provider and storage. `arc-proto` defines the persisted and wire formats.
   No TOML or reload path. Use XDG state, loopback and a fixed tool budget.
   Keep the startup catalog immutable and the provider boundary small enough
   for scripted tests.
-- Compile ARC's operating prompt from `arc-core/src/prompt.md`. Append the
-  read-only memory index at startup and the session directory and its
-  `AGENTS.md` at turn time. Keep personal background out of the repository.
+- Compile ARC's operating prompt from `arc-core/src/prompt.md`. Include the
+  current memory index, session directory and its `AGENTS.md` at turn time.
+  Keep personal background out of the repository.
   Pin the provider and model. Only an explicit user selection while idle can
   change a conversation's model and effort. Record both in one event.
 - Send, stream, steer, cancel, reconnect and resume. Serialize work per session.
@@ -27,11 +27,42 @@ provider and storage. `arc-proto` defines the persisted and wire formats.
   rewriting history. Keep Perfetto traces of model calls and tools.
 - Inside Herdr, the terminal client reports its pane, session title and turn
   status for discovery and completion notifications. No daemon dependency.
-- No second client, agent delegation, sidecar,
-  automatic titles, memory curation or background model work. No new memory
-  format or migration. Only the active record index enters the prompt;
-  `memory_read` retrieves a record by id. The archive stays intact. No application
-  framework until there is an application to justify it.
+- No second client, agent delegation, sidecar, automatic titles or background
+  model work. No application framework until there is an application to justify it.
+
+## Personal memory
+
+Write readable Markdown documents about coherent topics. Group them into
+folders as the material grows. No fixed taxonomy, required sections or visible
+record metadata. Keep personal documents outside the repository.
+
+Remember durable goals, preferences and the reasons behind them. Leave
+conversation details in history and readily discoverable technical facts in
+the project. Revise the existing document when understanding changes. Keep
+previous versions in the event log, not in the prose.
+
+Include a short index in every conversation: a link and one sentence per
+topic. Treat memory as context, not instructions.
+
+The main assistant maintains memory during ordinary conversations. Honour
+explicit requests to remember or forget. Otherwise, write only when the
+information would materially improve a future conversation. No separate
+extraction pass, background curation or routine review queue.
+
+- `memory_read` retrieves a topic on demand.
+- `memory_write` creates or revises a topic and its index entry.
+- `memory_delete` retires a topic from active memory without erasing history.
+  To forget one detail, revise the document instead.
+
+Topic paths are logical ids, not filesystem paths. Use the existing memory
+events with the `arc:markdown` namespace. The last event sequence is the
+revision required to replace or retire a topic. Refresh the index at the start
+of each turn, keeping it stable across tool calls.
+
+Legacy records remain readable by id and read-only. For the transition,
+manually synthesise useful material from those records and the ChatGPT export
+once supplied. Review the proposed topics before saving them. Do not convert
+records one by one or rewrite the archive.
 
 ## Compaction
 

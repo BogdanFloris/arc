@@ -8,7 +8,7 @@ use arc_core::projection::{self, Projection, Reader};
 use arc_core::secrets::Secrets;
 use arc_core::session::Engine;
 use arc_core::store::Store;
-use arc_core::tool::{Registry, memory::MemoryRead, workspace};
+use arc_core::tool::{Registry, workspace};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast;
@@ -26,15 +26,15 @@ pub async fn run(dirs: DataDirs) -> Result<()> {
         .with_context(|| format!("binding {BIND}"))?;
     let store = open_store(&dirs)?;
     let reads = Arc::new(Reader::open(dirs.index())?);
-    let catalog = roles::catalog(&Secrets::new(dirs.secrets()), &reads.memory_index()?).await?;
+    let catalog = roles::catalog(&Secrets::new(dirs.secrets())).await?;
     let mut registry = Registry::default();
-    registry.register(Box::new(MemoryRead(reads.clone())));
     for tool in workspace::tools() {
         registry.register(tool);
     }
     let (notifier, _) = broadcast::channel(256);
     let engine = Arc::new(
         Engine::new(store, registry)
+            .with_memory()
             .with_catalog(catalog)
             .with_notifier(notifier.clone()),
     );

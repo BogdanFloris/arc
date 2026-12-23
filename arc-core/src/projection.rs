@@ -900,27 +900,45 @@ pub struct Reader {
     conn: Mutex<Connection>,
 }
 
-impl Reader {
+impl Projection {
     #[tracing::instrument(name = "memory.index", skip_all)]
-    pub fn memory_index(&self) -> Result<String, Error> {
-        let conn = self.conn();
-        let mut query = conn.prepare("SELECT id, namespace, title, summary FROM memory_records WHERE status = ?1 ORDER BY namespace, id")?;
+    pub(crate) fn memory_index(&self) -> Result<String, Error> {
+        let mut query = self.conn.prepare("SELECT id, namespace, title, summary FROM memory_records WHERE status = ?1 ORDER BY namespace, id")?;
         let rows = query.query_map([memory_record::Status::Active as i32], |row| {
             let [id, namespace, title, summary]: [String; 4] =
                 [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?];
-            Ok(format!("- {namespace}: {title} — {summary} ({id})"))
+            if namespace == crate::tool::memory::TOPIC {
+                Ok(format!("- [{title}]({id}) — {summary}"))
+            } else {
+                Ok(format!("- {namespace}: {title} — {summary} ({id})"))
+            }
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
     }
 
     #[tracing::instrument(name = "memory.read", skip_all)]
     pub(crate) fn memory_read(&self, id: &str) -> Result<Option<String>, Error> {
-        Ok(self.conn().query_row(
-            "SELECT json_object('id', id, 'namespace', namespace, 'title', title, 'summary', summary, 'body', body, 'links', json(links), 'provenance', json(provenance)) FROM memory_records WHERE id = ?1 AND status = ?2",
-            rusqlite::params![id, memory_record::Status::Active as i32], |row| row.get(0)
+        Ok(self.conn.query_row(
+            "SELECT CASE WHEN namespace = ?3 THEN
+                'Revision: ' || last_event_seq || char(10) || 'Summary: ' || summary || char(10,10) || body
+             ELSE json_object('id', id, 'namespace', namespace, 'title', title, 'summary', summary,
+                'body', body, 'links', json(links), 'provenance', json(provenance)) END
+             FROM memory_records WHERE id = ?1 AND status = ?2",
+            rusqlite::params![id, memory_record::Status::Active as i32, crate::tool::memory::TOPIC], |row| row.get(0)
         ).optional()?)
     }
 
+    // Check all rows before creating: a superseded id still occupies its primary key.
+    pub(crate) fn memory_version(&self, id: &str) -> Result<Option<(bool, u64)>, Error> {
+        Ok(self.conn.query_row(
+            "SELECT namespace = ?2 AND status = ?3, last_event_seq FROM memory_records WHERE id = ?1",
+            rusqlite::params![id, crate::tool::memory::TOPIC, memory_record::Status::Active as i32],
+            |row| Ok((row.get(0)?, u64::try_from(row.get::<_, i64>(1)?).map_err(|_| bad_column(1, "negative seq"))?)),
+        ).optional()?)
+    }
+}
+
+impl Reader {
     pub fn context_status(
         &self,
         session_id: &str,
@@ -3666,23 +3684,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         let mut projection = Projection::open(&path).unwrap();
-        let reads = super::Reader::open(&path).unwrap();
         projection
             .apply(&mem_created(1, record("mr-1", "Old", "gone")))
             .unwrap();
         projection
             .apply(&mem_superseded(2, "mr-1", record("mr-2", "New", "short")))
             .unwrap();
-        let index = reads.memory_index().unwrap();
+        let index = projection.memory_index().unwrap();
         assert_eq!(index, "- global: New — short (mr-2)");
-        assert!(reads.memory_read("mr-1").unwrap().is_none());
-        let body = reads.memory_read("mr-2").unwrap().unwrap();
+        assert!(projection.memory_read("mr-1").unwrap().is_none());
+        let body = projection.memory_read("mr-2").unwrap().unwrap();
         assert!(body.contains("New, at length"));
         assert!(body.contains("mr-linked"));
         assert!(body.contains("s-01"));
         projection.apply(&mem_deleted(3, "mr-2")).unwrap();
-        assert!(reads.memory_index().unwrap().is_empty());
-        assert!(reads.memory_read("mr-2").unwrap().is_none());
+        assert!(projection.memory_index().unwrap().is_empty());
+        assert!(projection.memory_read("mr-2").unwrap().is_none());
     }
 
     fn record(id: &str, title: &str, summary: &str) -> MemoryRecord {

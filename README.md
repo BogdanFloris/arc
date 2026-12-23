@@ -26,5 +26,9 @@ from Codex at startup. No project registry or model configuration is needed.
 `arcd` reads no config file. It listens on `127.0.0.1:8787` and caps tool results
 at 32 KiB. State lives in `$XDG_STATE_HOME/arc` or `~/.local/state/arc`. The event log
 is authoritative. SQLite is a rebuildable index. ARC compiles its
-[operating prompt](arc-core/src/prompt.md) into the binary. Existing memory
-is read-only. See [the design](docs/DESIGN.md).
+[operating prompt](arc-core/src/prompt.md) into the binary.
+
+ARC keeps personal memory as Markdown topics in the event log. Paths such as
+`learning/music.md` name topics, not files on disk. Ask ARC to show, remember
+or forget something. Forgetting removes it from active memory, not archive
+history. Legacy records are read-only. See [the design](docs/DESIGN.md).
