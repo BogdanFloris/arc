@@ -450,13 +450,15 @@ fn draw_session_heading(frame: &mut Frame, area: Rect, app: &App) {
         None => "loading model…".to_owned(),
     };
     let room = usize::from(area.width);
-    let project = elide(app.current_project().unwrap_or("session"), room / 3);
-    let title = elide(title, room.saturating_sub(project.chars().count() + 3));
-    let heading = vec![
-        Span::styled(project, theme::ACCENT),
-        Span::styled(" · ", theme::DIM),
-        Span::styled(title, theme::STRONG),
-    ];
+    let mut heading = Vec::new();
+    let mut available = room;
+    if let Some(folder) = session.map(|s| s.folder.as_str()).filter(|s| !s.is_empty()) {
+        let folder = elide(folder, room / 3);
+        available = room.saturating_sub(folder.chars().count() + 3);
+        heading.push(Span::styled(folder, theme::ACCENT));
+        heading.push(Span::styled(" · ", theme::DIM));
+    }
+    heading.push(Span::styled(elide(title, available), theme::STRONG));
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(heading),
@@ -686,20 +688,10 @@ fn draw_masthead(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
-    let mode_word = match app.mode {
-        Mode::Insert => "insert",
-        Mode::Visual => "visual",
+    let mode = match app.mode {
+        Mode::Insert => "-- insert ",
+        Mode::Visual => "-- visual ",
         Mode::Normal | Mode::Cmd => "",
-    };
-    let mut left: Vec<String> = Vec::new();
-    if !mode_word.is_empty() {
-        left.push(mode_word.to_owned());
-    }
-    left.push(app.current_project().unwrap_or("session").to_owned());
-    let mode = if left.is_empty() {
-        String::new()
-    } else {
-        format!("-- {} ", left.join(" "))
     };
     let mut words: Vec<Span> = Vec::new();
     match app.status {
@@ -1203,13 +1195,15 @@ mod tests {
     fn working_header_uses_the_recorded_model_and_title() {
         let mut app = App::new();
         let mut info = plain_session("code", "Repair adjacent long session titles");
-        info.project = "arc".to_owned();
+        info.folder = "arc".to_owned();
         info.model = "pinned-model".to_owned();
         app.sessions = vec![info.clone()];
         app.session_id = Some(info.id.clone());
         app.transcript = vec![Block::You("hello".to_owned()).into()];
 
         let text = plain_text(&rendered(&mut app));
+        println!("{text}");
+        assert_eq!(text.matches("arc").count(), 1);
         assert!(text.contains("arc · Repair"), "{text}");
         assert!(text.contains("model: pinned-model"), "{text}");
     }

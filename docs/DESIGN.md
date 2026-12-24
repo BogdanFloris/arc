@@ -25,6 +25,7 @@ provider and storage. `arc-proto` defines the persisted and wire formats.
   directory supplies context, not a sandbox. Keep the tool result
   budget. Preserve enough context for long sessions through compaction without
   rewriting history. Keep Perfetto traces of model calls and tools.
+- Show the session folder beside the title, not in the Vim mode line.
 - Inside Herdr, the terminal client reports its pane, session title and turn
   status for discovery and completion notifications. No daemon dependency.
 - After the first successful exchange in an untitled chat, generate a short

@@ -571,6 +571,7 @@ mod tests {
             }),
             role: 0,
             project: String::new(),
+            folder: String::new(),
             dispatched_by: String::new(),
             source: 0,
             parent_session: String::new(),

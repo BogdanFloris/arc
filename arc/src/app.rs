@@ -1292,15 +1292,6 @@ impl App {
         order
     }
 
-    pub fn current_project(&self) -> Option<&str> {
-        let id = self.session_id.as_deref()?;
-        self.sessions
-            .iter()
-            .find(|session| session.id == id)
-            .map(|session| session.project.as_str())
-            .filter(|project| !project.is_empty())
-    }
-
     fn back_session(&mut self) -> Option<Command> {
         let previous = self.previous_session.take()?;
         self.start_session(Some(previous))
@@ -2552,6 +2543,7 @@ mod tests {
             last_at: None,
             role: 0,
             project: String::new(),
+            folder: String::new(),
             dispatched_by: String::new(),
             source: Source::User as i32,
             parent_session: String::new(),
@@ -2570,6 +2562,7 @@ mod tests {
             last_at: None,
             role: 0,
             project: String::new(),
+            folder: String::new(),
             dispatched_by: String::new(),
             source: Source::User as i32,
             parent_session: String::new(),

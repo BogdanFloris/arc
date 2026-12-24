@@ -250,6 +250,7 @@ pub struct SessionSummary {
     pub last_at: Option<i64>,
     pub role: i32,
     pub project: Option<String>,
+    pub working_directory: Option<String>,
     pub dispatched_by: String,
     /// Who created the session (row 9.5): the picker's actual conversation/job
     /// split, correct for all history unlike `dispatched_by` alone.
@@ -1242,7 +1243,7 @@ pub(crate) fn sessions(conn: &Connection) -> Result<Vec<SessionSummary>, Error> 
                  WHERE m.session_id = s.id AND m.kind = ?2),
                 s.role, s.project, coalesce(s.dispatched_by, ''), s.source,
                 coalesce(s.parent_session, ''), coalesce(s.disposition, 0),
-                coalesce(s.provider, ''), coalesce(s.model, '')
+                coalesce(s.provider, ''), coalesce(s.model, ''), s.working_directory
          FROM sessions s ORDER BY s.started_at, s.id",
     )?;
     let rows = stmt.query_map(rusqlite::params![Role::User as i32, KIND_MESSAGE], |row| {
@@ -1260,6 +1261,7 @@ pub(crate) fn sessions(conn: &Connection) -> Result<Vec<SessionSummary>, Error> 
             disposition: row.get(10)?,
             provider: row.get(11)?,
             model: row.get(12)?,
+            working_directory: row.get(13)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -3452,6 +3454,7 @@ mod tests {
                 last_at: None,
                 role: SessionRole::Unspecified as i32,
                 project: None,
+                working_directory: None,
                 dispatched_by: String::new(),
                 source: Source::User as i32,
                 parent_session: String::new(),

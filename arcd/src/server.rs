@@ -741,6 +741,17 @@ fn session_info(summary: &SessionSummary) -> SessionInfo {
         last_at: summary.last_at.map(timestamp),
         role: summary.role,
         project: summary.project.clone().unwrap_or_default(),
+        folder: summary
+            .working_directory
+            .as_deref()
+            .map(|dir| {
+                std::path::Path::new(dir)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(dir)
+                    .to_owned()
+            })
+            .unwrap_or_default(),
         dispatched_by: summary.dispatched_by.clone(),
         source: summary.source,
         parent_session: summary.parent_session.clone(),
