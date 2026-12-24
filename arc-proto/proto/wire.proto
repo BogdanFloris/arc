@@ -32,6 +32,7 @@ message SessionInfo {
   arc.v1.BranchMarked.Disposition disposition = 11;
   string provider = 12;
   string model = 13;
+  string folder = 14;
 }
 
 message ListSessions {}

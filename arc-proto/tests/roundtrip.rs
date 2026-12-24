@@ -357,6 +357,7 @@ fn server_frame_arms_round_trip() {
                 last_at: Some(ts()),
                 role: SessionRole::Executor as i32,
                 project: "arc".to_string(),
+                folder: "notes".to_owned(),
                 dispatched_by: "s-00".to_string(),
                 source: Source::User as i32,
                 parent_session: "s-parent".to_string(),
