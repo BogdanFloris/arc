@@ -91,6 +91,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View, tick: bool) {
                 Instant::now(),
             )
             .style(style);
+            if !live.running() {
+                view.live_row = None;
+            }
         }
         frame.render_widget(Paragraph::new(view.rows.clone()), area);
         draw_scrollbar(
@@ -423,12 +426,12 @@ fn live_line(
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let group = &transcript[live.first..];
     let index = now.duration_since(live.started).subsec_millis() / 100;
-    let glyph = if group[0].block.details() == Some(true) {
-        "▾"
-    } else {
-        FRAMES[usize::try_from(index).unwrap()]
+    let label = live.label(group, now).to_owned();
+    let marker = match (group[0].block.details(), live.running()) {
+        (Some(true), _) => Span::styled("▾", theme::DIM),
+        (_, false) => Span::styled("▸", theme::DIM),
+        (_, true) => Span::styled(FRAMES[usize::try_from(index).unwrap()], theme::ACCENT),
     };
-    let marker = Span::styled(glyph, theme::ACCENT);
     let steps = group
         .iter()
         .filter(|e| matches!(e.block, Block::Tool { .. }))
@@ -450,20 +453,21 @@ fn live_line(
     } else {
         String::new()
     };
-    let issues = if failed > 0 {
+    let last_failed = !live.running()
+        && matches!(
+            group.last().map(|e| &e.block),
+            Some(Block::Tool {
+                outcome: Some("error"),
+                ..
+            })
+        );
+    let issues = if failed > usize::from(last_failed) {
         format!("{failed} failed")
     } else {
         String::new()
     };
     let speaker = starts_arc(transcript, live.first);
-    activity_line(
-        marker,
-        live.label(group, now),
-        &issues,
-        &suffix,
-        width,
-        speaker,
-    )
+    activity_line(marker, &label, &issues, &suffix, width, speaker)
 }
 
 fn settled_line(group: &[Entry], open: bool, width: usize, speaker: bool) -> Line<'static> {
@@ -1682,6 +1686,93 @@ mod tests {
         app.on_net(result("b", ToolOutcome::Ok));
         assert!(label(&mut live, &app, 599).contains("Reading parser.rs"));
         assert!(label(&mut live, &app, 600).contains("Editing main.rs"));
+    }
+
+    #[test]
+    fn activity_tracks_summary_headings_without_promoting_body_text() {
+        use arc_proto::v1::ToolOutcome;
+        use serde_json::json;
+        use std::time::Duration;
+        let mut app = working_session();
+        app.on_net(NetEvent::Accepted {
+            session_id: "code".into(),
+        });
+        let mut view = View::default();
+        let mut frame = |app: &mut App, expected: &str| {
+            let text = plain_text(&render_view(app, 80, 16, &mut view, false));
+            let line = text
+                .lines()
+                .find(|s| s.contains(expected))
+                .unwrap_or_else(|| panic!("{expected} missing:\n{text}"));
+            println!("{}", line.trim_end());
+            assert!(!text.contains("Body text") && !text.contains("**"));
+        };
+        app.on_net(NetEvent::Reasoning("**Checking blank".into()));
+        frame(&mut app, "Thinking");
+        app.on_net(NetEvent::Reasoning(" lines**\n\nBody text.".into()));
+        frame(&mut app, "Checking blank lines");
+        app.on_net(NetEvent::Reasoning("\n\n### Testing the".into()));
+        frame(&mut app, "Checking blank lines");
+        app.on_net(NetEvent::Reasoning(" `parser`\nBody text.".into()));
+        let live = app.activity.as_mut().unwrap();
+        let later = std::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            live.label(&app.transcript[live.first..], later),
+            "Testing the parser"
+        );
+        app.on_net(tool("a", "bash", &json!({"command":"cargo test"})));
+        let live = app.activity.as_mut().unwrap();
+        assert_eq!(
+            live.label(
+                &app.transcript[live.first..],
+                later + Duration::from_secs(1)
+            ),
+            "Testing the parser"
+        );
+        frame(&mut app, "Testing the parser");
+        app.on_net(result("a", ToolOutcome::Ok));
+        frame(&mut app, "▸ Ran tests");
+        app.on_net(NetEvent::Delta("Passed.".into()));
+        app.on_net(NetEvent::Reasoning(
+            "Body text.\n\n[Reasoning redacted]".into(),
+        ));
+        frame(&mut app, "Thinking");
+        app.on_net(tool("b", "read", &json!({"path":"src/parser.rs"})));
+        frame(&mut app, "Reading parser.rs");
+    }
+
+    #[test]
+    fn activity_pauses_on_the_result_until_the_next_call() {
+        use arc_proto::v1::ToolOutcome;
+        use serde_json::json;
+        let mut app = working_session();
+        app.on_net(NetEvent::Accepted {
+            session_id: "code".into(),
+        });
+        let mut view = View::default();
+        app.on_net(tool("a", "read", &json!({"path":"src/parser.rs"})));
+        let mut frame = |app: &mut App, expected: &str, moving: bool| {
+            let text = plain_text(&render_view(app, 80, 16, &mut view, false));
+            let line = text
+                .lines()
+                .find(|s| s.contains(expected))
+                .unwrap_or_else(|| panic!("{expected} missing:\n{text}"));
+            println!("{}", line.trim_end());
+            assert_eq!(view.animating(), moving);
+            assert!(!text.contains("Waiting for reply"));
+        };
+        frame(&mut app, "Reading parser.rs", true);
+        app.on_net(result("a", ToolOutcome::Ok));
+        frame(&mut app, "▸ Read parser.rs", false);
+        app.on_net(tool("b", "bash", &json!({"command":"cargo test"})));
+        frame(&mut app, "Running tests", true);
+        app.on_net(result("b", ToolOutcome::Ok));
+        frame(&mut app, "▸ Ran tests", false);
+        app.on_net(tool("c", "read", &json!({"path":"missing.rs"})));
+        app.on_net(result("c", ToolOutcome::Error));
+        frame(&mut app, "▸ Failed while reading missing.rs", false);
+        app.on_net(NetEvent::Delta("Not found.".into()));
+        frame(&mut app, "▸ Read 1 file, ran tests · 1 failed", false);
     }
 
     #[test]

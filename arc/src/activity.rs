@@ -7,7 +7,7 @@ pub struct Live {
     pub first: usize,
     pub started: Instant,
     since: Instant,
-    current: Option<usize>,
+    current: Option<(usize, usize)>,
     label: String,
 }
 
@@ -23,10 +23,11 @@ impl Live {
         }
     }
 
+    pub fn running(&self) -> bool {
+        self.current.is_some()
+    }
+
     pub fn label(&mut self, group: &[Entry], now: Instant) -> &str {
-        if !self.label.is_empty() && now.duration_since(self.since) < Duration::from_millis(600) {
-            return &self.label;
-        }
         // The daemon announces a whole batch before executing it in order.
         let current = group.iter().position(|e| {
             matches!(
@@ -34,29 +35,113 @@ impl Live {
                 Block::Tool { outcome: None, .. } | Block::Thought { done: false, .. }
             )
         });
-        if self.label.is_empty() || self.current != current {
-            self.current = current;
+        let Some(i) = current else {
+            self.current = None;
+            self.label = last_result(group);
+            return &self.label;
+        };
+        // A heading may finish streaming without a new block arriving.
+        let size = match &group[i].block {
+            Block::Thought { text, .. } => text.len(),
+            _ => 0,
+        };
+        if self.current == Some((i, size))
+            || (self.running()
+                && self.label != "Thinking"
+                && now.duration_since(self.since) < Duration::from_millis(600))
+        {
+            return &self.label;
+        }
+        self.current = Some((i, size));
+        let heading = group[..=i]
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.block {
+                Block::Thought { text, done, .. } => Some((text, *done)),
+                _ => None,
+            })
+            .and_then(|(text, done)| summary_heading(text, done));
+        let next = heading.unwrap_or_else(|| match &group[i].block {
+            Block::Tool { name, args, .. } => action(name, args, false),
+            _ => "Thinking".into(),
+        });
+        if self.label != next {
+            self.label = next;
             self.since = now;
-            self.label = match current.map(|i| &group[i].block) {
-                Some(Block::Tool { name, args, .. }) => action(name, args),
-                Some(Block::Thought { .. }) => "Thinking".into(),
-                _ => "Waiting for reply".into(),
-            };
         }
         &self.label
     }
 }
 
-fn action(name: &str, args: &str) -> String {
+// Only a standalone heading, never an arbitrary excerpt from the body.
+fn summary_heading(text: &str, done: bool) -> Option<String> {
+    text.rsplit('\n').enumerate().find_map(|(index, line)| {
+        let line = line.trim();
+        let title = if let Some(rest) = line.strip_prefix("**") {
+            rest.strip_suffix("**")?
+        } else {
+            if index == 0 && !done {
+                return None;
+            }
+            let (hashes, title) = line.split_once(' ')?;
+            if hashes.len() > 6 || !hashes.chars().all(|c| c == '#') {
+                return None;
+            }
+            title
+        };
+        let title = title.trim().trim_end_matches(':');
+        if title.contains(['*', '[', ']', '<', '>', '|']) || title.chars().any(char::is_control) {
+            return None;
+        }
+        let title = title.replace('`', "");
+        ((2..=10).contains(&title.split_whitespace().count()) && title.chars().count() <= 80)
+            .then_some(title)
+    })
+}
+
+fn last_result(group: &[Entry]) -> String {
+    for entry in group.iter().rev() {
+        if let Block::Tool {
+            name,
+            args,
+            outcome,
+            ..
+        } = &entry.block
+        {
+            return match outcome {
+                Some("ok") => action(name, args, true),
+                Some("error") => {
+                    let mut label = action(name, args, false);
+                    label[..1].make_ascii_lowercase();
+                    format!("Failed while {label}")
+                }
+                _ => format!("Unknown outcome: {}", name.replace('_', " ")),
+            };
+        }
+    }
+    "Thought".into()
+}
+
+fn action(name: &str, args: &str, done: bool) -> String {
+    let verb = |active, past| if done { past } else { active };
     if name == "bash" {
-        return shell_action(args).0.into();
+        let (active, past) = shell_action(args);
+        if !done {
+            return active.into();
+        }
+        let mut label = if past == "ran" { "ran a command" } else { past }.to_owned();
+        label[..1].make_ascii_uppercase();
+        return label;
     }
     let args = serde_json::from_str::<serde_json::Value>(args).unwrap_or_default();
     let field = |key: &str| args[key].as_str();
     let (verb, path) = match name {
-        "read" => ("Reading", field("path").or_else(|| field("file_path"))),
+        "read" => (
+            verb("Reading", "Read"),
+            field("path").or_else(|| field("file_path")),
+        ),
         "apply_patch" => (
-            "Editing",
+            verb("Editing", "Edited"),
             field("input").and_then(|s| {
                 s.lines().find_map(|line| {
                     line.strip_prefix("*** ")?
@@ -65,13 +150,17 @@ fn action(name: &str, args: &str) -> String {
                 })
             }),
         ),
-        "memory_read" => ("Reading memory", field("id")),
-        "memory_write" => ("Updating memory", field("id")),
-        "memory_delete" => ("Removing memory", field("id")),
-        "session_read" => return "Reading conversation".into(),
-        "session_search" => return "Searching conversations".into(),
-        "web_search" | "google_search" => return "Searching the web".into(),
-        _ => return format!("Running {}", name.replace('_', " ")),
+        "memory_read" => (verb("Reading memory", "Read memory"), field("id")),
+        "memory_write" => (verb("Updating memory", "Updated memory"), field("id")),
+        "memory_delete" => (verb("Removing memory", "Removed memory"), field("id")),
+        "session_read" => return verb("Reading conversation", "Read conversation").into(),
+        "session_search" => {
+            return verb("Searching conversations", "Searched conversations").into();
+        }
+        "web_search" | "google_search" => {
+            return verb("Searching the web", "Searched the web").into();
+        }
+        _ => return format!("{} {}", verb("Running", "Ran"), name.replace('_', " ")),
     };
     match path.and_then(|p| Path::new(p).file_name()?.to_str()) {
         Some(file) => format!("{verb} {file}"),
@@ -89,7 +178,7 @@ fn shell_action(args: &str) -> (&'static str, &'static str) {
             continue;
         };
         return match program.rsplit('/').next().unwrap_or_default() {
-            "cd" | "export" => continue,
+            "cd" | "export" | "set" => continue,
             "rg" | "grep" | "find" | "fd" => ("Searching files", "searched files"),
             "ls" | "tree" => ("Listing files", "listed files"),
             "cat" | "head" | "tail" | "sed" => ("Inspecting files", "inspected files"),
