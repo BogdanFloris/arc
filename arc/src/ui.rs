@@ -313,18 +313,6 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
                     out.push(Line::styled(elide(&line, width), theme::DIM));
                 }
             }
-            Block::Cost {
-                input_tokens,
-                output_tokens,
-                seconds,
-            } => {
-                let text = format!(
-                    "{} in · {} out · {seconds:.1}s",
-                    format_tokens(u64::from(*input_tokens)),
-                    format_tokens(u64::from(*output_tokens)),
-                );
-                out.push(Line::styled(text, theme::DIM));
-            }
             Block::StepCapped => {
                 out.push(Line::styled(
                     "stopped at the step cap — say continue to keep going",
@@ -1340,14 +1328,12 @@ fn draw_models(frame: &mut Frame, full: Rect, models: &crate::app::Models) {
 
 const HELP: &[&str] = &[
     "Enter       send or steer · Ctrl-J newline",
-    "Esc / i     normal / insert · Esc twice stops",
+    "Esc         stop in normal mode · twice in insert",
     "Tab         model and thinking (:model)",
     "U           usage and streaming (:status)",
-    "cw / dw     change / delete a word in the draft",
-    "cc / dd     change / delete the draft line",
     "Ctrl-P      sessions · Ctrl-N new",
-    "j / k       scroll · / search · v select · y copy",
-    "v then o or click    toggle steps · Ctrl-O all",
+    "v           o or click to toggle steps · Ctrl-O all",
+    "y / Y       copy last reply / conversation",
     ":attach     add an image by path",
     ":compact    summarize older messages",
     "Ctrl-C      quit",
@@ -2080,6 +2066,10 @@ mod tests {
         app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Char('?')));
         let text = plain_text(&rendered(&mut app));
-        assert!(text.contains(":model") && text.contains(":compact"));
+        println!("{text}");
+        assert!(
+            text.contains(":model") && text.contains(":compact") && text.contains("toggle steps")
+        );
+        assert!(!text.contains("cw / dw") && !text.contains("cc / dd"));
     }
 }

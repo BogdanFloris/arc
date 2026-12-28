@@ -171,11 +171,6 @@ pub enum Block {
         content: String,
         open: bool,
     },
-    Cost {
-        input_tokens: u32,
-        output_tokens: u32,
-        seconds: f32,
-    },
     StepCapped,
     Sources(Vec<(String, String)>),
 }
@@ -1828,11 +1823,10 @@ impl App {
             }
             NetEvent::End {
                 partial,
-                input_tokens,
-                output_tokens,
                 step_capped,
                 grounding_json,
                 queued,
+                ..
             } => {
                 self.live_streams = self.live_streams.saturating_sub(1);
                 if queued {
@@ -1849,16 +1843,7 @@ impl App {
                     *p = partial;
                 }
                 let sources = self.cite_last_reply(&grounding_json);
-                let elapsed = self.turn_started.take().map(|since| since.elapsed());
-                if let Some(elapsed) = elapsed {
-                    if input_tokens != 0 || output_tokens != 0 {
-                        self.push_block(Block::Cost {
-                            input_tokens,
-                            output_tokens,
-                            seconds: elapsed.as_secs_f32(),
-                        });
-                    }
-                }
+                self.turn_started = None;
                 if step_capped {
                     self.push_block(Block::StepCapped);
                 }
@@ -2281,7 +2266,6 @@ fn block_yank_text(block: &Block) -> Option<String> {
         Block::System(text) => Some(format!("system: {text}")),
         Block::Thought { .. }
         | Block::Tool { .. }
-        | Block::Cost { .. }
         | Block::Note(_)
         | Block::StepCapped
         | Block::Sources(_)
@@ -2646,9 +2630,6 @@ fn history_blocks(entries: Vec<HistoryEntry>) -> Vec<Entry> {
     for entry in entries {
         match entry.entry {
             Some(history_entry::Entry::Message(message)) => {
-                let input_tokens = message.input_tokens;
-                let output_tokens = message.output_tokens;
-                let elapsed_ms = message.elapsed_ms;
                 let (text, sources) = match Role::try_from(message.role) {
                     Ok(Role::Assistant) if !message.content.is_empty() => {
                         cited(&message.content, &message.grounding_json)
@@ -2663,13 +2644,6 @@ fn history_blocks(entries: Vec<HistoryEntry>) -> Vec<Entry> {
                     blocks.push(Entry::from(block));
                     if is_arc && !sources.is_empty() {
                         blocks.push(Entry::from(Block::Sources(sources)));
-                    }
-                    if is_arc && (input_tokens != 0 || output_tokens != 0) {
-                        blocks.push(Entry::from(Block::Cost {
-                            input_tokens,
-                            output_tokens,
-                            seconds: elapsed_ms as f32 / 1000.0,
-                        }));
                     }
                 }
             }
@@ -3476,7 +3450,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_turn_appends_a_cost_block_with_the_reported_usage() {
+    fn usage_never_adds_a_row_to_live_or_reopened_turns() {
         let mut app = App::new();
         typed(&mut app, "hi");
         app.on_key(key(KeyCode::Enter));
@@ -3494,14 +3468,33 @@ mod tests {
             queued: false,
         });
 
-        assert!(matches!(
-            app.transcript.last().map(|entry| &entry.block),
-            Some(Block::Cost {
-                input_tokens: 2345,
-                output_tokens: 140,
-                ..
-            })
-        ));
+        let expected = [
+            Block::You("hi".into()),
+            Block::Arc {
+                text: "hello".into(),
+                partial: false,
+            },
+        ];
+        assert_eq!(app.block_contents(), expected);
+        assert_eq!(app.turn_elapsed_seconds(), None);
+
+        let message = HistoryMessage {
+            input_tokens: 2345,
+            output_tokens: 140,
+            elapsed_ms: 2700,
+            ..prose(Role::Assistant as i32, "hello", false)
+        };
+        app.on_net(NetEvent::History {
+            session_id: "s-1".into(),
+            entries: vec![
+                prose_entry(Role::User as i32, "hi", false),
+                HistoryEntry {
+                    seq: 2,
+                    entry: Some(history_entry::Entry::Message(message)),
+                },
+            ],
+        });
+        assert_eq!(app.block_contents(), expected);
     }
 
     #[test]
@@ -4821,7 +4814,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_stream_end_decrements_without_a_cost_block_or_touching_the_reply() {
+    fn a_queued_stream_end_decrements_without_touching_the_reply() {
         let mut app = App::new();
         typed(&mut app, "one");
         app.on_key(key(KeyCode::Enter));
@@ -4863,7 +4856,7 @@ mod tests {
                 },
                 Block::You("two".to_owned()),
             ],
-            "no Cost block, and the reply-in-progress is untouched"
+            "the reply-in-progress is untouched"
         );
     }
 
@@ -5053,11 +5046,6 @@ mod tests {
             content: "total 0".to_owned(),
             open: false,
         });
-        app.push_block(Block::Cost {
-            input_tokens: 10,
-            output_tokens: 20,
-            seconds: 1.0,
-        });
         app.push_block(Block::You("second question".to_owned()));
         app.push_block(Block::Arc {
             text: "second answer".to_owned(),
@@ -5084,7 +5072,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_y_yanks_the_whole_conversation_skipping_tools_and_costs() {
+    fn shift_y_yanks_the_whole_conversation_skipping_tools() {
         let mut app = conversation();
 
         let command = app.on_key(key(KeyCode::Char('Y')));
@@ -5215,7 +5203,11 @@ mod tests {
 
         app.on_key(ctrl('n'));
         assert!(app.searching, "the prompt stays open");
-        assert_eq!(app.search_block(), Some(4), "first press lands newest");
+        assert_eq!(
+            app.transcript[app.search_block().unwrap()].block,
+            Block::You("second question".into()),
+            "first press lands on the newest match"
+        );
         assert_eq!(app.yank_note.as_deref(), Some("match 1/2"));
 
         app.on_key(ctrl('n'));
