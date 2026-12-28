@@ -2,7 +2,7 @@ mod words;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_core::client::TurnEvent;
 use arc_proto::v1::{
@@ -10,6 +10,8 @@ use arc_proto::v1::{
     Source, ToolOutcome, history_entry,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::activity::Live;
 
 pub const PAGE: usize = 10;
 
@@ -208,15 +210,20 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub block: Block,
+    pub elapsed: Option<Duration>,
 }
 
 impl From<Block> for Entry {
     fn from(block: Block) -> Self {
-        Self { block }
+        Self {
+            block,
+            elapsed: None,
+        }
     }
 }
 
 struct SuspendedTurn {
+    activity: Option<Live>,
     transcript: Vec<Entry>,
     live_streams: u32,
     pending_sends: u32,
@@ -229,6 +236,7 @@ struct SuspendedTurn {
 }
 
 pub struct App {
+    pub activity: Option<Live>,
     pub transcript: Vec<Entry>,
     pub show_details: bool,
     session_details: HashMap<String, bool>,
@@ -323,6 +331,7 @@ impl App {
     }
     pub fn new() -> Self {
         Self {
+            activity: None,
             transcript: Vec::new(),
             show_details: false,
             session_details: HashMap::new(),
@@ -389,13 +398,30 @@ impl App {
     }
 
     pub(super) fn push_block(&mut self, mut block: Block) {
-        set_details(&mut block, self.show_details);
+        if foldable(&block) {
+            let open = self
+                .transcript
+                .last()
+                .and_then(|entry| entry.block.details());
+            if open.is_none() && self.status == Status::Streaming {
+                self.activity = Some(Live::new(self.transcript.len()));
+            }
+            set_details(&mut block, open.unwrap_or(self.show_details));
+        } else {
+            self.settle_activity();
+        }
         self.transcript.push(block.into());
     }
 
+    fn settle_activity(&mut self) {
+        if let Some(live) = self.activity.take() {
+            self.finalize_thinking();
+            self.transcript[live.first].elapsed = Some(live.started.elapsed());
+        }
+    }
+
     /// A fault during a streaming reply goes above it.
-    fn push_fault(&mut self, mut fault: Block) {
-        set_details(&mut fault, self.show_details);
+    fn push_fault(&mut self, fault: Block) {
         let streaming_reply = self.live_streams > 0
             && matches!(
                 self.transcript.last().map(|entry| &entry.block),
@@ -405,7 +431,7 @@ impl App {
             let at = self.transcript.len() - 1;
             self.transcript.insert(at, fault.into());
         } else {
-            self.transcript.push(fault.into());
+            self.push_block(fault);
         }
     }
 
@@ -462,6 +488,7 @@ impl App {
             Overlay::SessionStatus => {}
             Overlay::Picker(_) => self.move_picker_selection(up),
             Overlay::None => {
+                self.details_held_focus = self.visual_boundary().or_else(|| self.search_block());
                 self.scroll_back = if up {
                     self.scroll_back.saturating_add(lines)
                 } else {
@@ -730,7 +757,7 @@ impl App {
                 return self.yank_last_reply();
             }
             KeyCode::Char('V') if self.status != Status::Streaming => self.enter_visual(false),
-            KeyCode::Char('v') if self.status != Status::Streaming => self.enter_visual(true),
+            KeyCode::Char('v') => self.enter_visual(true),
             KeyCode::Char('Y') if self.status != Status::Streaming => return self.yank_all(),
             KeyCode::Char(':') => {
                 self.cmd.clear();
@@ -765,7 +792,8 @@ impl App {
         };
         self.pending.clear();
         let last = if point {
-            self.current_foldable().unwrap_or(last)
+            self.current_foldable()
+                .map_or(last, |i| self.group_start(i))
         } else {
             last
         };
@@ -781,51 +809,69 @@ impl App {
         }
     }
 
-    fn is_visual_stop(block: &Block) -> bool {
-        matches!(
-            block,
-            Block::You(_) | Block::Arc { .. } | Block::Tool { .. } | Block::Thought { .. }
-        )
+    fn group_start(&self, mut at: usize) -> usize {
+        while at > 0
+            && foldable(&self.transcript[at].block)
+            && foldable(&self.transcript[at - 1].block)
+        {
+            at -= 1;
+        }
+        at
+    }
+
+    fn is_visual_stop(&self, i: usize) -> bool {
+        let block = &self.transcript[i].block;
+        matches!(block, Block::You(_) | Block::Arc { .. } | Block::System(_))
+            || (foldable(block) && (i == 0 || !foldable(&self.transcript[i - 1].block)))
     }
 
     fn step_point(&mut self, up: bool) {
-        let len = self.transcript.len();
-        let mut at = self.visual_boundary;
-        loop {
-            let next = if up {
-                at.checked_sub(1)
-            } else {
-                at.checked_add(1)
-            };
-            let Some(next) = next else {
-                return;
-            };
-            if next >= len {
-                return;
-            }
-            at = next;
-            if Self::is_visual_stop(&self.transcript[at].block) {
-                self.visual_boundary = at;
-                self.follow_point();
-                return;
-            }
-        }
-    }
-
-    fn jump_point(&mut self, to_end: bool) {
-        let found = if to_end {
-            self.transcript
-                .iter()
-                .rposition(|entry| Self::is_visual_stop(&entry.block))
+        let found = if up {
+            (0..self.visual_boundary)
+                .rev()
+                .find(|&i| self.is_visual_stop(i))
         } else {
-            self.transcript
-                .iter()
-                .position(|entry| Self::is_visual_stop(&entry.block))
+            (self.visual_boundary + 1..self.transcript.len()).find(|&i| self.is_visual_stop(i))
         };
         if let Some(at) = found {
             self.visual_boundary = at;
             self.follow_point();
         }
+    }
+
+    fn jump_point(&mut self, to_end: bool) {
+        let mut stops = (0..self.transcript.len()).filter(|&i| self.is_visual_stop(i));
+        if let Some(at) = if to_end {
+            stops.next_back()
+        } else {
+            stops.next()
+        } {
+            self.visual_boundary = at;
+            self.follow_point();
+        }
+    }
+
+    pub fn toggle_group(&mut self, at: usize) {
+        let Some(open) = self
+            .transcript
+            .get(at)
+            .and_then(|entry| entry.block.details())
+        else {
+            return;
+        };
+        let first = self.group_start(at);
+        for entry in self.transcript[first..]
+            .iter_mut()
+            .take_while(|e| foldable(&e.block))
+        {
+            set_details(&mut entry.block, !open);
+        }
+        self.restore_anchor = self.scroll_back > 0;
+        if self.visual_point {
+            self.visual_boundary = first;
+            self.follow_point();
+        }
+        self.details_held_focus = None;
     }
 
     fn on_visual(&mut self, code: KeyCode) -> Option<Command> {
@@ -847,14 +893,22 @@ impl App {
                 if self.visual_point {
                     self.step_point(false);
                 } else {
-                    self.visual_boundary = (self.visual_boundary + 1).min(self.visual_anchor);
+                    while self.visual_boundary < self.visual_anchor {
+                        self.visual_boundary += 1;
+                        if !same_group(
+                            &self.transcript[self.visual_boundary - 1],
+                            &self.transcript[self.visual_boundary],
+                        ) {
+                            break;
+                        }
+                    }
                 }
             }
             KeyCode::Char('k') => {
                 if self.visual_point {
                     self.step_point(true);
                 } else {
-                    self.visual_boundary = self.visual_boundary.saturating_sub(1);
+                    self.visual_boundary = self.group_start(self.visual_boundary.saturating_sub(1));
                 }
             }
             KeyCode::Char('G') => {
@@ -865,6 +919,7 @@ impl App {
                 }
             }
             KeyCode::Char('g') => self.pending.push('g'),
+            KeyCode::Char('o') => self.toggle_group(self.visual_boundary),
             KeyCode::Char('y') => return self.yank_visual(),
             _ => {}
         }
@@ -1378,6 +1433,7 @@ impl App {
                 self.suspended_turns.insert(
                     current.clone(),
                     SuspendedTurn {
+                        activity: self.activity.take(),
                         transcript: std::mem::take(&mut self.transcript),
                         live_streams: self.live_streams,
                         pending_sends: self.pending_sends,
@@ -1404,6 +1460,7 @@ impl App {
         self.streamed_chars = 0;
         self.status = self.idle_status();
         self.transcript.clear();
+        self.activity = None;
         self.viewport_anchor = None;
         self.restore_anchor = false;
         self.details_held_focus = None;
@@ -1418,6 +1475,7 @@ impl App {
         self.preserve_scroll = false;
         let session_id = session_id?;
         if let Some(turn) = self.suspended_turns.remove(&session_id) {
+            self.activity = turn.activity;
             self.transcript = turn.transcript;
             self.live_streams = turn.live_streams;
             self.pending_sends = turn.pending_sends;
@@ -1428,9 +1486,6 @@ impl App {
             self.status = Status::Streaming;
             for event in turn.events {
                 self.on_net(event);
-            }
-            for entry in &mut self.transcript {
-                set_details(&mut entry.block, self.show_details);
             }
             if self.status == Status::Streaming {
                 return None;
@@ -1629,9 +1684,31 @@ impl App {
                     return None;
                 }
                 let mut rebuilt = history_blocks(entries);
-                for entry in &mut rebuilt {
-                    set_details(&mut entry.block, self.show_details);
+                let overrides: HashMap<_, _> = self
+                    .transcript
+                    .iter()
+                    .filter_map(|e| match &e.block {
+                        Block::Tool { call_id, open, .. }
+                            if !call_id.is_empty() && *open != self.show_details =>
+                        {
+                            Some((call_id, *open))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for group in rebuilt.chunk_by_mut(same_group) {
+                    let show = group
+                        .iter()
+                        .find_map(|e| match &e.block {
+                            Block::Tool { call_id, .. } => overrides.get(call_id).copied(),
+                            _ => None,
+                        })
+                        .unwrap_or(self.show_details);
+                    for entry in group {
+                        set_details(&mut entry.block, show);
+                    }
                 }
+                self.activity = None;
                 // append-only rebuilds keep the selection valid
                 let appended_only = rebuilt.len() >= self.transcript.len()
                     && rebuilt
@@ -1765,6 +1842,7 @@ impl App {
                     return None;
                 }
                 self.finalize_thinking();
+                self.settle_activity();
                 if let Some(Block::Arc { partial: p, .. }) =
                     self.transcript.last_mut().map(|entry| &mut entry.block)
                 {
@@ -2276,8 +2354,21 @@ fn set_details(block: &mut Block, details: bool) {
     }
 }
 
-fn foldable(block: &Block) -> bool {
-    matches!(block, Block::Tool { .. } | Block::Thought { .. })
+impl Block {
+    pub fn details(&self) -> Option<bool> {
+        match self {
+            Self::Thought { open, .. } | Self::Tool { open, .. } => Some(*open),
+            _ => None,
+        }
+    }
+}
+
+pub fn same_group(a: &Entry, b: &Entry) -> bool {
+    foldable(&a.block) && foldable(&b.block)
+}
+
+pub fn foldable(block: &Block) -> bool {
+    block.details().is_some()
 }
 
 pub fn tool_summary(arguments_json: &str) -> String {

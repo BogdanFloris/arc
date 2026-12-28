@@ -9,6 +9,7 @@
     clippy::too_many_lines
 )]
 
+mod activity;
 mod app;
 mod herdr;
 mod markdown;
@@ -24,7 +25,8 @@ use anyhow::Result;
 use base64::Engine as _;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyEventKind, MouseButton, MouseEventKind,
 };
 use futures::StreamExt as _;
 use tokio::sync::mpsc;
@@ -61,7 +63,11 @@ async fn main() -> Result<()> {
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
     let mut reporter = herdr::Reporter::from_env();
     let result = run(terminal, url, reporter.as_mut()).await;
-    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
     ratatui::restore();
     let _ = crossterm::execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
     if let Some(reporter) = reporter {
@@ -126,6 +132,10 @@ async fn run(
     set_cursor_style(cursor);
 
     let mut clock = display_clock();
+    let mut usage_clock = tokio::time::interval(Duration::from_secs(1));
+    usage_clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut view = ui::View::default();
+    let mut tick = false;
 
     while !app.quit {
         if let Some(reporter) = reporter.as_deref_mut() {
@@ -143,13 +153,28 @@ async fn run(
             id.clone_from(&app.session_id);
             true
         });
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app, &mut view, tick))?;
+        tick = false;
         let status_open = matches!(app.overlay, app::Overlay::SessionStatus);
 
         let command = tokio::select! {
             key = keys.next() => match key {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => app.on_key(key),
                 Some(Ok(Event::Paste(text))) => app.on_paste(&text),
+                Some(Ok(Event::Mouse(mouse))) if app.mode == Mode::Visual => {
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) if app.overlay == app::Overlay::None => {
+                            if let Some(index) = view.group_at(mouse.column, mouse.row) {
+                                app.toggle_group(index);
+                            }
+                        }
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                            app.on_scroll(mouse.kind == MouseEventKind::ScrollUp, 3);
+                        }
+                        _ => continue,
+                    }
+                    None
+                }
                 Some(Ok(_)) => None,
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
@@ -173,7 +198,14 @@ async fn run(
                 },
                 None => anyhow::bail!("the connection task died"),
             },
-            _ = clock.tick(), if app.status == Status::Streaming => None,
+            _ = clock.tick(), if view.animating() && app.overlay == app::Overlay::None => {
+                tick = true;
+                None
+            },
+            _ = usage_clock.tick(), if status_open && app.status == Status::Streaming => {
+                tick = true;
+                None
+            },
         };
 
         if !status_open && matches!(app.overlay, app::Overlay::SessionStatus) {
@@ -188,6 +220,11 @@ async fn run(
             None => {}
         }
         if app.mode != cursor {
+            if app.mode == Mode::Visual {
+                crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
+            } else if cursor == Mode::Visual {
+                crossterm::execute!(std::io::stdout(), DisableMouseCapture)?;
+            }
             cursor = app.mode;
             set_cursor_style(cursor);
         }
@@ -196,7 +233,7 @@ async fn run(
 }
 
 fn display_clock() -> tokio::time::Interval {
-    let mut clock = tokio::time::interval(Duration::from_secs(1));
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
     // Idle time must not become a backlog of redraws.
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     clock
@@ -256,7 +293,7 @@ mod tests {
             tokio::time::advance(idle).await;
             assert!(clock.tick().now_or_never().is_some());
             assert!(clock.tick().now_or_never().is_none());
-            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::advance(Duration::from_millis(100)).await;
             assert!(clock.tick().now_or_never().is_some());
             assert!(clock.tick().now_or_never().is_none());
         }

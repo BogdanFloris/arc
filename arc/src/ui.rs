@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::time::Instant;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -7,12 +8,13 @@ use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as Panel, Borders, Clear, Paragraph};
 
-use crate::app::{App, Block, Mode, Overlay, Status, format_tokens};
-use crate::{markdown, theme};
+use crate::app::{App, Block, Entry, Mode, Overlay, Status, foldable, format_tokens};
+use crate::{activity, markdown, theme};
 
 const MARGIN: u16 = 2;
 
-const CONTINUATION: &str = "  ";
+const GUTTER: usize = 4;
+const INLINE_WIDTH: usize = 56 - 2 * MARGIN as usize;
 
 const GAP: u16 = 1;
 
@@ -27,7 +29,31 @@ const TAGLINE: &str = "autonomous robotic core";
 
 const MASTHEAD_FLOOR: u16 = 12;
 
-pub fn draw(frame: &mut Frame, app: &mut App) {
+#[derive(Default)]
+pub struct View {
+    area: Rect,
+    rows: Vec<Line<'static>>,
+    total: usize,
+    groups: Vec<(u16, usize)>,
+    live_row: Option<usize>,
+}
+
+impl View {
+    pub fn animating(&self) -> bool {
+        self.live_row.is_some()
+    }
+
+    pub fn group_at(&self, x: u16, y: u16) -> Option<usize> {
+        if x < self.area.x || x >= self.area.right() {
+            return None;
+        }
+        self.groups
+            .iter()
+            .find_map(|&(row, index)| (row == y).then_some(index))
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View, tick: bool) {
     let input_height = input_height(app, frame.area());
     let [transcript, gap, rule, input] = Layout::vertical([
         Constraint::Fill(1),
@@ -43,6 +69,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         && welcome.height >= MASTHEAD_FLOOR
         && usize::from(welcome.width) >= TAGLINE.len()
     {
+        *view = View::default();
         if app.overlay == Overlay::None {
             draw_masthead(frame, welcome, app);
         }
@@ -50,7 +77,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let [heading, body] =
             Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(transcript);
         draw_session_heading(frame, inset(heading), app);
-        draw_transcript(frame, inset(body), app);
+        let area = inset(body);
+        // Only a clock tick may reuse the previous viewport; all other events rebuild it.
+        if !tick || view.area != area {
+            layout_viewport(view, area, app);
+        }
+        if let (Some(row), Some(live)) = (view.live_row, &mut app.activity) {
+            let style = view.rows[row].style;
+            view.rows[row] = live_line(
+                live,
+                &app.transcript,
+                usize::from(area.width),
+                Instant::now(),
+            )
+            .style(style);
+        }
+        frame.render_widget(Paragraph::new(view.rows.clone()), area);
+        draw_scrollbar(
+            frame,
+            area,
+            view.total,
+            usize::from(area.height),
+            app.scroll_back,
+        );
     }
     draw_rule(frame, inset(rule), app);
     draw_input(frame, inset(input), app);
@@ -71,7 +120,7 @@ fn inset(area: Rect) -> Rect {
     }
 }
 
-fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
+fn layout_viewport(view: &mut View, area: Rect, app: &mut App) {
     let height = area.height as usize;
     let (lines, bounds) = transcript_layout(app, area.width as usize);
     let max_back = lines.len().saturating_sub(height);
@@ -115,8 +164,27 @@ fn draw_transcript(frame: &mut Frame, area: Rect, app: &mut App) {
             lines[i].clone()
         }
     }));
-    frame.render_widget(Paragraph::new(visible), area);
-    draw_scrollbar(frame, area, lines.len(), height, app.scroll_back);
+    view.rows = visible;
+    view.area = area;
+    view.total = lines.len();
+    view.groups.clear();
+    view.live_row = None;
+    for &i in &app.visible_blocks {
+        if !foldable(&app.transcript[i].block) || (i > 0 && bounds[i - 1] == bounds[i]) {
+            continue;
+        }
+        let stacked = usize::from(area.width) < INLINE_WIDTH && starts_arc(&app.transcript, i);
+        let from = bounds[i].0 + usize::from(stacked);
+        if !(start..end).contains(&from) {
+            continue;
+        }
+        let row = height - (end - from);
+        view.groups
+            .push((area.y + u16::try_from(row).unwrap_or_default(), i));
+        if app.activity.as_ref().is_some_and(|live| live.first == i) {
+            view.live_row = Some(row);
+        }
+    }
 }
 
 // keeps the boundary block's first line on screen
@@ -175,40 +243,34 @@ fn draw_scrollbar(frame: &mut Frame, area: Rect, total: usize, height: usize, sc
     }
 }
 
+fn starts_arc(entries: &[Entry], i: usize) -> bool {
+    i == 0
+        || !matches!(
+            entries[i - 1].block,
+            Block::Arc { .. } | Block::Tool { .. } | Block::Thought { .. }
+        )
+}
+
 // rendered lines, plus each block's (start, end) line range
 fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let mut out = Vec::new();
     let mut bounds = Vec::with_capacity(app.transcript.len());
     let last = app.transcript.len().saturating_sub(1);
-    let mut previous: Option<&Block> = None;
-    for (i, block) in app.transcript.iter().map(|entry| &entry.block).enumerate() {
-        let grouped = activity(block) && previous.is_some_and(activity);
-        if !(out.is_empty() || grouped) {
+    for group in app.transcript.chunk_by(crate::app::same_group) {
+        let i = bounds.len();
+        if !out.is_empty() {
             out.push(Line::default());
         }
-        previous = Some(block);
         let block_start = out.len();
-        match block {
-            Block::You(text) => {
-                out.push(Line::styled("you", theme::DIM));
-                push_wrapped(&mut out, text, width, theme::PLAIN);
-            }
-            Block::System(text) => {
-                out.push(Line::styled("system", theme::DIM));
-                push_wrapped(&mut out, text, width, theme::DIM);
-            }
-            Block::Arc { text, partial } => {
-                out.push(Line::styled("arc", theme::ACCENT));
-                let streaming = i == last && app.status == Status::Streaming;
-                let text = if streaming {
-                    format!("{text}_")
-                } else {
-                    text.clone()
-                };
-                out.extend(markdown::render(&text, width, theme::PLAIN));
-                if *partial {
-                    out.push(Line::styled("-- cut --", theme::CUT));
-                }
+        match &group[0].block {
+            block @ (Block::You(_) | Block::System(_) | Block::Arc { .. }) => {
+                prose(
+                    &mut out,
+                    block,
+                    width,
+                    i == last && app.status == Status::Streaming,
+                    starts_arc(&app.transcript, i),
+                );
             }
             Block::Fault { code, msg } => {
                 out.push(Line::styled(format!("! {code}"), theme::ERROR));
@@ -217,70 +279,24 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
             Block::Note(text) => {
                 out.push(Line::styled(format!("-- {text} --"), theme::CUT));
             }
-            Block::Thought {
-                text,
-                seconds,
-                done,
-                open,
-            } => {
-                let fold = if *open { '-' } else { '+' };
-                let clock = if *done {
-                    format!("{fold} thought for {seconds}s")
-                } else {
-                    format!("{fold} thinking {seconds}s")
-                };
-                out.push(Line::styled(clock, theme::DIM));
-                if *open {
-                    push_wrapped(&mut out, text, width, theme::DIM);
+            Block::Thought { open, .. } | Block::Tool { open, .. } => {
+                let speaker = starts_arc(&app.transcript, i);
+                if speaker && width < INLINE_WIDTH {
+                    out.push(Line::styled("arc", theme::ACCENT));
                 }
-            }
-            Block::Tool {
-                name,
-                args,
-                outcome,
-                content,
-                open,
-                ..
-            } => {
-                let state = outcome.unwrap_or("running");
-                let fold = if *open { "−" } else { "+" };
-                let suffix = format!(" · {state}");
-                let header = if *open {
-                    format!("{fold} {name}")
+                let header = out.len();
+                if app.activity.as_ref().is_some_and(|live| live.first == i) {
+                    out.push(Line::default());
                 } else {
-                    let summary =
-                        crate::app::tool_activity(args, content).replace(['\n', '\r'], " ");
-                    format!("{fold} {name} {summary}")
-                };
-                out.push(Line::from(vec![
-                    Span::styled(
-                        elide(
-                            header.trim_end(),
-                            width.saturating_sub(suffix.chars().count()),
-                        ),
-                        theme::DIM,
-                    ),
-                    Span::styled(
-                        suffix,
-                        if *outcome == Some("error") {
-                            theme::ERROR
-                        } else {
-                            theme::DIM
-                        },
-                    ),
-                ]));
+                    out.push(settled_line(group, *open, width, speaker));
+                }
                 if *open {
-                    push_tool_input(&mut out, name, args, width);
-                    let completion = outcome.map(|state| tool_completion(name, state, content));
-                    let output = completion
-                        .as_ref()
-                        .map_or(content.as_str(), |(_, text)| *text);
-                    if outcome.is_some() || !output.is_empty() {
-                        out.push(Line::styled("Output", theme::DIM));
-                        push_literal(&mut out, output, width);
+                    let inset = if width >= INLINE_WIDTH { GUTTER + 2 } else { 0 };
+                    for entry in group {
+                        details(&mut out, &entry.block, width - inset);
                     }
-                    if let Some((status, _)) = completion {
-                        out.push(Line::styled(format!("Status: {status}"), theme::DIM));
+                    for line in &mut out[header + 1..] {
+                        line.spans.insert(0, Span::raw(" ".repeat(inset)));
                     }
                 }
             }
@@ -313,17 +329,194 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
                 ));
             }
         }
-        bounds.push((block_start, out.len()));
+        bounds.resize(i + group.len(), (block_start, out.len()));
     }
     (out, bounds)
 }
 
-fn activity(block: &Block) -> bool {
-    matches!(block, Block::Thought { .. } | Block::Tool { .. })
+fn prose(out: &mut Vec<Line<'static>>, block: &Block, width: usize, streaming: bool, starts: bool) {
+    let inline = width >= INLINE_WIDTH && !matches!(block, Block::System(_));
+    let width = if inline { width - GUTTER - 2 } else { width };
+    let first = out.len();
+    let (speaker, style) = match block {
+        Block::You(text) => {
+            push_wrapped(out, text, width, theme::STRONG);
+            ("you", theme::DIM.remove_modifier(Modifier::BOLD))
+        }
+        Block::System(text) => {
+            push_wrapped(out, text, width, theme::DIM);
+            ("system", theme::DIM)
+        }
+        Block::Arc { text, partial } => {
+            if streaming {
+                out.extend(markdown::render(&format!("{text}_"), width, theme::PLAIN));
+            } else {
+                out.extend(markdown::render(text, width, theme::PLAIN));
+            }
+            if *partial {
+                out.push(Line::styled("-- cut --", theme::CUT));
+            }
+            (if starts { "arc" } else { "" }, theme::ACCENT)
+        }
+        _ => unreachable!(),
+    };
+    if !inline {
+        if !speaker.is_empty() {
+            out.insert(first, Line::styled(speaker, style));
+        }
+        return;
+    }
+    if first == out.len() {
+        out.push(Line::default());
+    }
+    for (i, line) in out[first..].iter_mut().enumerate() {
+        let label = if i == 0 { speaker } else { "" };
+        line.spans
+            .insert(0, Span::styled(format!("{label:>GUTTER$}  "), style));
+    }
+}
+
+fn activity_line(
+    marker: Span<'static>,
+    label: &str,
+    issues: &str,
+    suffix: &str,
+    width: usize,
+    speaker: bool,
+) -> Line<'static> {
+    let mut line = Line::default();
+    if width >= INLINE_WIDTH {
+        let name = if speaker { "arc" } else { "" };
+        line.push_span(Span::styled(format!("{name:>GUTTER$}  "), theme::ACCENT));
+    }
+    line.push_span(marker);
+    line.push_span(" ");
+    let mut room = width.saturating_sub(line.width());
+    let sep = if !issues.is_empty() && !label.is_empty() {
+        " · "
+    } else {
+        ""
+    };
+    room = room.saturating_sub(issues.chars().count() + sep.chars().count());
+    let trailing = !suffix.is_empty() && room >= 16 + suffix.len();
+    if trailing {
+        room -= suffix.len() + 2;
+    }
+    let label = label.replace(['\r', '\n', '\t'], " ");
+    line.push_span(Span::styled(elide(&label, room), theme::DIM));
+    if !issues.is_empty() {
+        line.push_span(Span::styled(format!("{sep}{issues}"), theme::ERROR));
+    }
+    if trailing {
+        line.push_span(" ".repeat(width.saturating_sub(line.width() + suffix.len())));
+        line.push_span(Span::styled(suffix.to_owned(), theme::DIM));
+    }
+    line
+}
+
+fn live_line(
+    live: &mut activity::Live,
+    transcript: &[Entry],
+    width: usize,
+    now: Instant,
+) -> Line<'static> {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let group = &transcript[live.first..];
+    let index = now.duration_since(live.started).subsec_millis() / 100;
+    let glyph = if group[0].block.details() == Some(true) {
+        "▾"
+    } else {
+        FRAMES[usize::try_from(index).unwrap()]
+    };
+    let marker = Span::styled(glyph, theme::ACCENT);
+    let steps = group
+        .iter()
+        .filter(|e| matches!(e.block, Block::Tool { .. }))
+        .count();
+    let failed = group
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.block,
+                Block::Tool {
+                    outcome: Some("error"),
+                    ..
+                }
+            )
+        })
+        .count();
+    let suffix = if steps > 1 {
+        format!("{steps} steps")
+    } else {
+        String::new()
+    };
+    let issues = if failed > 0 {
+        format!("{failed} failed")
+    } else {
+        String::new()
+    };
+    let speaker = starts_arc(transcript, live.first);
+    activity_line(
+        marker,
+        live.label(group, now),
+        &issues,
+        &suffix,
+        width,
+        speaker,
+    )
+}
+
+fn settled_line(group: &[Entry], open: bool, width: usize, speaker: bool) -> Line<'static> {
+    let (label, issues) = activity::summary(group);
+    let time = match group[0].elapsed.map(|d| d.as_secs()) {
+        None | Some(0) => String::new(),
+        Some(s) if s < 60 => format!("~{s}s"),
+        Some(s) if s % 60 == 0 => format!("~{}m", s / 60),
+        Some(s) => format!("~{}m{}s", s / 60, s % 60),
+    };
+    let marker = Span::styled(if open { "▾" } else { "▸" }, theme::DIM);
+    activity_line(marker, &label, &issues, &time, width, speaker)
+}
+
+fn details(out: &mut Vec<Line<'static>>, block: &Block, width: usize) {
+    match block {
+        Block::Thought { text, done, .. } => {
+            let label = if *done { "Thought" } else { "Thinking" };
+            out.push(Line::styled(label, theme::DIM));
+            push_wrapped(out, text, width, theme::DIM);
+        }
+        Block::Tool {
+            name,
+            args,
+            outcome,
+            content,
+            ..
+        } => {
+            let mut heading = name.clone();
+            if matches!(name.as_str(), "web_search" | "google_search") {
+                heading.push(' ');
+                heading.push_str(&crate::app::tool_activity(args, content));
+            }
+            out.push(Line::styled(elide(&heading, width), theme::DIM));
+            push_tool_input(out, name, args, width);
+            if let Some(state) = outcome {
+                let (status, output) = tool_completion(name, state, content);
+                out.push(Line::styled("Output", theme::DIM));
+                push_literal(out, output, width);
+                let style = if *state == "error" {
+                    theme::ERROR
+                } else {
+                    theme::DIM
+                };
+                out.push(Line::styled(format!("Status: {status}"), style));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn push_wrapped(out: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
-    let options = textwrap::Options::new(width.max(2)).subsequent_indent(CONTINUATION);
+    let options = textwrap::Options::new(width.max(2));
     for paragraph in text.split('\n') {
         if paragraph.is_empty() {
             out.push(Line::default());
@@ -800,7 +993,11 @@ fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
         }
         _ if app.searching => ("search", theme::ACCENT, "Enter search · Esc cancel"),
         Mode::Cmd => ("command", theme::ACCENT, "Enter run · Esc cancel"),
-        Mode::Visual => ("visual", theme::VISUAL, "j/k select · y yank · Esc back"),
+        Mode::Visual => (
+            "visual",
+            theme::VISUAL,
+            "o toggle · j/k select · y yank · Esc back",
+        ),
         Mode::Normal => ("normal", theme::NORMAL, draft_hints("i insert · ? help")),
         Mode::Insert => (
             "insert",
@@ -1146,6 +1343,7 @@ const HELP: &[&str] = &[
     "cc / dd     change / delete the draft line",
     "Ctrl-P      sessions · Ctrl-N new",
     "j / k       scroll · / search · v select · y copy",
+    "v then o or click    toggle steps · Ctrl-O all",
     ":attach     add an image by path",
     ":compact    summarize older messages",
     "Ctrl-C      quit",
@@ -1177,10 +1375,20 @@ fn draw_help(frame: &mut Frame, app: &mut App, full: Rect) {
 }
 
 fn elide(text: &str, room: usize) -> String {
-    if text.chars().count() <= room {
+    if room == 0 {
+        return String::new();
+    }
+    if textwrap::core::display_width(text) <= room {
         return text.to_owned();
     }
-    let cut: String = text.chars().take(room.saturating_sub(1)).collect();
+    let mut width = 0;
+    let cut: String = text
+        .chars()
+        .take_while(|c| {
+            width += textwrap::core::display_width(c.encode_utf8(&mut [0; 4]));
+            width < room
+        })
+        .collect();
     format!("{}…", cut.trim_end())
 }
 
@@ -1235,7 +1443,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    use super::draw;
+    use super::{View, draw};
     use crate::app::{App, Block, Command, NetEvent, Overlay, Picker};
 
     fn rendered(app: &mut App) -> ratatui::buffer::Buffer {
@@ -1243,9 +1451,21 @@ mod tests {
     }
 
     fn rendered_at(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        render_view(app, width, height, &mut View::default(), false)
+    }
+
+    fn render_view(
+        app: &mut App,
+        width: u16,
+        height: u16,
+        view: &mut View,
+        tick: bool,
+    ) -> ratatui::buffer::Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("terminal");
-        terminal.draw(|frame| draw(frame, app)).expect("draw");
+        terminal
+            .draw(|frame| draw(frame, app, view, tick))
+            .expect("draw");
         terminal.backend().buffer().clone()
     }
 
@@ -1328,6 +1548,223 @@ mod tests {
         app.sessions.push(info);
         app.transcript = vec![Block::You("hello".to_owned()).into()];
         app
+    }
+
+    fn tool(id: &str, name: &str, args: &serde_json::Value) -> NetEvent {
+        NetEvent::ToolStarted {
+            call_id: id.into(),
+            name: name.into(),
+            arguments_json: args.to_string(),
+        }
+    }
+
+    fn result(id: &str, outcome: arc_proto::v1::ToolOutcome) -> NetEvent {
+        NetEvent::ToolEnded {
+            call_id: id.into(),
+            outcome: outcome as i32,
+            content: "sample output".into(),
+        }
+    }
+
+    #[test]
+    fn activity_keeps_progress_separate_and_clicks_match_padded_rows() {
+        use arc_proto::v1::ToolOutcome;
+        use serde_json::json;
+        let mut app = working_session();
+        app.sessions[0].title = "Fix the parser".into();
+        app.transcript[0].block = Block::You("Why does the parser skip blank lines?".into());
+        app.on_net(NetEvent::Accepted {
+            session_id: "code".into(),
+        });
+        app.on_net(NetEvent::Reasoning("Read the parsing loop".into()));
+        app.on_net(tool("a", "read", &json!({"path":"src/parser.rs"})));
+        app.on_net(result("a", ToolOutcome::Ok));
+        app.on_net(NetEvent::Delta(
+            "The loop skips empty strings. I'll check the tests.".into(),
+        ));
+        app.on_net(tool(
+            "b",
+            "bash",
+            &json!({"command":"cd parser && cargo test"}),
+        ));
+        app.on_net(tool("c", "read", &json!({"path":"tests/lines.rs"})));
+        let mut view = View::default();
+        let live = plain_text(&render_view(&mut app, 80, 18, &mut view, false));
+        println!("{live}");
+        assert!(view.animating());
+        assert!(live.contains("Running tests") && live.contains("2 steps"));
+        assert!(!live.contains("cargo test") && !live.contains("Read the parsing loop"));
+        assert!(live.contains("   arc  ▸ Read 1 file") && live.contains("        The loop"));
+        let row = u16::try_from(
+            live.lines()
+                .position(|s| s.contains("Running tests"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(view.group_at(9, row), Some(4));
+        assert_eq!(view.group_at(9, row - 1), None);
+        let cached = plain_text(&render_view(&mut app, 80, 18, &mut view, true));
+        assert!(cached.contains("        The loop") && cached.contains("Running tests"));
+        app.scroll_back = 4;
+        render_view(&mut app, 80, 10, &mut view, false);
+        assert!(!view.animating());
+        app.scroll_back = 0;
+        let narrow = plain_text(&render_view(&mut app, 48, 18, &mut view, true));
+        println!("{narrow}");
+        assert!(narrow.lines().any(|l| l.trim() == "you"));
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('v')));
+        app.on_key(key(KeyCode::Char('o')));
+        let opened = plain_text(&rendered(&mut app));
+        assert!(opened.contains("cargo test") && !opened.contains("Read the parsing loop"));
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.visual_boundary(), Some(3));
+        app.toggle_group(4);
+        assert!(!plain_text(&rendered(&mut app)).contains("cargo test"));
+        app.on_key(key(KeyCode::Esc));
+        app.on_net(result("b", ToolOutcome::Error));
+        app.on_net(result("c", ToolOutcome::Ok));
+        app.on_net(NetEvent::Delta(
+            "The blank-line test fails on the early return.".into(),
+        ));
+        app.on_net(NetEvent::End {
+            partial: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            step_capped: false,
+            grounding_json: String::new(),
+            queued: false,
+        });
+        let settled = plain_text(&render_view(&mut app, 80, 18, &mut view, false));
+        println!("{settled}");
+        assert!(!view.animating());
+        assert_eq!(settled.matches('▸').count(), 2);
+        assert!(
+            settled.contains("▸ Read 1 file · 1 failed")
+                && settled.contains("        The blank-line")
+        );
+        app.on_key(key(KeyCode::Char('/')));
+        app.on_paste("empty strings");
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.search_block(), Some(3));
+        app.on_key(key(KeyCode::Esc));
+        let Some(Command::Yank(all)) = app.on_key(key(KeyCode::Char('Y'))) else {
+            panic!("yank")
+        };
+        assert!(all.contains("empty strings") && !all.contains("cargo test"));
+    }
+
+    #[test]
+    fn activity_dwell_shows_only_the_latest_pending_step() {
+        use arc_proto::v1::ToolOutcome;
+        use serde_json::json;
+        use std::time::Duration;
+        let mut app = working_session();
+        app.on_net(NetEvent::Accepted {
+            session_id: "code".into(),
+        });
+        app.on_net(tool("a", "read", &json!({"path":"src/parser.rs"})));
+        app.on_net(tool("b", "bash", &json!({"command":"printf hidden"})));
+        app.on_net(tool(
+            "c",
+            "apply_patch",
+            &json!({"input":"*** Begin Patch\n*** Update File: src/main.rs"}),
+        ));
+        let mut live = app.activity.take().unwrap();
+        let start = live.started;
+        let label = |live: &mut crate::activity::Live, app: &App, ms| {
+            super::live_line(live, &app.transcript, 72, start + Duration::from_millis(ms))
+                .to_string()
+        };
+        assert!(label(&mut live, &app, 0).starts_with(" arc  ⠋ Reading parser.rs"));
+        app.on_net(result("a", ToolOutcome::Ok));
+        assert!(label(&mut live, &app, 100).starts_with(" arc  ⠙ Reading parser.rs"));
+        app.on_net(result("b", ToolOutcome::Ok));
+        assert!(label(&mut live, &app, 599).contains("Reading parser.rs"));
+        assert!(label(&mut live, &app, 600).contains("Editing main.rs"));
+    }
+
+    #[test]
+    fn activity_stays_in_place_on_completion_and_steering() {
+        use arc_proto::v1::ToolOutcome;
+        use serde_json::json;
+        for width in [32, 55, 56, 100] {
+            let mut app = working_session();
+            app.on_net(NetEvent::Accepted {
+                session_id: "code".into(),
+            });
+            app.on_net(tool("a", "read", &json!({"path":"src/parser.rs"})));
+            let mut view = View::default();
+            let live = plain_text(&render_view(&mut app, width, 18, &mut view, false));
+            let y = live
+                .lines()
+                .position(|s| s.contains("Reading parser.rs"))
+                .unwrap();
+            assert_eq!(view.group_at(8, u16::try_from(y).unwrap()), Some(1));
+            assert!(!live.contains("1 step"));
+            app.on_net(result("a", ToolOutcome::Ok));
+            app.on_net(tool("b", "bash", &json!({"command":"cargo test"})));
+            app.on_net(result("b", ToolOutcome::Ok));
+            app.on_net(NetEvent::End {
+                partial: false,
+                input_tokens: 0,
+                output_tokens: 0,
+                step_capped: false,
+                grounding_json: String::new(),
+                queued: false,
+            });
+            let settled = plain_text(&render_view(&mut app, width, 18, &mut view, false));
+            assert!(!view.animating());
+            assert!(
+                settled
+                    .lines()
+                    .nth(y)
+                    .unwrap()
+                    .contains("▸ Read 1 file, ran tests"),
+                "{settled}"
+            );
+            app.on_net(NetEvent::Accepted {
+                session_id: "code".into(),
+            });
+            app.on_net(NetEvent::Delta("Checking now.".into()));
+            app.on_net(tool("c", "read", &json!({"path":"other.rs"})));
+            app.on_paste("one more thing");
+            app.on_key(key(KeyCode::Enter));
+            let steered = plain_text(&render_view(&mut app, width, 24, &mut view, false));
+            assert!(
+                steered.contains("Checking now.")
+                    && steered.contains("one more thing")
+                    && steered.contains("▸ 1 pending")
+                    && !steered.contains("other.rs"),
+                "{steered}"
+            );
+        }
+    }
+
+    #[test]
+    fn activity_history_never_invents_timing_or_live_work() {
+        use arc_proto::v1::{HistoryEntry, HistoryToolCall, history_entry};
+        let mut app = working_session();
+        let call = HistoryEntry {
+            seq: 1,
+            entry: Some(history_entry::Entry::ToolCall(HistoryToolCall {
+                call_id: "a".into(),
+                name: "read".into(),
+                arguments_json: "{}".into(),
+            })),
+        };
+        let history = NetEvent::History {
+            session_id: "code".into(),
+            entries: vec![call],
+        };
+        app.on_net(history.clone());
+        let mut view = View::default();
+        let text = plain_text(&render_view(&mut app, 80, 12, &mut view, false));
+        assert!(!view.animating());
+        assert!(text.contains("▸ 1 unknown") && !text.contains("Read 1 file"));
+        app.toggle_group(0);
+        app.on_net(history);
+        assert!(plain_text(&rendered(&mut app)).contains("Status: unknown"));
     }
 
     #[test]

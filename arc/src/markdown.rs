@@ -4,8 +4,6 @@ use textwrap::core::display_width;
 
 use crate::{syntax, theme};
 
-const CONTINUATION: &str = "  ";
-
 const CODE_INDENT: &str = "    ";
 
 const MARKER_OPEN: char = '\u{e200}';
@@ -92,16 +90,7 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
                 },
             );
         } else {
-            wrap_into(
-                &mut out,
-                inline(line, base),
-                width,
-                Indent {
-                    initial: "",
-                    hanging: CONTINUATION,
-                    style: base,
-                },
-            );
+            wrap_into(&mut out, inline(line, base), width, Indent::none());
         }
         at += 1;
     }
@@ -967,11 +956,10 @@ mod tests {
     }
 
     #[test]
-    fn a_paragraph_wraps_with_a_hanging_indent() {
+    fn a_paragraph_wraps_at_the_message_margin() {
         assert_eq!(
             text("one two three four five", 12),
-            ["one two", "  three four", "  five"],
-            "continuation lines sit in past the first"
+            ["one two", "three four", "five"]
         );
     }
 
@@ -1082,7 +1070,7 @@ mod tests {
     fn a_word_split_across_styles_stays_one_word() {
         assert_eq!(
             text("xxxxx **bo**ld", 8),
-            ["xxxxx", "  bold"],
+            ["xxxxx", "bold"],
             "the styled and plain halves wrap together"
         );
     }
