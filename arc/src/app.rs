@@ -1,3 +1,5 @@
+mod words;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -234,7 +236,7 @@ pub struct App {
     pub cursor: usize,
     pub mode: Mode,
     pub cmd: String,
-    pub pending: Option<char>,
+    pub pending: String,
     pub session_id: Option<String>,
     pub sessions: Vec<SessionInfo>,
     pub session_status: HashMap<String, arc_proto::v1::SessionStatus>,
@@ -328,7 +330,7 @@ impl App {
             cursor: 0,
             mode: Mode::Insert,
             cmd: String::new(),
-            pending: None,
+            pending: String::new(),
             session_id: None,
             sessions: Vec::new(),
             session_status: HashMap::new(),
@@ -535,6 +537,7 @@ impl App {
 
     pub fn on_paste(&mut self, text: &str) -> Option<Command> {
         self.yank_note = None;
+        self.pending.clear();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if self.overlay != Overlay::None {
             return None;
@@ -555,6 +558,7 @@ impl App {
     }
 
     fn on_control(&mut self, code: KeyCode) -> Option<Command> {
+        self.pending.clear();
         if self.overlay != Overlay::None
             && !matches!(code, KeyCode::Char('c' | 'u' | 'd'))
             && !(self.picker().is_some() && matches!(code, KeyCode::Char('n' | 'p')))
@@ -632,15 +636,20 @@ impl App {
     }
 
     fn on_normal(&mut self, code: KeyCode) -> Option<Command> {
-        if let Some(pending) = self.pending.take() {
-            match (pending, code) {
-                ('d', KeyCode::Char('d')) => {
-                    self.input.clear();
-                    self.cursor = 0;
+        if !self.pending.is_empty() {
+            if let KeyCode::Char(c) = code {
+                self.pending.push(c);
+                match self.pending.as_str() {
+                    "gg" => self.scroll_back = usize::MAX / 2,
+                    "dd" => {
+                        self.input.clear();
+                        self.cursor = 0;
+                    }
+                    "di" | "ci" | "da" | "ca" => return None,
+                    _ => self.edit_word(),
                 }
-                ('g', KeyCode::Char('g')) => self.scroll_back = usize::MAX / 2,
-                _ => {}
             }
+            self.pending.clear();
             return None;
         }
         match code {
@@ -667,8 +676,10 @@ impl App {
             }
             KeyCode::Char('0') | KeyCode::Home => self.cursor = 0,
             KeyCode::Char('$') | KeyCode::End => self.cursor = self.last_char_start(),
-            KeyCode::Char('w') => self.cursor = self.next_word_start(),
-            KeyCode::Char('b') => self.cursor = self.prev_word_start(),
+            KeyCode::Char(motion @ ('w' | 'W' | 'b' | 'B' | 'e' | 'E')) => {
+                self.cursor = words::motion(&self.input, self.cursor, motion);
+                self.clamp_normal();
+            }
             KeyCode::Char('x') => {
                 if self.cursor < self.input.len() {
                     self.input.remove(self.cursor);
@@ -676,7 +687,7 @@ impl App {
                 }
             }
             KeyCode::Char('D') => self.input.truncate(self.cursor),
-            KeyCode::Char(c @ ('d' | 'g')) => self.pending = Some(c),
+            KeyCode::Char(c @ ('c' | 'd' | 'g')) => self.pending.push(c),
             KeyCode::Char('j') => self.scroll_back = self.scroll_back.saturating_sub(1),
             KeyCode::Char('k') => self.scroll_back = self.scroll_back.saturating_add(1),
             KeyCode::Char('G') => self.scroll_back = 0,
@@ -723,7 +734,7 @@ impl App {
         let Some(last) = self.transcript.len().checked_sub(1) else {
             return;
         };
-        self.pending = None;
+        self.pending.clear();
         let last = if point {
             self.current_foldable().unwrap_or(last)
         } else {
@@ -789,8 +800,9 @@ impl App {
     }
 
     fn on_visual(&mut self, code: KeyCode) -> Option<Command> {
-        if let Some(pending) = self.pending.take() {
-            if pending == 'g' && code == KeyCode::Char('g') {
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            if code == KeyCode::Char('g') {
                 if self.visual_point {
                     self.jump_point(false);
                 } else {
@@ -823,7 +835,7 @@ impl App {
                     self.visual_boundary = self.visual_anchor;
                 }
             }
-            KeyCode::Char('g') => self.pending = Some('g'),
+            KeyCode::Char('g') => self.pending.push('g'),
             KeyCode::Char('y') => return self.yank_visual(),
             _ => {}
         }
@@ -1470,7 +1482,7 @@ impl App {
             Mode::Normal => 1,
             Mode::Cmd | Mode::Visual => return None,
         };
-        Some(count + u8::from(self.pending.is_some()))
+        Some(count + u8::from(!self.pending.is_empty()))
     }
 
     fn cancel_turn(&mut self) -> Option<Command> {
@@ -2064,20 +2076,19 @@ impl App {
         self.cursor = self.cursor.min(self.last_char_start());
     }
 
-    fn next_word_start(&self) -> usize {
-        let rest = &self.input[self.cursor..];
-        let after_word = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let from_space = &rest[after_word..];
-        let word = from_space
-            .find(|c: char| !c.is_whitespace())
-            .map(|at| self.cursor + after_word + at);
-        word.unwrap_or_else(|| self.last_char_start())
-    }
-
-    fn prev_word_start(&self) -> usize {
-        let before = &self.input[..self.cursor];
-        let trimmed = before.trim_end();
-        trimmed.rfind(char::is_whitespace).map_or(0, |at| at + 1)
+    fn edit_word(&mut self) {
+        let Some(range) = words::edit_range(&self.input, self.cursor, &self.pending) else {
+            return;
+        };
+        self.cursor = range.start;
+        self.input.replace_range(range, "");
+        if self.pending.starts_with('c') {
+            self.mode = Mode::Insert;
+        } else if (self.input[self.cursor..].starts_with('\n') || self.cursor == self.input.len())
+            && !self.input[..self.cursor].ends_with('\n')
+        {
+            self.cursor_left();
+        }
     }
 
     fn char_before_cursor(&self) -> Option<(usize, char)> {
@@ -4739,6 +4750,47 @@ mod tests {
         }
         app.on_key(key(KeyCode::Backspace));
         assert_eq!(app.input, "hllo", "backspace removed the two-byte é");
+    }
+
+    #[test]
+    fn draft_word_edits_keep_the_next_word_and_the_next_line() {
+        for (draft, keys, expected, cursor) in [
+            ("one   two", "cwX", "X   two", 1),
+            ("one   two", "dw", "two", 0),
+            ("  one", "cwX", "Xone", 1),
+            ("  one", "dw", "one", 0),
+            ("part_name::new", "cwX", "X::new", 1),
+            ("part_name::new", "wdw", "part_namenew", 9),
+            ("one two", "lcwX", "oX two", 2),
+            ("one two", "ldw", "otwo", 1),
+            ("one two\n  three", "wdw", "one \n  three", 3),
+            ("one two\n  three", "wcwX", "one X\n  three", 5),
+            ("one\n  two", "dw", "\n  two", 0),
+            ("café\u{2003}last", "wbdw", "last", 0),
+            ("e\u{301}té est", "dw", "est", 0),
+            ("one two", "lciwX", "X two", 1),
+            ("one two", "wldaw", "one", 2),
+            ("one two", "wdb", "two", 0),
+            ("one.two three", "dW", "three", 0),
+            ("one.two three", "cWX", "X three", 1),
+            ("one two", "de", " two", 0),
+            ("one two", "edw", "ontwo", 2),
+            ("alpha::beta", "wdiw", "alphabeta", 5),
+            ("word", "gw", "word", 0),
+            ("café au", "dw", "au", 0),
+            ("one", "dw", "", 0),
+            ("", "cwX", "X", 1),
+        ] {
+            let mut app = App::new();
+            app.on_paste(draft);
+            app.on_key(key(KeyCode::Esc));
+            app.cursor = 0;
+            typed(&mut app, keys);
+            assert_eq!(app.input, expected, "{draft:?} + {keys}");
+            assert_eq!(app.cursor, cursor, "{draft:?} + {keys}");
+            assert_eq!(app.mode == Mode::Insert, keys.ends_with('X'));
+            assert!(app.pending.is_empty());
+        }
     }
 
     fn conversation() -> App {

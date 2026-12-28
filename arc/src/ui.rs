@@ -803,8 +803,8 @@ fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
         ),
     };
     let mut line = Line::from(Span::styled(mode, style));
-    if let Some(key) = app.pending {
-        line.push_span(Span::styled(format!(" {key}"), theme::PLAIN));
+    if !app.pending.is_empty() {
+        line.push_span(Span::styled(format!(" {}", app.pending), theme::PLAIN));
     }
     let width = usize::from(area.width);
     let room = width.saturating_sub(line.width() + 3);
@@ -1136,6 +1136,7 @@ const HELP: &[&str] = &[
     "Esc / i     normal / insert · Esc twice stops",
     "Tab         model and thinking (:model)",
     "U           usage and streaming (:status)",
+    "cw / dw     change / delete a word in the draft",
     "Ctrl-P      sessions · Ctrl-N new",
     "j / k       scroll · / search · v select · y copy",
     ":attach     add an image by path",
@@ -1408,6 +1409,25 @@ mod tests {
         assert!(plain_text(&rendered(&mut app)).contains("  normal d ─"));
         app.on_key(key(KeyCode::Esc));
         assert_eq!(app.input, "fix the parser");
+    }
+
+    #[test]
+    fn draft_word_edits_show_the_pending_operator_and_restore_the_mode() {
+        let mut app = working_session();
+        app.on_paste("fix the typo");
+        app.on_key(key(KeyCode::Esc));
+        for c in "0c".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(plain_text(&rendered(&mut app)).contains("normal c ─"));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.input, "fix the typo");
+        for c in "dwcwthis".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        let text = plain_text(&rendered_at(&mut app, 60, 12));
+        println!("{text}");
+        assert!(text.contains("insert ─") && text.contains("❯ this typo"));
     }
 
     #[test]

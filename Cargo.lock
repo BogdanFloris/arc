@@ -62,6 +62,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "unicode-ident",
 ]
 
 [[package]]
