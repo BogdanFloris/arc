@@ -26,8 +26,10 @@ provider and storage. `arc-proto` defines the persisted and wire formats.
   budget. Preserve enough context for long sessions through compaction without
   rewriting history. Keep Perfetto traces of model calls and tools.
 - Show the session folder beside the title, not in the Vim mode line.
-- Inside Herdr, the terminal client reports its pane, session title and turn
-  status for discovery and completion notifications. No daemon dependency.
+- Inside Herdr or Rex, the terminal client reports the session title and turn
+  status for discovery and completion notifications. In Rex, the tab follows
+  the selected conversation. The first line of a finished reply or error
+  stays in its status until the next keypress. No daemon dependency.
 - After the first successful exchange in an untitled chat, generate a short
   title with the session model, without tools or memory. Don't block the reply.
   Persist it as `SessionTitled` and keep the preview if generation fails.

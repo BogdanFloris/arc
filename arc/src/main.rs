@@ -14,6 +14,7 @@ mod app;
 mod herdr;
 mod markdown;
 mod net;
+mod rex;
 mod syntax;
 mod theme;
 mod ui;
@@ -109,6 +110,7 @@ async fn run(
 ) -> Result<()> {
     let mut app = App::new();
     app.set_launch_dir(launch_dir(&url));
+    let mut rex = rex::Reporter::from_env();
 
     let (commands, command_rx) = mpsc::unbounded_channel();
     let (control_commands, control_command_rx) = mpsc::unbounded_channel();
@@ -138,6 +140,11 @@ async fn run(
     let mut tick = false;
 
     while !app.quit {
+        if let Some(rex) = &mut rex
+            && (!tick || rex.waiting_for_disconnect())
+        {
+            rex.update(&app);
+        }
         if let Some(reporter) = reporter.as_deref_mut() {
             let title = app
                 .session_id
@@ -202,7 +209,8 @@ async fn run(
                 tick = true;
                 None
             },
-            _ = usage_clock.tick(), if status_open && app.status == Status::Streaming => {
+            _ = usage_clock.tick(), if (status_open && app.status == Status::Streaming)
+                || rex.as_ref().is_some_and(rex::Reporter::waiting_for_disconnect) => {
                 tick = true;
                 None
             },

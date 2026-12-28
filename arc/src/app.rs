@@ -236,7 +236,13 @@ struct SuspendedTurn {
     events: Vec<NetEvent>,
 }
 
+pub enum TurnNotice {
+    Done(String),
+    Error(String),
+}
+
 pub struct App {
+    pub turn_notice: Option<TurnNotice>,
     pub activity: Option<Live>,
     pub transcript: Vec<Entry>,
     pub show_details: bool,
@@ -333,6 +339,7 @@ impl App {
     }
     pub fn new() -> Self {
         Self {
+            turn_notice: None,
             activity: None,
             transcript: Vec::new(),
             show_details: false,
@@ -423,6 +430,21 @@ impl App {
 
     /// A fault during a streaming reply goes above it.
     fn push_fault(&mut self, fault: Block) {
+        if self.status == Status::Streaming
+            && let Block::Fault { code, msg } = &fault
+        {
+            self.turn_notice = match code.as_str() {
+                "cancelled" | "canceled" => None,
+                _ => Some(TurnNotice::Error(
+                    msg.lines()
+                        .next()
+                        .unwrap_or(code)
+                        .chars()
+                        .take(2048)
+                        .collect(),
+                )),
+            };
+        }
         let streaming_reply = self.live_streams > 0
             && matches!(
                 self.transcript.last().map(|entry| &entry.block),
@@ -500,6 +522,7 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
+        self.turn_notice = None;
         if self.pending_rewind {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 self.quit = true;
@@ -573,6 +596,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) -> Option<Command> {
+        self.turn_notice = None;
         self.yank_note = None;
         self.pending.clear();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1517,6 +1541,7 @@ impl App {
             .copied()
             .unwrap_or(false);
         self.session_id.clone_from(&session_id);
+        self.turn_notice = None;
         self.live_streams = 0;
         self.pending_sends = 0;
         self.thinking_since = None;
@@ -1645,6 +1670,7 @@ impl App {
         attachments: Vec<ImageAttachment>,
     ) -> Command {
         self.status = Status::Streaming;
+        self.turn_notice = None;
         self.last_error = None;
         self.interrupted = false;
         self.pending_sends += 1;
@@ -1920,6 +1946,13 @@ impl App {
                     *p = partial;
                 }
                 let sources = self.cite_last_reply(&grounding_json);
+                self.turn_notice = if partial {
+                    None
+                } else if step_capped {
+                    Some(TurnNotice::Error("Turn stopped at the step limit".into()))
+                } else {
+                    Some(TurnNotice::Done(self.reply_preview()))
+                };
                 self.turn_started = None;
                 if step_capped {
                     self.push_block(Block::StepCapped);
@@ -2153,12 +2186,36 @@ impl App {
         }
     }
 
+    fn reply_preview(&self) -> String {
+        self.turn_start
+            .and_then(|i| self.transcript.get(i..))
+            .and_then(|turn| {
+                turn.iter().rev().find_map(|entry| match &entry.block {
+                    Block::Arc { text, .. } => text.lines().find(|line| !line.trim().is_empty()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+            .chars()
+            .take(2048)
+            .collect()
+    }
+
     fn turn_over(&mut self) {
-        self.status = if self.live_streams > 0 || self.pending_sends > 0 {
-            Status::Streaming
-        } else {
-            self.idle_status()
-        };
+        if self.live_streams > 0 || self.pending_sends > 0 {
+            self.status = Status::Streaming;
+            return;
+        }
+        // The last status sample can predate the end of this turn.
+        if self.status == Status::Streaming
+            && let Some(status) = self
+                .session_id
+                .as_ref()
+                .and_then(|id| self.session_status.get_mut(id))
+        {
+            status.turn_running = None;
+        }
+        self.status = self.idle_status();
     }
 
     // a live stream keeps its transcript until it ends
