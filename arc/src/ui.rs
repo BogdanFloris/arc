@@ -460,14 +460,8 @@ fn live_line(
 
 fn settled_line(group: &[Entry], open: bool, width: usize, speaker: bool) -> Line<'static> {
     let (label, issues) = activity::summary(group);
-    let time = match group[0].elapsed.map(|d| d.as_secs()) {
-        None | Some(0) => String::new(),
-        Some(s) if s < 60 => format!("~{s}s"),
-        Some(s) if s % 60 == 0 => format!("~{}m", s / 60),
-        Some(s) => format!("~{}m{}s", s / 60, s % 60),
-    };
     let marker = Span::styled(if open { "▾" } else { "▸" }, theme::DIM);
-    activity_line(marker, &label, &issues, &time, width, speaker)
+    activity_line(marker, &label, &issues, "", width, speaker)
 }
 
 fn details(out: &mut Vec<Line<'static>>, block: &Block, width: usize) {
@@ -1782,6 +1776,7 @@ mod tests {
             app.on_net(result("a", ToolOutcome::Ok));
             app.on_net(tool("b", "bash", &json!({"command":"cargo test"})));
             app.on_net(result("b", ToolOutcome::Ok));
+            app.activity.as_mut().unwrap().started -= std::time::Duration::from_secs(22);
             app.on_net(NetEvent::End {
                 partial: false,
                 input_tokens: 0,
@@ -1792,14 +1787,9 @@ mod tests {
             });
             let settled = plain_text(&render_view(&mut app, width, 18, &mut view, false));
             assert!(!view.animating());
-            assert!(
-                settled
-                    .lines()
-                    .nth(y)
-                    .unwrap()
-                    .contains("▸ Read 1 file, ran tests"),
-                "{settled}"
-            );
+            let summary = settled.lines().nth(y).unwrap().trim_end();
+            println!("{summary}");
+            assert!(summary.ends_with("▸ Read 1 file, ran tests"), "{settled}");
             app.on_net(NetEvent::Accepted {
                 session_id: "code".into(),
             });

@@ -2,7 +2,7 @@ mod words;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arc_core::client::TurnEvent;
 use arc_proto::v1::{
@@ -205,15 +205,11 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub block: Block,
-    pub elapsed: Option<Duration>,
 }
 
 impl From<Block> for Entry {
     fn from(block: Block) -> Self {
-        Self {
-            block,
-            elapsed: None,
-        }
+        Self { block }
     }
 }
 
@@ -409,10 +405,8 @@ impl App {
     }
 
     fn settle_activity(&mut self) {
-        if let Some(live) = self.activity.take() {
-            self.finalize_thinking();
-            self.transcript[live.first].elapsed = Some(live.started.elapsed());
-        }
+        self.activity = None;
+        self.finalize_thinking();
     }
 
     /// A fault during a streaming reply goes above it.
@@ -1835,7 +1829,6 @@ impl App {
                     self.turn_over();
                     return None;
                 }
-                self.finalize_thinking();
                 self.settle_activity();
                 if let Some(Block::Arc { partial: p, .. }) =
                     self.transcript.last_mut().map(|entry| &mut entry.block)
