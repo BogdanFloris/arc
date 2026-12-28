@@ -601,10 +601,10 @@ impl App {
             KeyCode::Tab => return self.open_models(),
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.cursor_left();
-                self.clamp_normal();
+                self.line_left();
             }
             KeyCode::Enter => return self.submit(),
+            KeyCode::Up | KeyCode::Down => self.adjacent_line(code),
             _ => self.edit_input(code),
         }
         None
@@ -629,24 +629,35 @@ impl App {
             }
             KeyCode::Left => self.cursor_left(),
             KeyCode::Right => self.cursor_right(self.input.len()),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
             _ => {}
         }
     }
 
     fn on_normal(&mut self, code: KeyCode) -> Option<Command> {
+        self.clamp_normal();
         if !self.pending.is_empty() {
             if let KeyCode::Char(c) = code {
                 self.pending.push(c);
+                let change = self.pending.starts_with('c');
                 match self.pending.as_str() {
                     "gg" => self.scroll_back = usize::MAX / 2,
-                    "dd" => {
-                        self.input.clear();
-                        self.cursor = 0;
-                    }
+                    "dd" => self.delete_line(),
+                    "cc" => self.change_line(),
                     "di" | "ci" | "da" | "ca" => return None,
-                    _ => self.edit_word(),
+                    "d$" | "c$" => self.edit_range(self.cursor..self.line_end(), change),
+                    "d0" | "c0" => self.edit_range(self.line_start()..self.cursor, change),
+                    "dw" | "dW" if self.input[self.cursor..].starts_with('\n') => {
+                        self.delete_line();
+                    }
+                    _ => {
+                        if let Some(range) =
+                            words::edit_range(&self.input, self.cursor, &self.pending)
+                        {
+                            self.edit_range(range, change);
+                        }
+                    }
                 }
             }
             self.pending.clear();
@@ -659,34 +670,49 @@ impl App {
             KeyCode::Enter => return self.submit(),
             KeyCode::Char('i') => self.mode = Mode::Insert,
             KeyCode::Char('I') => {
-                self.cursor = 0;
+                self.cursor = self.first_nonblank();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('a') => {
-                self.cursor_right(self.input.len());
+                self.cursor_right(self.line_end());
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('A') => {
-                self.cursor = self.input.len();
+                self.cursor = self.line_end();
                 self.mode = Mode::Insert;
             }
-            KeyCode::Char('h') | KeyCode::Left => self.cursor_left(),
+            KeyCode::Char('o') => self.open_line(false),
+            KeyCode::Char('O') => self.open_line(true),
+            KeyCode::Up | KeyCode::Down => self.adjacent_line(code),
+            KeyCode::Char('h') | KeyCode::Left => self.line_left(),
             KeyCode::Char('l') | KeyCode::Right => {
-                self.cursor_right(self.last_char_start());
+                self.cursor_right(self.line_end());
+                self.clamp_normal();
             }
-            KeyCode::Char('0') | KeyCode::Home => self.cursor = 0,
-            KeyCode::Char('$') | KeyCode::End => self.cursor = self.last_char_start(),
+            KeyCode::Char('0') | KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::Char('^') => {
+                self.cursor = self.first_nonblank();
+                self.clamp_normal();
+            }
+            KeyCode::Char('$') | KeyCode::End => {
+                self.cursor = self.line_end();
+                self.clamp_normal();
+            }
             KeyCode::Char(motion @ ('w' | 'W' | 'b' | 'B' | 'e' | 'E')) => {
                 self.cursor = words::motion(&self.input, self.cursor, motion);
                 self.clamp_normal();
             }
-            KeyCode::Char('x') => {
-                if self.cursor < self.input.len() {
-                    self.input.remove(self.cursor);
-                    self.clamp_normal();
-                }
+            KeyCode::Char('x') if self.cursor < self.line_end() => {
+                self.input.remove(self.cursor);
+                self.clamp_normal();
             }
-            KeyCode::Char('D') => self.input.truncate(self.cursor),
+            KeyCode::Char('X') if self.cursor > self.line_start() => {
+                self.cursor_left();
+                self.input.remove(self.cursor);
+            }
+            KeyCode::Char('D') => self.edit_range(self.cursor..self.line_end(), false),
+            KeyCode::Char('C') => self.edit_range(self.cursor..self.line_end(), true),
+            KeyCode::Char('S') => self.change_line(),
             KeyCode::Char(c @ ('c' | 'd' | 'g')) => self.pending.push(c),
             KeyCode::Char('j') => self.scroll_back = self.scroll_back.saturating_sub(1),
             KeyCode::Char('k') => self.scroll_back = self.scroll_back.saturating_add(1),
@@ -2065,30 +2091,89 @@ impl App {
         }
     }
 
-    fn last_char_start(&self) -> usize {
-        self.input
+    fn line_start(&self) -> usize {
+        self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.input[self.cursor..]
+            .find('\n')
+            .map_or(self.input.len(), |i| self.cursor + i)
+    }
+
+    fn adjacent_line(&mut self, key: KeyCode) {
+        let start = self.line_start();
+        let column = self.input[start..self.cursor].chars().count();
+        let target = match key {
+            KeyCode::Up if start > 0 => self.input[..start - 1].rfind('\n').map_or(0, |i| i + 1),
+            KeyCode::Down if self.line_end() < self.input.len() => self.line_end() + 1,
+            _ => return,
+        };
+        self.cursor = target;
+        let end = self.line_end();
+        self.cursor = self.input[target..end]
             .char_indices()
-            .next_back()
-            .map_or(0, |(at, _)| at)
+            .nth(column)
+            .map_or(end, |(i, _)| target + i);
+        if self.mode == Mode::Normal {
+            self.clamp_normal();
+        }
+    }
+
+    fn first_nonblank(&self) -> usize {
+        let start = self.line_start();
+        let end = self.line_end();
+        end - self.input[start..end].trim_start().len()
+    }
+
+    fn line_left(&mut self) {
+        if !self.input[..self.cursor].ends_with('\n') {
+            self.cursor_left();
+        }
     }
 
     fn clamp_normal(&mut self) {
-        self.cursor = self.cursor.min(self.last_char_start());
+        if self.cursor == self.input.len() || self.input[self.cursor..].starts_with('\n') {
+            self.line_left();
+        }
     }
 
-    fn edit_word(&mut self) {
-        let Some(range) = words::edit_range(&self.input, self.cursor, &self.pending) else {
-            return;
-        };
+    fn edit_range(&mut self, range: std::ops::Range<usize>, change: bool) {
         self.cursor = range.start;
         self.input.replace_range(range, "");
-        if self.pending.starts_with('c') {
+        if change {
             self.mode = Mode::Insert;
-        } else if (self.input[self.cursor..].starts_with('\n') || self.cursor == self.input.len())
-            && !self.input[..self.cursor].ends_with('\n')
-        {
-            self.cursor_left();
+        } else {
+            self.clamp_normal();
         }
+    }
+
+    fn delete_line(&mut self) {
+        let start = self.line_start();
+        let end = self.line_end();
+        if end < self.input.len() {
+            self.input.replace_range(start..=end, "");
+            self.cursor = start;
+        } else {
+            self.input.truncate(start.saturating_sub(1));
+            self.cursor = self.input.len();
+        }
+        self.cursor = self.first_nonblank();
+        self.clamp_normal();
+    }
+
+    fn change_line(&mut self) {
+        self.edit_range(self.first_nonblank()..self.line_end(), true);
+    }
+
+    fn open_line(&mut self, above: bool) {
+        let start = self.line_start();
+        let indent = self.input[start..self.first_nonblank()].to_owned();
+        self.cursor = if above { start } else { self.line_end() };
+        self.input.insert(self.cursor, '\n');
+        self.cursor += usize::from(!above);
+        self.insert_text(&indent);
+        self.mode = Mode::Insert;
     }
 
     fn char_before_cursor(&self) -> Option<(usize, char)> {
@@ -4791,6 +4876,72 @@ mod tests {
             assert_eq!(app.mode == Mode::Insert, keys.ends_with('X'));
             assert!(app.pending.is_empty());
         }
+    }
+
+    #[test]
+    fn draft_line_edits_preserve_neighboring_lines() {
+        for (keys, expected) in [
+            ("dd", "first\nlast"),
+            ("ccZ", "first\n  Z\nlast"),
+            ("SZ", "first\n  Z\nlast"),
+            ("D", "first\n  a\nlast"),
+            ("d$", "first\n  a\nlast"),
+            ("CZ", "first\n  aZ\nlast"),
+            ("c0Z", "first\nZéz\nlast"),
+            ("X", "first\n  éz\nlast"),
+            ("0hx", "first\n aéz\nlast"),
+            ("$lx", "first\n  aé\nlast"),
+            ("^x", "first\n  éz\nlast"),
+            ("IZ", "first\n  Zaéz\nlast"),
+            ("AZ", "first\n  aézZ\nlast"),
+            ("oZ", "first\n  aéz\n  Z\nlast"),
+            ("OZ", "first\n  Z\n  aéz\nlast"),
+        ] {
+            let mut app = normal_app();
+            app.input = "first\n  aéz\nlast".to_owned();
+            app.cursor = app.input.find('é').unwrap();
+            typed(&mut app, keys);
+            assert_eq!(app.input, expected, "{keys}");
+            assert!(app.input.is_char_boundary(app.cursor));
+        }
+    }
+
+    #[test]
+    fn arrows_move_between_draft_lines_while_j_and_k_scroll_the_transcript() {
+        let mut app = App::new();
+        app.on_paste("first\nécho\nend");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(&app.input[app.cursor..], "o\nend");
+        app.on_key(key(KeyCode::Esc));
+        typed(&mut app, "k");
+        assert_eq!(app.scroll_back, 1);
+        typed(&mut app, "j");
+        assert_eq!(app.scroll_back, 0);
+        assert_eq!(&app.input[app.cursor..], "ho\nend");
+        typed(&mut app, "dd");
+        assert_eq!(app.input, "first\nend");
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.cursor, 0);
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.cursor, "first\n".len());
+    }
+
+    #[test]
+    fn draft_edits_on_empty_and_last_lines_do_not_join_them_by_accident() {
+        let mut app = App::new();
+        app.on_paste("one\n\ntwo");
+        normal(&mut app, "dd");
+        assert_eq!(app.input, "one\n");
+        typed(&mut app, "hlxX");
+        assert_eq!(app.input, "one\n");
+        typed(&mut app, "i");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.cursor, 4);
+        typed(&mut app, "dd");
+        assert_eq!(app.input, "one");
+        typed(&mut app, "dd");
+        assert_eq!(app.input, "");
+        assert_eq!(app.cursor, 0);
     }
 
     fn conversation() -> App {

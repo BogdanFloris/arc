@@ -1137,6 +1137,7 @@ const HELP: &[&str] = &[
     "Tab         model and thinking (:model)",
     "U           usage and streaming (:status)",
     "cw / dw     change / delete a word in the draft",
+    "cc / dd     change / delete the draft line",
     "Ctrl-P      sessions · Ctrl-N new",
     "j / k       scroll · / search · v select · y copy",
     ":attach     add an image by path",
