@@ -1,4 +1,5 @@
 pub mod memory;
+pub(crate) mod recall;
 pub mod workspace;
 
 use std::collections::BTreeMap;

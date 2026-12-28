@@ -933,6 +933,97 @@ pub struct Reader {
 }
 
 impl Projection {
+    #[tracing::instrument(name = "session.search", skip_all)]
+    pub(crate) fn search_sessions(
+        &self,
+        terms: &str,
+        role: Option<&str>,
+        cwd: Option<&str>,
+        from: Option<i64>,
+        to: Option<i64>,
+        limit: u8,
+    ) -> Result<String, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.session_id, m.seq, datetime(m.ts/1000000,'unixepoch'),
+            CASE m.role WHEN ?1 THEN 'user' ELSE 'assistant' END AS speaker,
+            s.working_directory, s.title, snippet(messages_fts,0,'','','…',32)
+            FROM messages_fts JOIN messages m ON m.seq=messages_fts.rowid JOIN sessions s ON s.id=m.session_id
+            WHERE messages_fts MATCH ?3 AND m.kind=?4 AND m.role IN (?1,?2)
+            AND (?5 IS NULL OR speaker=?5) AND (?6 IS NULL OR s.working_directory=?6)
+            AND (?7 IS NULL OR m.ts>=?7) AND (?8 IS NULL OR m.ts<?8)
+            ORDER BY messages_fts.rowid DESC LIMIT ?9")?;
+        let params = rusqlite::params![
+            Role::User as i32,
+            Role::Assistant as i32,
+            terms,
+            KIND_MESSAGE,
+            role,
+            cwd,
+            from,
+            to,
+            limit
+        ];
+        let rows = stmt.query_map(params, |r| {
+            let snippet: String = r.get(6)?;
+            Ok(serde_json::json!({
+                "session_id": r.get::<_,String>(0)?,
+                "seq": r.get::<_,i64>(1)?,
+                "utc": r.get::<_,Option<String>>(2)?,
+                "role": r.get::<_,String>(3)?,
+                "cwd": r.get::<_,Option<String>>(4)?,
+                "title": r.get::<_,Option<String>>(5)?,
+                "snippet": snippet.chars().take(600).collect::<String>()
+            }))
+        })?;
+        Ok(serde_json::Value::Array(rows.collect::<Result<_, _>>()?).to_string())
+    }
+
+    #[tracing::instrument(name = "session.read", skip_all)]
+    pub(crate) fn read_session(
+        &self,
+        id: &str,
+        around: Option<i64>,
+        limit: u8,
+    ) -> Result<String, Error> {
+        let mut stmt = self.conn.prepare(
+            "WITH prose AS NOT MATERIALIZED (
+            SELECT seq,ts,role,content FROM messages WHERE session_id=?1 AND kind=?2 AND role IN (?3,?4)
+        ), earlier AS (SELECT * FROM prose WHERE seq<=coalesce(?5,9223372036854775807) ORDER BY seq DESC LIMIT ?6),
+        later AS (SELECT * FROM prose WHERE seq>?5 ORDER BY seq LIMIT ?7),
+        windowed AS (SELECT * FROM earlier UNION ALL SELECT * FROM later)
+        SELECT seq,datetime(ts/1000000,'unixepoch'),role,content FROM windowed
+        WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM prose WHERE seq=?5) ORDER BY seq")?;
+        let after = if around.is_some() { (limit - 1) / 2 } else { 0 };
+        let params = rusqlite::params![
+            id,
+            KIND_MESSAGE,
+            Role::User as i32,
+            Role::Assistant as i32,
+            around,
+            limit - after,
+            after
+        ];
+        let rows = stmt.query_map(params, |r| {
+            let mut text: String = r.get(3)?;
+            let mut cap = 24_000 / usize::from(limit);
+            if text.len() > cap {
+                while !text.is_char_boundary(cap) {
+                    cap -= 1;
+                }
+                text.truncate(cap);
+                text.push('…');
+            }
+            let user = r.get::<_, i32>(2)? == Role::User as i32;
+            Ok(serde_json::json!({
+                "seq": r.get::<_,i64>(0)?,
+                "utc": r.get::<_,Option<String>>(1)?,
+                "role": if user {"user"} else {"assistant"},
+                "text": text
+            }))
+        })?;
+        Ok(serde_json::Value::Array(rows.collect::<Result<_, _>>()?).to_string())
+    }
+
     #[tracing::instrument(name = "memory.index", skip_all)]
     pub(crate) fn memory_index(&self) -> Result<String, Error> {
         let mut query = self.conn.prepare(
@@ -3360,6 +3451,17 @@ mod tests {
                 false,
             ))
             .expect("apply");
+
+        assert_eq!(
+            projection
+                .search_sessions("gruvbox", None, None, None, None, 10)
+                .unwrap(),
+            "[]"
+        );
+        assert_eq!(projection.read_session("s-01", Some(3), 5).unwrap(), "[]");
+        let context = projection.read_session("s-01", Some(1), 5).unwrap();
+        assert!(context.contains("walking skeleton"));
+        assert!(!context.contains("gruvbox"));
 
         let matches = |query: &str, kind: Option<i64>| -> Vec<i64> {
             let mut stmt = projection

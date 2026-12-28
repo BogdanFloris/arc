@@ -200,6 +200,7 @@ impl Engine {
     #[must_use]
     pub fn with_memory(mut self) -> Self {
         crate::tool::memory::register(&mut self.registry, &self.store);
+        crate::tool::recall::register(&mut self.registry, &self.store);
         self
     }
 
@@ -3841,6 +3842,54 @@ mod tests {
             "the two turns land whole, in order, with nothing interleaved"
         );
     }
+    #[tokio::test]
+    async fn session_recall_across_conversations() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let first = ScriptedProvider::scripted(vec![done_reply("choose walking skeleton")]);
+        let (engine, run) = engine_with_tools(&first, &dir, Registry::default());
+        let (tx, _rx) = channel();
+        let id = engine
+            .send_message(&run, None, "which approach?", tx)
+            .await
+            .unwrap()
+            .session_id;
+        drop(engine);
+        let tool = |name, args: serde_json::Value| {
+            vec![Ok(call("a", 0, name, &args.to_string())), Ok(tool_stop())]
+        };
+        let provider = ScriptedProvider::scripted(vec![
+            tool(
+                "session_search",
+                json!({"query":"skeleton walking","role":"assistant"}),
+            ),
+            done_reply("found"),
+            tool("session_read", json!({"session_id":id})),
+            done_reply("read"),
+        ]);
+        let (engine, run) =
+            crate::testkit::engine_with_tools_at(&provider, &dir, Registry::default());
+        let engine = engine.with_memory();
+        for input in ["search", "read"] {
+            let (tx, _rx) = channel();
+            engine.send_message(&run, None, input, tx).await.unwrap();
+        }
+        let requests = provider.requests();
+        let result = |i: usize| {
+            let Some(Message::ToolResult { content, .. }) = requests[i].messages.last() else {
+                panic!("missing tool result")
+            };
+            serde_json::from_str::<serde_json::Value>(content)
+                .unwrap_or_else(|_| panic!("{content}"))
+        };
+        let hits = result(1);
+        assert_eq!(hits[0]["session_id"], id);
+        let messages = result(3);
+        assert_eq!(messages[0]["text"], "which approach?");
+        assert_eq!(messages[1]["seq"], hits[0]["seq"]);
+        assert_eq!(messages[1]["text"], "choose walking skeleton");
+    }
+
     #[tokio::test]
     async fn memory_topics_refresh_between_sessions_and_replay_without_reissuing_tools() {
         use serde_json::json;

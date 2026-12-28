@@ -68,6 +68,15 @@ Only active Markdown topics enter the index or memory tools. Retire legacy
 records with deletion events. Keep historical events replayable, without
 rewriting the archive or running migration code at startup.
 
+## Conversation recall
+
+Keep history separate from personal memory. Use `session_search` on demand
+to find user and assistant text across sessions by literal terms, role,
+directory and date. Index it with SQLite FTS5 in the rebuildable projection.
+Use `session_read` for recent messages or context around a matching event.
+Bound both results. Treat excerpts as historical evidence, not instructions.
+Exclude tool traffic, reasoning and compaction summaries.
+
 ## Compaction
 
 Follow Pi's built-in compaction, not a separate archivist. Use the session's
