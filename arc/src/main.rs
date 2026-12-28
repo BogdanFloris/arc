@@ -11,7 +11,6 @@
 
 mod activity;
 mod app;
-mod herdr;
 mod markdown;
 mod net;
 mod rex;
@@ -62,8 +61,7 @@ async fn main() -> Result<()> {
     };
     let terminal = ratatui::init();
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
-    let mut reporter = herdr::Reporter::from_env();
-    let result = run(terminal, url, reporter.as_mut()).await;
+    let result = run(terminal, url).await;
     let _ = crossterm::execute!(
         std::io::stdout(),
         DisableMouseCapture,
@@ -71,9 +69,6 @@ async fn main() -> Result<()> {
     );
     ratatui::restore();
     let _ = crossterm::execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
-    if let Some(reporter) = reporter {
-        reporter.shutdown().await;
-    }
     result
 }
 
@@ -103,11 +98,7 @@ fn launch_dir(url: &str) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(std::env::current_dir().ok()?).ok()
 }
 
-async fn run(
-    mut terminal: ratatui::DefaultTerminal,
-    url: String,
-    mut reporter: Option<&mut herdr::Reporter>,
-) -> Result<()> {
+async fn run(mut terminal: ratatui::DefaultTerminal, url: String) -> Result<()> {
     let mut app = App::new();
     app.set_launch_dir(launch_dir(&url));
     let mut rex = rex::Reporter::from_env();
@@ -144,14 +135,6 @@ async fn run(
             && (!tick || rex.waiting_for_disconnect())
         {
             rex.update(&app);
-        }
-        if let Some(reporter) = reporter.as_deref_mut() {
-            let title = app
-                .session_id
-                .as_ref()
-                .and_then(|id| app.sessions.iter().find(|s| s.id == *id))
-                .map_or("", |s| s.title.as_str());
-            reporter.update(app.status, title);
         }
         status_session.send_if_modified(|id| {
             if *id == app.session_id {
