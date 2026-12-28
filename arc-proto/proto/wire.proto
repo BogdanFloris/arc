@@ -164,6 +164,7 @@ message ClientFrame {
     ListMemoryChanges list_memory_changes = 32;
     MemoryReviewRestore memory_review_restore = 33;
     SetSessionModel set_session_model = 34;
+    RewindSession rewind_session = 35;
   }
 }
 
@@ -491,5 +492,18 @@ message ServerFrame {
     SessionStatus session_status = 24;
     MemoryRecords memory_records = 25;
     MemoryChanges memory_changes = 26;
+    SessionRewound session_rewound = 27;
   }
+}
+
+// Start a conversation immediately before this user message. Do not send it.
+message RewindSession {
+  string session_id = 1;
+  uint64 message_seq = 2;
+}
+
+message SessionRewound {
+  string session_id = 1;
+  string content = 2;
+  repeated ImageAttachment attachments = 3;
 }
