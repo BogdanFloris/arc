@@ -4,6 +4,8 @@ pub const ACCENT: Style = Style::new().fg(Color::Indexed(208));
 pub const DIM: Style = Style::new().fg(Color::DarkGray);
 pub const ERROR: Style = Style::new().fg(Color::Red);
 pub const IDLE: Style = Style::new().fg(Color::Green);
+pub const NORMAL: Style = Style::new().fg(Color::Cyan);
+pub const VISUAL: Style = Style::new().fg(Color::Green);
 pub const PLAIN: Style = Style::new();
 pub const CUT: Style = Style::new()
     .fg(Color::DarkGray)

@@ -59,7 +59,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     draw_transcript(frame, inset(body), app);
-    draw_rule(frame, rule, app);
+    draw_rule(frame, inset(rule), app);
     draw_input(frame, inset(input), app);
     match &app.overlay {
         Overlay::Picker(picker) => draw_picker(frame, frame.area(), app, picker),
@@ -454,7 +454,10 @@ fn draw_session_heading(frame: &mut Frame, area: Rect, app: &App) {
         });
     let room = usize::from(area.width);
     let mut heading = Line::default();
-    if let Some(folder) = session.map(|s| s.folder.as_str()).filter(|s| !s.is_empty()) {
+    let folder = session
+        .map(|s| s.folder.as_str())
+        .or_else(|| app.launch_folder());
+    if let Some(folder) = folder.filter(|s| !s.is_empty()) {
         heading.push_span(Span::styled(elide(folder, room / 3), theme::ACCENT));
         heading.push_span(Span::styled(" · ", theme::DIM));
     }
@@ -636,6 +639,12 @@ fn draw_status(frame: &mut Frame, full: Rect, app: &App) {
     }
     summary.extend(allowance_spans(app));
     let mut lines = vec![summary, Line::default()];
+    if app.status == Status::Streaming
+        && let Some(seconds) = app.turn_elapsed_seconds()
+    {
+        let tokens = format_tokens(app.streamed_tokens_estimate());
+        lines.push(Line::from(format!("Streaming: {seconds}s · ~{tokens} tok")));
+    }
     if let Some(status) = current_status(app) {
         match &status.context {
             Some(context) => {
@@ -740,65 +749,94 @@ fn draw_masthead(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     frame.render_widget(Paragraph::new(lines), area);
     if area.height > WORDMARK_ROWS {
+        let room = usize::from(area.width);
+        let mut line = Line::default();
+        if let Some(folder) = app.launch_folder() {
+            line.push_span(Span::styled(elide(folder, room), theme::ACCENT));
+        }
+        push_hints(&mut line, "Enter send · Esc normal · Ctrl-P sessions", room);
         frame.render_widget(
-            Line::styled("Enter send · Esc normal · Ctrl-P sessions", theme::DIM),
+            line,
             Rect::new(area.x, area.y + WORDMARK_ROWS, area.width, 1),
         );
     }
 }
 
-fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
-    let mode = match app.mode {
-        Mode::Insert => "-- insert ",
-        Mode::Visual => "-- visual ",
-        Mode::Normal | Mode::Cmd => "",
-    };
-    let mut words: Vec<Span> = Vec::new();
-    match app.status {
-        Status::Streaming => {
-            let seconds = app.turn_elapsed_seconds().unwrap_or(0);
-            let tokens = format_tokens(app.streamed_tokens_estimate());
-            let stop = match app.stop_escape_count() {
-                Some(1) => " · Esc · stop".to_owned(),
-                Some(count) => format!(" · Esc ×{count} · stop"),
-                None => String::new(),
-            };
-            words.push(Span::styled(
-                format!(" streaming {seconds}s · ~{tokens} tok{stop}"),
-                theme::DIM,
-            ));
+fn push_hints(line: &mut Line, hints: &'static str, room: usize) {
+    for hint in hints.split(" · ") {
+        let used = line.width();
+        let separator = if used == 0 { 0 } else { 3 };
+        let hint = Span::styled(hint, theme::DIM);
+        if used + separator + hint.width() > room {
+            break;
         }
-        Status::Reconnecting => words.push(Span::styled(" reconnecting", theme::DIM)),
-        Status::Idle => {
-            if let Some(code) = &app.last_error {
-                words.push(Span::styled(format!(" {code}"), theme::ERROR));
-            } else {
-                let hint = match app.mode {
-                    Mode::Normal => " Ctrl-P sessions · ? help",
-                    Mode::Visual => " j/k select · y yank · Esc back",
-                    Mode::Insert => " Esc normal · Ctrl-P sessions",
-                    Mode::Cmd => " :help",
-                };
-                words.push(Span::styled(hint, theme::DIM));
-            }
+        if used > 0 {
+            line.push_span(Span::styled(" · ", theme::DIM));
         }
+        line.push_span(hint);
     }
-    if let Some(note) = &app.yank_note {
-        words.push(Span::styled(format!(" {note}"), theme::DIM));
-    }
-    if !words.is_empty() {
-        words.push(Span::styled(" --", theme::DIM));
-    }
-
-    let used: usize = mode.chars().count() + words.iter().map(Span::width).sum::<usize>();
-    let dashes = "-".repeat((area.width as usize).saturating_sub(used));
-    let mut spans = vec![
-        Span::styled(mode, theme::DIM),
-        Span::styled(dashes, theme::DIM),
-    ];
-    spans.extend(words);
-    frame.render_widget(Line::from(spans), area);
 }
+
+fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
+    let draft_hints = |idle| match app.status {
+        Status::Streaming => match app.stop_escape_count() {
+            Some(1) => "Esc stop",
+            Some(_) => "Esc ×2 stop",
+            None => "",
+        },
+        Status::Reconnecting => "reconnecting",
+        Status::Idle if app.overlay == Overlay::None => idle,
+        Status::Idle => "",
+    };
+    let (mode, style, hints) = match app.mode {
+        _ if app.picker().is_some_and(|p| p.filtering) => {
+            ("filter", theme::ACCENT, "Enter open · Esc back")
+        }
+        _ if app.searching => ("search", theme::ACCENT, "Enter search · Esc cancel"),
+        Mode::Cmd => ("command", theme::ACCENT, "Enter run · Esc cancel"),
+        Mode::Visual => ("visual", theme::VISUAL, "j/k select · y yank · Esc back"),
+        Mode::Normal => ("normal", theme::NORMAL, draft_hints("i insert · ? help")),
+        Mode::Insert => (
+            "insert",
+            theme::ACCENT,
+            draft_hints("Esc normal · Tab model"),
+        ),
+    };
+    let mut line = Line::from(Span::styled(mode, style));
+    if let Some(key) = app.pending {
+        line.push_span(Span::styled(format!(" {key}"), theme::PLAIN));
+    }
+    let width = usize::from(area.width);
+    let room = width.saturating_sub(line.width() + 3);
+    let mut right = Line::default();
+    if room > 0
+        && app.status == Status::Idle
+        && let Some(error) = &app.last_error
+    {
+        right.push_span(Span::styled(elide(error, room), theme::ERROR));
+    }
+    if let Some(note) = &app.yank_note
+        && right.width() + 3 < room
+    {
+        if right.width() > 0 {
+            right.push_span(Span::styled(" · ", theme::DIM));
+        }
+        right.push_span(Span::styled(elide(note, room - right.width()), theme::DIM));
+    }
+    if right.width() == 0 {
+        push_hints(&mut right, hints, room);
+    }
+    line.push_span(" ");
+    if right.width() > 0 {
+        right.spans.insert(0, Span::raw(" "));
+    }
+    let gap = width.saturating_sub(line.width() + right.width());
+    line.push_span(Span::styled("─".repeat(gap), theme::DIM));
+    line.extend(right.spans);
+    frame.render_widget(line, area);
+}
+
+const DRAFT_PREFIX: &str = "❯ ";
 
 const INPUT_ROWS_CAP: u16 = 8;
 
@@ -839,7 +877,7 @@ fn input_height(app: &App, frame: Rect) -> u16 {
     } else if filtering || app.searching {
         ("/", &app.input)
     } else {
-        ("> ", &app.input)
+        (DRAFT_PREFIX, &app.input)
     };
     let chars: Vec<char> = prefix.chars().chain(text.chars()).collect();
     let count = chars.len();
@@ -884,7 +922,7 @@ fn draw_input(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             theme::DIM
         };
-        ("> ", theme::ACCENT, &app.input, style, app.cursor)
+        (DRAFT_PREFIX, theme::ACCENT, &app.input, style, app.cursor)
     };
 
     let width = (area.width.max(1)) as usize;
@@ -1097,6 +1135,7 @@ const HELP: &[&str] = &[
     "Enter       send or steer · Ctrl-J newline",
     "Esc / i     normal / insert · Esc twice stops",
     "Tab         model and thinking (:model)",
+    "U           usage and streaming (:status)",
     "Ctrl-P      sessions · Ctrl-N new",
     "j / k       scroll · / search · v select · y copy",
     ":attach     add an image by path",
@@ -1189,7 +1228,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::draw;
-    use crate::app::{App, Block, Overlay, Picker};
+    use crate::app::{App, Block, Command, NetEvent, Overlay, Picker};
 
     fn rendered(app: &mut App) -> ratatui::buffer::Buffer {
         rendered_at(app, 100, 30)
@@ -1268,6 +1307,7 @@ mod tests {
                     context_window: Some(840_000),
                     ..Default::default()
                 }),
+                context_observed_at: chrono::Utc::now().timestamp(),
                 allowance_observed_at: chrono::Utc::now().timestamp(),
                 allowance: vec![AllowanceWindow {
                     window_seconds: Some(18_000),
@@ -1335,6 +1375,92 @@ mod tests {
         let popup = plain_text(&rendered(&mut app));
         assert!(popup.contains("ctx 756k/840k · stale · 5h 65% left"));
         assert!(popup.contains("Stale: the last allowance refresh failed or is overdue"));
+    }
+
+    #[test]
+    fn composer_keeps_the_draft_and_drops_whole_hints() {
+        let mut app = App::new();
+        app.set_launch_dir(Some("/tmp/sample".into()));
+        let fresh = plain_text(&rendered_at(&mut app, 60, 16));
+        println!("{fresh}");
+        assert!(fresh.contains("sample · Enter send"));
+        let mut app = working_session();
+        app.set_launch_dir(Some("/tmp/sample".into()));
+        app.on_paste("fix the parser");
+        let buffer = rendered_at(&mut app, 60, 12);
+        let text = plain_text(&buffer);
+        println!("{text}");
+        assert!(!text.contains("sample"));
+        assert_eq!(text.matches("arc").count(), 1);
+        assert!(text.contains(&format!(
+            "  insert {} Esc normal · Tab model  \n  ❯ fix the parser",
+            "─".repeat(26)
+        )));
+        assert_eq!(buffer[(2, 10)].fg, ratatui::style::Color::Indexed(208));
+        assert_eq!(buffer[(2, 11)].fg, buffer[(2, 10)].fg);
+        let narrow = plain_text(&rendered_at(&mut app, 26, 12));
+        assert!(narrow.contains("  insert ──── Esc normal  "));
+        app.on_key(key(KeyCode::Esc));
+        let normal = plain_text(&rendered_at(&mut app, 60, 12));
+        println!("{normal}");
+        assert!(normal.contains("  normal ─") && normal.contains("i insert · ? help"));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(plain_text(&rendered(&mut app)).contains("  normal d ─"));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.input, "fix the parser");
+    }
+
+    #[test]
+    fn composer_streaming_counters_live_in_status_and_escape_still_stops() {
+        let mut app = working_session();
+        app.on_paste("continue");
+        app.on_key(key(KeyCode::Enter));
+        app.on_net(NetEvent::Accepted {
+            session_id: "code".into(),
+        });
+        app.on_net(NetEvent::Delta("response".into()));
+        let text = plain_text(&rendered_at(&mut app, 60, 14));
+        println!("{text}");
+        assert!(text.contains("─ Esc ×2 stop  ") && !text.contains("~2 tok"));
+        app.on_key(key(KeyCode::Esc));
+        assert!(plain_text(&rendered(&mut app)).contains("─ Esc stop  "));
+        app.on_key(key(KeyCode::Char('U')));
+        let popup = plain_text(&rendered(&mut app));
+        println!("{popup}");
+        assert!(popup.contains("Streaming: ") && popup.contains("s · ~2 tok"));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(
+            app.on_key(key(KeyCode::Esc)),
+            Some(Command::CancelTurn { .. })
+        ));
+    }
+
+    #[test]
+    fn composer_tracks_the_active_prompt_and_notices() {
+        let mut app = working_session();
+        app.on_key(key(KeyCode::Esc));
+        for (c, label, hint) in [
+            ('v', "visual", "y yank"),
+            ('/', "search", "Enter search"),
+            (':', "command", "Enter run"),
+        ] {
+            app.on_key(key(KeyCode::Char(c)));
+            let text = plain_text(&rendered(&mut app));
+            assert!(
+                text.contains(&format!("  {label} ─")) && text.contains(hint),
+                "{text}"
+            );
+            app.on_key(key(KeyCode::Esc));
+        }
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Char('/')));
+        let text = plain_text(&rendered(&mut app));
+        assert!(text.contains("  filter ─") && text.contains("Enter open · Esc back"));
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Esc));
+        app.last_error = Some("request failed".into());
+        app.yank_note = Some("yanked".into());
+        assert!(plain_text(&rendered(&mut app)).contains("request failed · yanked"));
     }
 
     #[test]

@@ -234,7 +234,7 @@ pub struct App {
     pub cursor: usize,
     pub mode: Mode,
     pub cmd: String,
-    pending: Option<char>,
+    pub pending: Option<char>,
     pub session_id: Option<String>,
     pub sessions: Vec<SessionInfo>,
     pub session_status: HashMap<String, arc_proto::v1::SessionStatus>,
@@ -373,6 +373,14 @@ impl App {
 
     pub fn set_launch_dir(&mut self, dir: Option<PathBuf>) {
         self.launch_dir = dir;
+    }
+
+    pub fn launch_folder(&self) -> Option<&str> {
+        if self.session_id.is_some() {
+            return None;
+        }
+        let dir = self.launch_dir.as_deref()?;
+        dir.file_name().unwrap_or(dir.as_os_str()).to_str()
     }
 
     pub(super) fn push_block(&mut self, mut block: Block) {
@@ -677,6 +685,7 @@ impl App {
             KeyCode::Char('N') => self.search_next(false),
             KeyCode::Char('s') => return self.open_picker(),
             KeyCode::Char('?') => self.overlay = Overlay::Help { scroll: 0 },
+            KeyCode::Char('U') => self.overlay = Overlay::SessionStatus,
             KeyCode::Char('y') if self.status != Status::Streaming => {
                 return self.yank_last_reply();
             }
