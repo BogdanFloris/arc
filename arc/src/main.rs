@@ -240,7 +240,10 @@ fn display_clock() -> tokio::time::Interval {
 }
 
 fn needs_session_metadata(app: &App, event: &NetEvent) -> bool {
-    if matches!(event, NetEvent::SessionAppended { .. }) {
+    if matches!(
+        event,
+        NetEvent::SessionAppended { .. } | NetEvent::Rewound(_)
+    ) {
         return true;
     }
     let (NetEvent::Turn {
@@ -269,7 +272,7 @@ fn yank(text: &str) {
 fn set_cursor_style(mode: Mode) {
     let style = match mode {
         Mode::Insert | Mode::Cmd => SetCursorStyle::SteadyBar,
-        Mode::Normal | Mode::Visual => SetCursorStyle::SteadyBlock,
+        Mode::Normal | Mode::Visual | Mode::Rewind => SetCursorStyle::SteadyBlock,
     };
     let mut out = std::io::stdout();
     let _ = crossterm::execute!(out, style);

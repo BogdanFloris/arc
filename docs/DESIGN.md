@@ -68,6 +68,15 @@ Only active Markdown topics enter the index or memory tools. Retire legacy
 records with deletion events. Keep historical events replayable, without
 rewriting the archive or running migration code at startup.
 
+## Rewind
+
+In normal mode, `R` selects the latest user message in an idle conversation.
+Use `k` and `j` to choose another user message, `Esc` to cancel or `Enter`
+to open a new conversation just before that message. Restore the selected
+message as an editable draft. Keep the original conversation, its draft and
+the current model, effort and working directory. Reuse session lineage, not
+a copy of the transcript. Never replay tools or undo changes to files.
+
 ## Conversation recall
 
 Keep history separate from personal memory. Use `session_search` on demand

@@ -299,6 +299,18 @@ async fn request(
                 .map(server_frame::Msg::ModelList)
         }
         Some(client_frame::Msg::CreateSession(create)) => Ok(create_session(engine, &create)),
+        Some(client_frame::Msg::RewindSession(request)) => {
+            if supervisor.turn_running(&request.session_id) {
+                Ok(error_frame(
+                    "turn_running",
+                    "Wait for the current turn to finish",
+                ))
+            } else {
+                engine
+                    .rewind_session(&request.session_id, request.message_seq)
+                    .map(server_frame::Msg::SessionRewound)
+            }
+        }
         Some(client_frame::Msg::CancelTurn(cancel)) => {
             Ok(if supervisor.cancel(&cancel.session_id) {
                 accepted(cancel.session_id)
@@ -680,6 +692,7 @@ fn error_frame(code: &str, msg: impl std::fmt::Display) -> server_frame::Msg {
 
 fn error_code(error: &SessionError) -> &'static str {
     match error {
+        SessionError::InvalidRewind => "invalid_rewind",
         SessionError::EmptyMessage => "empty_message",
         SessionError::Attachment(_) => "invalid_attachment",
         SessionError::AttachmentsUnsupported { .. } => "unsupported_attachment",
@@ -725,6 +738,7 @@ fn kind(frame: &ClientFrame) -> &'static str {
         Some(client_frame::Msg::CancelJob(_)) => "cancel_job",
         Some(client_frame::Msg::DropSteers(_)) => "drop_steers",
         Some(client_frame::Msg::CreateSession(_)) => "create_session",
+        Some(client_frame::Msg::RewindSession(_)) => "rewind_session",
         Some(client_frame::Msg::ForkSession(_)) => "fork_session",
         Some(client_frame::Msg::MarkBranch(_)) => "mark_branch",
         Some(client_frame::Msg::CancelTurn(_)) => "cancel_turn",
@@ -1311,6 +1325,82 @@ mod tests {
         assert_eq!(text, "re: still here");
         assert!(!ended(closing).partial);
 
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_preserves_the_original_and_only_inherits_the_prefix() {
+        let mut harness = Harness::start(Script::Echo).await;
+        let mut ws = harness.connect().await;
+        send(&mut ws, 1, say("", "first")).await;
+        let (original, _, _) = turn(&mut ws, 1).await;
+        let picture = ImageAttachment {
+            name: "screen.png".into(),
+            media_type: "image/png".into(),
+            data: b"\x89PNG\r\n\x1a\nrewind".to_vec(),
+        };
+        send(
+            &mut ws,
+            2,
+            client_frame::Msg::SendMessage(SendMessage {
+                session_id: original.clone(),
+                content: "second".into(),
+                attachments: vec![picture.clone()],
+            }),
+        )
+        .await;
+        turn(&mut ws, 2).await;
+        let before = history(&mut ws, 3, &original).await;
+        let mut client = arc_core::client::Client::connect(&format!("ws://{}", harness.addr))
+            .await
+            .unwrap();
+        assert!(
+            client
+                .rewind_session(&original, before.entries[1].seq)
+                .await
+                .is_err()
+        );
+        let draft = client
+            .rewind_session(&original, before.entries[2].seq)
+            .await
+            .unwrap();
+        assert_eq!(draft.content, "second");
+        assert_eq!(draft.attachments, [picture]);
+        assert_ne!(draft.session_id, original);
+        let child = &draft.session_id;
+        assert_eq!(
+            history(&mut ws, 4, child).await.entries,
+            before.entries[..2]
+        );
+        assert!(
+            client
+                .rewind_session(child, before.entries[2].seq)
+                .await
+                .is_err()
+        );
+        send(&mut ws, 5, say(child, "instead")).await;
+        turn(&mut ws, 5).await;
+        assert!(harness.provider.requests().iter().any(|request| matches!(request.messages.as_slice(), [Message::Text {content: first, ..}, Message::Text {role: Role::Assistant, ..}, Message::Text {content: last, ..}] if first == "first" && last == "instead")));
+        assert_eq!(history(&mut ws, 6, &original).await, before);
+        let again = client
+            .rewind_session(child, before.entries[0].seq)
+            .await
+            .unwrap();
+        assert_eq!(again.content, "first");
+        assert!(
+            history(&mut ws, 7, &again.session_id)
+                .await
+                .entries
+                .is_empty()
+        );
+        let mut rebuilt = Projection::open(&harness.dir.path().join("rebuilt.db")).unwrap();
+        let log = Log::open(harness.dir.path()).unwrap();
+        arc_core::projection::replay(log.reader().unwrap(), &mut rebuilt).unwrap();
+        let reader = Reader::open(&harness.dir.path().join("rebuilt.db")).unwrap();
+        assert_eq!(
+            reader.transcript(child).unwrap(),
+            history(&mut ws, 8, child).await.entries
+        );
         harness.stop().await;
     }
 

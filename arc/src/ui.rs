@@ -979,6 +979,11 @@ fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
         }
         _ if app.searching => ("search", theme::ACCENT, "Enter search · Esc cancel"),
         Mode::Cmd => ("command", theme::ACCENT, "Enter run · Esc cancel"),
+        Mode::Rewind => (
+            "rewind",
+            theme::VISUAL,
+            "j/k select · Enter edit · Esc cancel",
+        ),
         Mode::Visual => (
             "visual",
             theme::VISUAL,
@@ -1327,6 +1332,7 @@ const HELP: &[&str] = &[
     "U           usage and streaming (:status)",
     "Ctrl-P      sessions · Ctrl-N new",
     "v           o or click to toggle steps · Ctrl-O all",
+    "R           rewind to your message in a new chat",
     "y / Y       copy last reply / conversation",
     ":attach     add an image by path",
     ":compact    summarize older messages",
@@ -1806,6 +1812,78 @@ mod tests {
                 "{steered}"
             );
         }
+    }
+
+    #[test]
+    fn rewind_selects_user_messages_and_opens_an_editable_draft() {
+        use crate::app::Mode;
+        use arc_proto::v1::{HistoryEntry, HistoryMessage, Role, Source, history_entry};
+        let mut app = working_session();
+        app.mode = Mode::Normal;
+        assert!(matches!(
+            app.on_key(key(KeyCode::Char('R'))),
+            Some(Command::History { .. })
+        ));
+        let message = |seq, role: Role, text: &str| HistoryEntry {
+            seq,
+            entry: Some(history_entry::Entry::Message(HistoryMessage {
+                role: role as i32,
+                source: if role == Role::User {
+                    Source::User
+                } else {
+                    Source::Model
+                } as i32,
+                content: text.into(),
+                ..Default::default()
+            })),
+        };
+        app.on_net(NetEvent::History {
+            session_id: "code".into(),
+            entries: vec![
+                message(2, Role::User, "Check the parser."),
+                message(5, Role::Assistant, "It skips blank lines."),
+                message(8, Role::User, "Fix it."),
+                message(10, Role::Assistant, "Done."),
+            ],
+        });
+        assert_eq!(app.visual_range(), Some((2, 2)));
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(app.visual_range(), Some((0, 0)));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        app.on_key(key(KeyCode::Char('R')));
+        let frame = plain_text(&rendered(&mut app));
+        println!("{frame}");
+        assert!(frame.contains("rewind") && frame.contains("Enter edit"));
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Some(Command::Rewind { message_seq: 8, .. })
+        ));
+        assert!(app.on_key(key(KeyCode::Enter)).is_none());
+        let draft = arc_proto::v1::SessionRewound {
+            session_id: "new".into(),
+            content: "Fix it.".into(),
+            attachments: vec![],
+        };
+        assert_eq!(
+            app.on_net(NetEvent::Rewound(draft)),
+            Some(Command::History {
+                session_id: "new".into()
+            })
+        );
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.input, "Fix it.");
+        app.on_net(NetEvent::History {
+            session_id: "new".into(),
+            entries: vec![
+                message(2, Role::User, "Check the parser."),
+                message(5, Role::Assistant, "It skips blank lines."),
+            ],
+        });
+        let frame = plain_text(&rendered(&mut app));
+        println!("{frame}");
+        assert!(frame.contains("❯ Fix it.") && !frame.contains("Done."));
     }
 
     #[test]

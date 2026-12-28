@@ -234,6 +234,30 @@ impl Client {
         .await
     }
 
+    #[tracing::instrument(
+        name = "client.rewind_session",
+        skip_all,
+        fields(session_id, message_seq)
+    )]
+    pub async fn rewind_session(
+        &mut self,
+        session_id: &str,
+        message_seq: u64,
+    ) -> Result<arc_proto::v1::SessionRewound, Error> {
+        match self
+            .request(client_frame::Msg::RewindSession(
+                arc_proto::v1::RewindSession {
+                    session_id: session_id.into(),
+                    message_seq,
+                },
+            ))
+            .await?
+        {
+            server_frame::Msg::SessionRewound(reply) => Ok(reply),
+            other => Err(unexpected("SessionRewound", &other)),
+        }
+    }
+
     #[tracing::instrument(name = "client.compact_session", skip_all, fields(session_id))]
     pub async fn compact_session(
         &mut self,
@@ -407,6 +431,7 @@ impl Turn<'_> {
             | server_frame::Msg::SessionHistory(_)
             | server_frame::Msg::MemoryReviewItems(_)
             | server_frame::Msg::MemoryRecords(_)
+            | server_frame::Msg::SessionRewound(_)
             | server_frame::Msg::MemoryChanges(_)
             | server_frame::Msg::JobList(_)
             | server_frame::Msg::ProjectList(_)
@@ -434,6 +459,7 @@ fn unexpected(wanted: &str, got: &server_frame::Msg) -> Error {
         server_frame::Msg::ToolCallEnded(_) => "ToolCallEnded",
         server_frame::Msg::MemoryReviewItems(_) => "MemoryReviewItems",
         server_frame::Msg::MemoryRecords(_) => "MemoryRecords",
+        server_frame::Msg::SessionRewound(_) => "SessionRewound",
         server_frame::Msg::MemoryChanges(_) => "MemoryChanges",
         server_frame::Msg::JobList(_) => "JobList",
         server_frame::Msg::ProjectList(_) => "ProjectList",

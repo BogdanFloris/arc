@@ -17,6 +17,10 @@ pub const PAGE: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Rewind {
+        session_id: String,
+        message_seq: u64,
+    },
     List,
     History {
         session_id: String,
@@ -55,6 +59,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetEvent {
+    Rewound(arc_proto::v1::SessionRewound),
     Turn {
         session_id: Option<String>,
         acknowledged: bool,
@@ -188,6 +193,7 @@ pub enum Mode {
     Insert,
     Cmd,
     Visual,
+    Rewind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -205,11 +211,15 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub block: Block,
+    user_seq: Option<u64>,
 }
 
 impl From<Block> for Entry {
     fn from(block: Block) -> Self {
-        Self { block }
+        Self {
+            block,
+            user_seq: None,
+        }
     }
 }
 
@@ -278,6 +288,7 @@ pub struct App {
     search_stash: Option<String>,
     visual_anchor: usize,
     visual_point: bool,
+    pending_rewind: bool,
     visual_boundary: usize,
     pending_first: Option<(String, Vec<ImageAttachment>)>,
     pending_model: bool,
@@ -366,6 +377,7 @@ impl App {
             search_stash: None,
             visual_anchor: 0,
             visual_point: false,
+            pending_rewind: false,
             visual_boundary: 0,
             pending_first: None,
             pending_model: false,
@@ -488,6 +500,12 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
+        if self.pending_rewind {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                self.quit = true;
+            }
+            return None;
+        }
         self.details_held_focus = None;
         self.yank_note = None;
         match key.code {
@@ -550,7 +568,7 @@ impl App {
             Mode::Insert => self.on_insert(key.code),
             Mode::Normal => self.on_normal(key.code),
             Mode::Cmd => self.on_cmd(key.code),
-            Mode::Visual => self.on_visual(key.code),
+            Mode::Visual | Mode::Rewind => self.on_visual(key.code),
         }
     }
 
@@ -566,7 +584,7 @@ impl App {
             Mode::Cmd => self.cmd.push_str(&first_line()),
             _ if self.searching => self.insert_text(&first_line()),
             Mode::Insert | Mode::Normal => self.insert_text(&text),
-            Mode::Visual => {}
+            Mode::Visual | Mode::Rewind => {}
         }
         None
     }
@@ -586,6 +604,7 @@ impl App {
         }
         match code {
             KeyCode::Char('c') => self.quit = true,
+            _ if self.mode == Mode::Rewind => return None,
             KeyCode::Char('u') if self.picker().is_some() => self.page_picker_selection(true),
             KeyCode::Char('d') if self.picker().is_some() => self.page_picker_selection(false),
             KeyCode::Char('u') => self.on_scroll(true, PAGE),
@@ -747,6 +766,7 @@ impl App {
             }
             KeyCode::Char('V') if self.status != Status::Streaming => self.enter_visual(false),
             KeyCode::Char('v') => self.enter_visual(true),
+            KeyCode::Char('R') => return self.enter_rewind(),
             KeyCode::Char('Y') if self.status != Status::Streaming => return self.yank_all(),
             KeyCode::Char(':') => {
                 self.cmd.clear();
@@ -773,6 +793,37 @@ impl App {
             self.yank_note = Some("nothing to yank".to_owned());
             None
         }
+    }
+
+    fn enter_rewind(&mut self) -> Option<Command> {
+        if self.status != Status::Idle || self.pending_model || self.refetch_in_flight {
+            self.yank_note = Some("Wait for the conversation to be idle".into());
+            return None;
+        }
+        if !self.input.is_empty() || !self.pending_attachments.is_empty() {
+            self.yank_note = Some("Clear the draft before rewinding".into());
+            return None;
+        }
+        let Some(at) = self
+            .transcript
+            .iter()
+            .rposition(|e| matches!(e.block, Block::You(_)))
+        else {
+            self.yank_note = Some("No message to rewind".into());
+            return None;
+        };
+        let session_id = self.session_id.clone()?;
+        self.search = None;
+        self.mode = Mode::Rewind;
+        self.visual_point = true;
+        self.visual_boundary = at;
+        self.follow_point();
+        // Locally echoed prompts have no durable sequence until history arrives.
+        if self.transcript[at].user_seq.is_none() {
+            self.refetch_in_flight = true;
+            return Some(Command::History { session_id });
+        }
+        None
     }
 
     fn enter_visual(&mut self, point: bool) {
@@ -810,6 +861,9 @@ impl App {
 
     fn is_visual_stop(&self, i: usize) -> bool {
         let block = &self.transcript[i].block;
+        if self.mode == Mode::Rewind {
+            return self.transcript[i].user_seq.is_some();
+        }
         matches!(block, Block::You(_) | Block::Arc { .. } | Block::System(_))
             || (foldable(block) && (i == 0 || !foldable(&self.transcript[i - 1].block)))
     }
@@ -864,6 +918,28 @@ impl App {
     }
 
     fn on_visual(&mut self, code: KeyCode) -> Option<Command> {
+        if self.mode == Mode::Rewind {
+            match code {
+                KeyCode::Esc => {
+                    self.mode = Mode::Normal;
+                    self.pending.clear();
+                    return None;
+                }
+                _ if self.refetch_in_flight => return None,
+                KeyCode::Enter => {
+                    let session_id = self.session_id.clone()?;
+                    let message_seq = self.transcript.get(self.visual_boundary)?.user_seq?;
+                    self.pending_rewind = true;
+                    self.pending.clear();
+                    return Some(Command::Rewind {
+                        session_id,
+                        message_seq,
+                    });
+                }
+                KeyCode::Char('j' | 'k' | 'g' | 'G') => {}
+                _ => return None,
+            }
+        }
         if !self.pending.is_empty() {
             self.pending.clear();
             if code == KeyCode::Char('g') {
@@ -916,7 +992,7 @@ impl App {
     }
 
     pub fn visual_range(&self) -> Option<(usize, usize)> {
-        if self.mode != Mode::Visual {
+        if !matches!(self.mode, Mode::Visual | Mode::Rewind) {
             return None;
         }
         let last = self.transcript.len().checked_sub(1)?;
@@ -926,7 +1002,7 @@ impl App {
     }
 
     pub fn visual_boundary(&self) -> Option<usize> {
-        if self.mode != Mode::Visual || self.transcript.is_empty() {
+        if !matches!(self.mode, Mode::Visual | Mode::Rewind) || self.transcript.is_empty() {
             return None;
         }
         Some(self.visual_boundary.min(self.transcript.len() - 1))
@@ -1553,7 +1629,7 @@ impl App {
         let count = match self.mode {
             Mode::Insert => 2,
             Mode::Normal => 1,
-            Mode::Cmd | Mode::Visual => return None,
+            Mode::Cmd | Mode::Visual | Mode::Rewind => return None,
         };
         Some(count + u8::from(!self.pending.is_empty()))
     }
@@ -1733,6 +1809,14 @@ impl App {
                         current,
                     })
                 });
+                if self.mode == Mode::Rewind && !self.pending_rewind && !appended_only {
+                    if self.transcript.iter().any(|e| e.user_seq.is_some()) {
+                        self.jump_point(true);
+                    } else {
+                        self.mode = Mode::Normal;
+                        self.yank_note = Some("No saved message to rewind".into());
+                    }
+                }
                 if self.mode == Mode::Visual && !appended_only {
                     self.mode = Mode::Normal;
                 }
@@ -1869,6 +1953,10 @@ impl App {
             }
             NetEvent::RequestFailed { code, msg } => {
                 self.pending_model = false;
+                self.pending_rewind = false;
+                if self.mode == Mode::Rewind {
+                    self.mode = Mode::Normal;
+                }
                 self.refetch_in_flight = false;
                 let unsent = self.restore_unsent_create();
                 self.last_error = Some(code.clone());
@@ -1911,6 +1999,17 @@ impl App {
                 }
                 None
             }
+            NetEvent::Rewound(reply) => {
+                if !std::mem::take(&mut self.pending_rewind) {
+                    return None;
+                }
+                let command = self.start_session(Some(reply.session_id));
+                self.input = reply.content;
+                self.cursor = self.input.len();
+                self.pending_attachments = reply.attachments;
+                self.mode = Mode::Insert;
+                command
+            }
             NetEvent::SessionCreated { session_id } => {
                 if std::mem::take(&mut self.pending_model) {
                     self.session_id = Some(session_id);
@@ -1931,6 +2030,10 @@ impl App {
             }
             NetEvent::Disconnected { .. } => {
                 self.pending_model = false;
+                self.pending_rewind = false;
+                if self.mode == Mode::Rewind {
+                    self.mode = Mode::Normal;
+                }
                 self.refetch_in_flight = false;
                 // the create's reply never arrived, and its text was never sent
                 if self.restore_unsent_create() {
@@ -2634,7 +2737,8 @@ fn history_blocks(entries: Vec<HistoryEntry>) -> Vec<Entry> {
                         *reply = text;
                     }
                     let is_arc = matches!(block, Block::Arc { .. });
-                    blocks.push(Entry::from(block));
+                    let user_seq = matches!(block, Block::You(_)).then_some(entry.seq);
+                    blocks.push(Entry { block, user_seq });
                     if is_arc && !sources.is_empty() {
                         blocks.push(Entry::from(Block::Sources(sources)));
                     }

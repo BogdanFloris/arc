@@ -378,6 +378,13 @@ async fn handle(
 ) -> Option<Client> {
     let mut client = client;
     let result = match command {
+        Command::Rewind {
+            session_id,
+            message_seq,
+        } => client
+            .rewind_session(&session_id, message_seq)
+            .await
+            .map(|reply| Some(NetEvent::Rewound(reply))),
         Command::List => client
             .list_sessions()
             .await

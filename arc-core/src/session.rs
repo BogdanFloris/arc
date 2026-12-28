@@ -104,6 +104,9 @@ pub enum Error {
     #[error("session provider: {0}")]
     Provider(#[from] provider::Error),
 
+    #[error("rewind requires a user message from this conversation")]
+    InvalidRewind,
+
     #[error("refusing to send an empty message")]
     EmptyMessage,
 
@@ -444,6 +447,71 @@ impl Engine {
             }),
         )?;
         Ok(())
+    }
+
+    pub fn rewind_session(
+        &self,
+        id: &str,
+        message_seq: u64,
+    ) -> Result<arc_proto::v1::SessionRewound, Error> {
+        let guard = self.turn_guard(id);
+        let _turn = guard.try_lock().map_err(|_| Error::ThinkingWhileBusy {
+            session_id: id.into(),
+        })?;
+        let (provider, model) =
+            self.session_identity(id)?
+                .ok_or_else(|| Error::UnknownSession {
+                    session_id: id.into(),
+                })?;
+        if self.session_role(id)? != Some(SessionRole::Chat) {
+            return Err(Error::HistoricalSession {
+                session_id: id.into(),
+            });
+        }
+        let (created, content, attachments) = self.with_store(|store| {
+            let p = store.projection();
+            let Some((
+                _,
+                MessageRow::Message {
+                    role,
+                    source,
+                    content,
+                    attachments,
+                    ..
+                },
+            )) = p
+                .original_lineage_rows(id)?
+                .into_iter()
+                .find(|(seq, _)| *seq == message_seq)
+            else {
+                return Err(Error::InvalidRewind);
+            };
+            if role != Role::User as i32 || source != Source::User as i32 {
+                return Err(Error::InvalidRewind);
+            }
+            // An inherited selection must cut its owner's history, not the leaf's.
+            let (parent_session, _) = p.message_owner(message_seq)?.ok_or(Error::InvalidRewind)?;
+            let created = SessionCreated {
+                session_id: uuid::Uuid::new_v4().to_string(),
+                parent_session,
+                fork_point: message_seq - 1,
+                provider,
+                model,
+                role: SessionRole::Chat as i32,
+                choice: p.session_choice(id)?.unwrap_or_default(),
+                working_directory: p.session_working_directory(id)?.unwrap_or_default(),
+                thinking: p.session_thinking(id)?.unwrap_or_default(),
+                ..Default::default()
+            };
+            Ok((created, content, attachments))
+        })?;
+        let session_id = created.session_id.clone();
+        self.record(Source::User, session_event::Event::SessionCreated(created))?;
+        Ok(arc_proto::v1::SessionRewound {
+            session_id,
+            content,
+            attachments,
+        })
     }
 
     pub fn session_thinking(
@@ -1745,9 +1813,11 @@ impl Engine {
                     });
                 updates.insert(0, (summary_position, summary_effort));
             }
-            // A previous model's effort labels may not exist on this model.
+            // A rewind may inherit changes ending at a different effort. A previous
+            // model's effort labels may also be unsupported on this model.
             let supported = runner.provider.supported_efforts(&runner.model);
-            if (thinking != Thinking::Default && !supported.contains(&thinking))
+            if current != effective
+                || (thinking != Thinking::Default && !supported.contains(&thinking))
                 || updates
                     .iter()
                     .any(|(_, level)| *level == Thinking::Default || !supported.contains(level))
