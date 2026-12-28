@@ -382,6 +382,9 @@ impl App {
             return None;
         }
         let dir = self.launch_dir.as_deref()?;
+        if std::env::var_os("HOME").as_deref() == Some(dir.as_os_str()) {
+            return Some("~");
+        }
         dir.file_name().unwrap_or(dir.as_os_str()).to_str()
     }
 

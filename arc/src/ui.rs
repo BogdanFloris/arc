@@ -16,7 +16,7 @@ const CONTINUATION: &str = "  ";
 
 const GAP: u16 = 1;
 
-const WORDMARK: [&str; WORDMARK_ROWS as usize] = [
+const WORDMARK: [&str; 4] = [
     r"  __ _ _ __ ___ ",
     r" / _` | '__/ __|",
     r"| (_| | | | (__ ",
@@ -25,15 +25,11 @@ const WORDMARK: [&str; WORDMARK_ROWS as usize] = [
 
 const TAGLINE: &str = "autonomous robotic core";
 
-const MASTHEAD: u16 = WORDMARK_ROWS + 1;
-
-const WORDMARK_ROWS: u16 = 4;
-
 const MASTHEAD_FLOOR: u16 = 12;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let input_height = input_height(app, frame.area());
-    let [transcript, _gap, rule, input] = Layout::vertical([
+    let [transcript, gap, rule, input] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(GAP),
         Constraint::Length(1),
@@ -41,24 +37,21 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
-    let masthead_height = if app.session_id.is_none()
+    let welcome = inset(transcript.union(gap));
+    if app.session_id.is_none()
         && app.transcript.is_empty()
-        && transcript.height >= MASTHEAD_FLOOR
+        && welcome.height >= MASTHEAD_FLOOR
+        && usize::from(welcome.width) >= TAGLINE.len()
     {
-        MASTHEAD
+        if app.overlay == Overlay::None {
+            draw_masthead(frame, welcome, app);
+        }
     } else {
-        3
-    };
-    let [masthead, body] =
-        Layout::vertical([Constraint::Length(masthead_height), Constraint::Fill(1)])
-            .areas(transcript);
-    if masthead_height == MASTHEAD {
-        draw_masthead(frame, inset(masthead), app);
-    } else {
-        draw_session_heading(frame, inset(masthead), app);
+        let [heading, body] =
+            Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(transcript);
+        draw_session_heading(frame, inset(heading), app);
+        draw_transcript(frame, inset(body), app);
     }
-
-    draw_transcript(frame, inset(body), app);
     draw_rule(frame, inset(rule), app);
     draw_input(frame, inset(input), app);
     match &app.overlay {
@@ -732,33 +725,46 @@ fn status_tokens(tokens: u32) -> String {
 }
 
 fn draw_masthead(frame: &mut Frame, area: Rect, app: &App) {
-    let tagline = app.transcript.is_empty();
-    let lines: Vec<Line> = WORDMARK
-        .iter()
-        .enumerate()
-        .map(|(row, art)| {
-            if tagline && row + 1 == WORDMARK.len() {
-                Line::from(vec![
-                    Span::styled(*art, theme::ACCENT),
-                    Span::styled(format!("  {TAGLINE}"), theme::DIM),
-                ])
-            } else {
-                Line::styled(*art, theme::ACCENT)
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), area);
-    if area.height > WORDMARK_ROWS {
-        let room = usize::from(area.width);
-        let mut line = Line::default();
-        if let Some(folder) = app.launch_folder() {
-            line.push_span(Span::styled(elide(folder, room), theme::ACCENT));
-        }
-        push_hints(&mut line, "Enter send · Esc normal · Ctrl-P sessions", room);
-        frame.render_widget(
-            line,
-            Rect::new(area.x, area.y + WORDMARK_ROWS, area.width, 1),
-        );
+    let hint = if app.mode == Mode::Normal && !app.searching && app.pending.is_empty() {
+        "? help"
+    } else {
+        "Esc ? help"
+    };
+    let mut help = Line::default();
+    if let Some(folder) = app.launch_folder() {
+        let room = usize::from(area.width) - hint.len() - 3;
+        let label = if textwrap::core::display_width(folder) <= room {
+            folder.to_owned()
+        } else {
+            let mut width = 0;
+            let mut prefix: String = folder
+                .chars()
+                .take_while(|c| {
+                    width += textwrap::core::display_width(c.encode_utf8(&mut [0; 4]));
+                    width < room
+                })
+                .collect();
+            prefix.push('…');
+            prefix
+        };
+        help.push_span(Span::styled(label, theme::ACCENT));
+        help.push_span(Span::styled(" · ", theme::DIM));
+    }
+    help.push_span(Span::styled(hint, theme::DIM));
+
+    let lines = WORDMARK
+        .into_iter()
+        .map(|row| Line::styled(row, theme::ACCENT))
+        .chain([
+            Line::default(),
+            Line::default(),
+            Line::styled(TAGLINE, theme::DIM),
+            Line::default(),
+            help,
+        ]);
+    let top = (usize::from(area.height) - WORDMARK.len() - 5) / 2;
+    for (row, line) in area.rows().skip(top).zip(lines) {
+        frame.render_widget(line.centered(), row);
     }
 }
 
@@ -1380,12 +1386,48 @@ mod tests {
     }
 
     #[test]
-    fn composer_keeps_the_draft_and_drops_whole_hints() {
+    fn welcome_centers_the_folder_and_shows_the_keys_for_help() {
         let mut app = App::new();
         app.set_launch_dir(Some("/tmp/sample".into()));
-        let fresh = plain_text(&rendered_at(&mut app, 60, 16));
-        println!("{fresh}");
-        assert!(fresh.contains("sample · Enter send"));
+        for width in [27, 32, 44, 60, 80, 118] {
+            let text = plain_text(&rendered_at(&mut app, width, 24));
+            let rows: Vec<_> = text.lines().map(str::trim_end).collect();
+            if width == 60 {
+                println!("{text}");
+            }
+            let centered = |s: &str| format!("{s:^w$}", w = usize::from(width));
+            assert_eq!(rows[8], centered("| (_| | | | (__ ").trim_end());
+            assert_eq!(rows[12], centered("autonomous robotic core").trim_end());
+            assert_eq!(rows[14], centered("sample · Esc ? help").trim_end());
+            assert!(!text.contains("Ctrl-P sessions"));
+        }
+        app.on_paste("why?");
+        app.on_key(key(KeyCode::Esc));
+        assert!(plain_text(&rendered(&mut app)).contains("sample · ? help"));
+        app.on_key(key(KeyCode::Char('?')));
+        let popup = plain_text(&rendered(&mut app));
+        assert!(popup.contains(":model") && !popup.contains("autonomous robotic core"));
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('i')));
+        let restored = plain_text(&rendered(&mut app));
+        assert!(restored.contains("sample · Esc ? help") && restored.contains("❯ why?"));
+    }
+
+    #[test]
+    fn welcome_keeps_help_visible_in_a_wide_character_folder() {
+        let mut app = App::new();
+        app.set_launch_dir(Some("/tmp/漢字漢字漢字漢字".into()));
+        let narrow = rendered_at(&mut app, 27, 24);
+        for (x, symbol) in [(2, "漢"), (4, "字"), (6, "漢"), (8, "字"), (10, "…")] {
+            assert_eq!(narrow[(x, 14)].symbol(), symbol);
+        }
+        assert!(plain_text(&narrow).contains("… · Esc ? help"));
+        let short = plain_text(&rendered_at(&mut app, 60, 10));
+        assert!(short.contains("New session") && !short.contains("autonomous robotic core"));
+    }
+
+    #[test]
+    fn composer_keeps_the_draft_and_drops_whole_hints() {
         let mut app = working_session();
         app.set_launch_dir(Some("/tmp/sample".into()));
         app.on_paste("fix the parser");
