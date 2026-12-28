@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     {
         MASTHEAD
     } else {
-        4
+        3
     };
     let [masthead, body] =
         Layout::vertical([Constraint::Length(masthead_height), Constraint::Fill(1)])
@@ -444,30 +444,103 @@ fn draw_session_heading(frame: &mut Frame, area: Rect, app: &App) {
             })
         })
         .unwrap_or("New session");
-    let model = match session {
-        Some(session) if session.model.is_empty() => "model not recorded".to_owned(),
-        Some(session) => format!("model: {}", session.model),
-        None => "loading model…".to_owned(),
-    };
+    let model = current_status(app)
+        .map(|s| s.model.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match session {
+            Some(session) if session.model.is_empty() => "model not recorded",
+            Some(session) => &session.model,
+            None => "loading model…",
+        });
     let room = usize::from(area.width);
-    let mut heading = Vec::new();
-    let mut available = room;
+    let mut heading = Line::default();
     if let Some(folder) = session.map(|s| s.folder.as_str()).filter(|s| !s.is_empty()) {
-        let folder = elide(folder, room / 3);
-        available = room.saturating_sub(folder.chars().count() + 3);
-        heading.push(Span::styled(folder, theme::ACCENT));
-        heading.push(Span::styled(" · ", theme::DIM));
+        heading.push_span(Span::styled(elide(folder, room / 3), theme::ACCENT));
+        heading.push_span(Span::styled(" · ", theme::DIM));
     }
-    heading.push(Span::styled(elide(title, available), theme::STRONG));
+    let indent = heading.width();
+    heading.push_span(Span::styled(
+        elide(title, room.saturating_sub(indent)),
+        theme::STRONG,
+    ));
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(heading),
-            Line::styled(elide(&model, room), theme::DIM),
-            status_line(app, room),
+            heading,
+            session_details(app, model, indent, room),
             Line::styled("─".repeat(room), theme::DIM),
         ]),
         area,
     );
+}
+
+fn session_details<'a>(app: &App, model: &'a str, indent: usize, room: usize) -> Line<'a> {
+    let status = current_status(app);
+    let state = match (app.status, status.and_then(|s| s.turn_running)) {
+        (Status::Reconnecting, _) => Span::styled("reconnecting", theme::DIM),
+        (Status::Streaming, _) | (_, Some(true)) => Span::styled("running", theme::ACCENT),
+        (Status::Idle, _) => Span::styled("idle", theme::IDLE),
+    };
+    if state.width() > room {
+        return Line::default();
+    }
+    let mut right = Line::from(state);
+    let mut left = Line::default();
+    let mut available = room.saturating_sub(right.width() + 2);
+    let model = Span::styled(model, theme::DIM);
+    let (mut counts, percent) = context_usage(app);
+    let compact = model.width() + 2 + counts.width() > available;
+    if compact && let Some(percent) = percent {
+        counts.content = format!("{percent}%").into();
+    }
+    let show_context = counts.width() <= available;
+    if show_context {
+        available -= counts.width();
+    }
+    if model.width() + 2 <= available {
+        left.push_span(model);
+        available -= left.width() + 2;
+        if let Some(effort) = status
+            .map(|s| &s.effective_thinking)
+            .filter(|s| !s.is_empty())
+        {
+            let effort = Span::styled(format!(" · {effort}"), theme::DIM);
+            if effort.width() <= available {
+                available -= effort.width();
+                left.push_span(effort);
+            }
+        }
+    }
+    if show_context {
+        right.push_span("  ");
+        if !compact
+            && let Some(percent) = percent
+            && available >= 11
+        {
+            let filled = usize::try_from((percent.min(100) + 5) / 10).unwrap_or(10);
+            let style = if counts.style == theme::ERROR {
+                theme::ERROR
+            } else {
+                theme::ACCENT
+            };
+            right.push_span(Span::styled("━".repeat(filled), style));
+            right.push_span(Span::styled("─".repeat(10 - filled), theme::DIM));
+            right.push_span(" ");
+        }
+        right.push_span(counts);
+    }
+    for window in allowance_spans(app) {
+        if left.width() + 2 + right.width() + window.width() > room {
+            break;
+        }
+        right.push_span(window);
+    }
+    let gap = room - left.width() - right.width();
+    let offset = if gap >= indent + 2 { indent } else { 0 };
+    let mut line = Line::from(" ".repeat(offset));
+    line.extend(left.spans);
+    line.push_span(" ".repeat(gap - offset));
+    line.extend(right.spans);
+    line
 }
 
 fn current_status(app: &App) -> Option<&arc_proto::v1::SessionStatus> {
@@ -496,32 +569,45 @@ fn allowance_stale(status: &arc_proto::v1::SessionStatus) -> bool {
             > 120
 }
 
-fn status_line(app: &App, room: usize) -> Line<'static> {
-    let status = current_status(app);
-    let context = status.and_then(|s| s.context.as_ref());
-    let text = match context {
-        Some(context) => format!(
-            "ctx {}/{}",
-            status_tokens(context.input_tokens),
-            context
-                .context_window
-                .map_or_else(|| "?".to_owned(), status_tokens)
-        ),
-        None => "ctx unmeasured".to_owned(),
+fn context_usage(app: &App) -> (Span<'static>, Option<u64>) {
+    let Some(context) = current_status(app).and_then(|s| s.context.as_ref()) else {
+        return (Span::styled("unmeasured", theme::DIM), None);
     };
-    let near_limit = context.is_some_and(|c| {
-        c.context_window
-            .is_some_and(|w| w > 0 && u64::from(c.input_tokens) * 10 >= u64::from(w) * 9)
-    });
-    let mut spans = vec![Span::styled(
-        text,
-        if near_limit { theme::ERROR } else { theme::DIM },
-    )];
-    if let Some(thinking) = status
-        .map(|s| s.effective_thinking.as_str())
-        .filter(|thinking| !thinking.is_empty())
-    {
-        spans.push(Span::styled(format!(" · thinking {thinking}"), theme::DIM));
+    let used = u64::from(context.input_tokens);
+    let window = context.context_window.filter(|&w| w > 0);
+    let percent = window.map(|w| (used * 100 + u64::from(w) / 2) / u64::from(w));
+    let near_limit = window.is_some_and(|w| used * 10 >= u64::from(w) * 9);
+    let text = format!(
+        "{}/{}",
+        status_tokens(context.input_tokens),
+        window.map_or_else(|| "?".to_owned(), status_tokens)
+    );
+    let style = if near_limit { theme::ERROR } else { theme::DIM };
+    (Span::styled(text, style), percent)
+}
+
+fn allowance_spans(app: &App) -> Vec<Span<'static>> {
+    let status = current_status(app);
+    if let Some(status) = status.filter(|s| !s.allowance.is_empty()) {
+        let stale = allowance_stale(status);
+        let mut prefix = if stale { " · stale" } else { "" };
+        let mut spans = Vec::new();
+        for window in &status.allowance {
+            spans.push(Span::styled(
+                format!(
+                    "{prefix} · {} {}% left",
+                    allowance_label(window),
+                    window.remaining_percent
+                ),
+                if !stale && window.remaining_percent <= 10 {
+                    theme::ERROR
+                } else {
+                    theme::DIM
+                },
+            ));
+            prefix = "";
+        }
+        return spans;
     }
     let codex = status.is_some_and(|s| s.codex)
         || app.session_id.as_ref().is_some_and(|id| {
@@ -533,49 +619,23 @@ fn status_line(app: &App, room: usize) -> Line<'static> {
         .map(|s| s.allowance_source.as_str())
         .filter(|source| !source.is_empty())
         .or_else(|| codex.then_some("Codex"));
-    if source.is_some() || status.is_some_and(|s| !s.allowance.is_empty()) {
-        match status.filter(|s| !s.allowance.is_empty()) {
-            Some(status) => {
-                let stale = allowance_stale(status);
-                if stale {
-                    spans.push(Span::styled(" · stale", theme::DIM));
-                }
-                for window in &status.allowance {
-                    spans.push(Span::styled(
-                        format!(
-                            " · {} {}% left",
-                            allowance_label(window),
-                            window.remaining_percent
-                        ),
-                        if !stale && window.remaining_percent <= 10 {
-                            theme::ERROR
-                        } else {
-                            theme::DIM
-                        },
-                    ));
-                }
-            }
-            None if source.is_some() => spans.push(Span::styled(
-                format!(" · {} usage unknown", source.unwrap_or_default()),
-                theme::DIM,
-            )),
-            None => {}
-        }
-    }
-    let mut remaining = room;
-    for span in &mut spans {
-        if remaining == 0 {
-            span.content = "".into();
-        } else if span.width() > remaining {
-            span.content = elide(&span.content, remaining).into();
-        }
-        remaining = remaining.saturating_sub(span.width());
-    }
-    Line::from(spans)
+    source
+        .into_iter()
+        .map(|s| Span::styled(format!(" · {s} usage unknown"), theme::DIM))
+        .collect()
 }
 
 fn draw_status(frame: &mut Frame, full: Rect, app: &App) {
-    let mut lines = vec![status_line(app, usize::MAX), Line::default()];
+    let (counts, _) = context_usage(app);
+    let mut summary = Line::from(vec![Span::styled("ctx ", counts.style), counts]);
+    if let Some(thinking) = current_status(app)
+        .map(|s| s.effective_thinking.as_str())
+        .filter(|thinking| !thinking.is_empty())
+    {
+        summary.push_span(Span::styled(format!(" · thinking {thinking}"), theme::DIM));
+    }
+    summary.extend(allowance_spans(app));
+    let mut lines = vec![summary, Line::default()];
     if let Some(status) = current_status(app) {
         match &status.context {
             Some(context) => {
@@ -1121,7 +1181,9 @@ fn last_active(session: &arc_proto::v1::SessionInfo, now: chrono::DateTime<chron
 
 #[cfg(test)]
 mod tests {
-    use arc_proto::v1::{ModelChoice, SessionInfo, SessionRole};
+    use arc_proto::v1::{
+        AllowanceWindow, ContextMeasured, ModelChoice, SessionInfo, SessionRole, SessionStatus,
+    };
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1191,21 +1253,88 @@ mod tests {
         assert!(text.contains("‹ high ›"), "{text}");
     }
 
-    #[test]
-    fn working_header_uses_the_recorded_model_and_title() {
+    fn working_session() -> App {
         let mut app = App::new();
         let mut info = plain_session("code", "Repair adjacent long session titles");
         info.folder = "arc".to_owned();
         info.model = "pinned-model".to_owned();
-        app.sessions = vec![info.clone()];
         app.session_id = Some(info.id.clone());
+        app.session_status.insert(
+            info.id.clone(),
+            SessionStatus {
+                effective_thinking: "high".into(),
+                context: Some(ContextMeasured {
+                    input_tokens: 218_000,
+                    context_window: Some(840_000),
+                    ..Default::default()
+                }),
+                allowance_observed_at: chrono::Utc::now().timestamp(),
+                allowance: vec![AllowanceWindow {
+                    window_seconds: Some(18_000),
+                    remaining_percent: 65,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        app.sessions.push(info);
         app.transcript = vec![Block::You("hello".to_owned()).into()];
+        app
+    }
 
+    #[test]
+    fn working_header_uses_the_recorded_model_and_title() {
+        let mut app = working_session();
         let text = plain_text(&rendered(&mut app));
         println!("{text}");
-        assert_eq!(text.matches("arc").count(), 1);
-        assert!(text.contains("arc · Repair"), "{text}");
-        assert!(text.contains("model: pinned-model"), "{text}");
+        let mut lines = text.lines().map(str::trim_end);
+        assert_eq!(
+            lines.next(),
+            Some("  arc · Repair adjacent long session titles")
+        );
+        let details = lines.next().unwrap();
+        assert!(details.starts_with("        pinned-model · high"));
+        assert!(details.ends_with("idle  ━━━─────── 218k/840k · 5h 65% left"));
+        assert_eq!(lines.next().unwrap().trim(), "─".repeat(96));
+    }
+
+    #[test]
+    fn working_header_drops_whole_fields_in_narrow_panes() {
+        let mut app = working_session();
+        for (width, expected) in [
+            (60, "pinned-model · high     idle  ━━━─────── 218k/840k"),
+            (40, "pinned-model · high  idle  218k/840k"),
+            (36, "pinned-model     idle  218k/840k"),
+            (27, "pinned-model  idle  26%"),
+            (26, "idle  26%"),
+            (12, "idle"),
+        ] {
+            let text = plain_text(&rendered_at(&mut app, width, 12));
+            println!("{text}");
+            assert_eq!(text.lines().nth(1).unwrap().trim(), expected);
+        }
+    }
+
+    #[test]
+    fn working_header_marks_stale_allowance_and_high_context() {
+        let mut app = working_session();
+        let status = app.session_status.get_mut("code").unwrap();
+        status.turn_running = Some(true);
+        status.effective_thinking.clear();
+        status.allowance_stale = true;
+        status.context.as_mut().unwrap().input_tokens = 756_000;
+        let buffer = rendered(&mut app);
+        let text = plain_text(&buffer);
+        println!("{text}");
+        let details = text.lines().nth(1).unwrap();
+        assert!(details.contains("pinned-model   "));
+        assert!(details.contains("running  ━━━━━━━━━─ 756k/840k · stale · 5h 65% left"));
+        let x = u16::try_from(details.chars().position(|c| c == '7').unwrap()).unwrap();
+        assert_eq!(buffer[(x, 1)].fg, ratatui::style::Color::Red);
+        app.overlay = Overlay::SessionStatus;
+        let popup = plain_text(&rendered(&mut app));
+        assert!(popup.contains("ctx 756k/840k · stale · 5h 65% left"));
+        assert!(popup.contains("Stale: the last allowance refresh failed or is overdue"));
     }
 
     #[test]
