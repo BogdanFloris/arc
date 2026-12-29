@@ -8,7 +8,7 @@ use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as Panel, Borders, Clear, Paragraph};
 
-use crate::app::{App, Block, Entry, Mode, Overlay, Status, foldable, format_tokens};
+use crate::app::{App, Block, Command, Entry, Mode, Overlay, Status, foldable, format_tokens};
 use crate::{activity, markdown, theme};
 
 const MARGIN: u16 = 2;
@@ -35,6 +35,7 @@ pub struct View {
     rows: Vec<Line<'static>>,
     total: usize,
     groups: Vec<(u16, usize)>,
+    copies: Vec<(u16, String)>,
     live_row: Option<usize>,
 }
 
@@ -43,7 +44,24 @@ impl View {
         self.live_row.is_some()
     }
 
-    pub fn group_at(&self, x: u16, y: u16) -> Option<usize> {
+    pub fn click(&self, app: &mut App, x: u16, y: u16) -> Option<Command> {
+        if app.mode != Mode::Visual || app.overlay != Overlay::None {
+            return None;
+        }
+        let edge = self.area.right();
+        if (edge.saturating_sub(4)..edge).contains(&x)
+            && let Some((_, text)) = self.copies.iter().find(|(row, _)| *row == y)
+        {
+            app.yank_note = Some("copied code".into());
+            return Some(Command::Yank(text.clone()));
+        }
+        if let Some(index) = self.group_at(x, y) {
+            app.toggle_group(index);
+        }
+        None
+    }
+
+    fn group_at(&self, x: u16, y: u16) -> Option<usize> {
         if x < self.area.x || x >= self.area.right() {
             return None;
         }
@@ -125,7 +143,8 @@ fn inset(area: Rect) -> Rect {
 
 fn layout_viewport(view: &mut View, area: Rect, app: &mut App) {
     let height = area.height as usize;
-    let (lines, bounds) = transcript_layout(app, area.width as usize);
+    let mut copies = Vec::new();
+    let (lines, bounds) = transcript_layout(app, area.width as usize, &mut copies);
     let max_back = lines.len().saturating_sub(height);
     app.scroll_back = app.scroll_back.min(max_back);
     if std::mem::take(&mut app.restore_anchor) {
@@ -170,6 +189,11 @@ fn layout_viewport(view: &mut View, area: Rect, app: &mut App) {
     view.rows = visible;
     view.area = area;
     view.total = lines.len();
+    view.copies = copies
+        .into_iter()
+        .filter(|(row, _)| (start..end).contains(row))
+        .map(|(row, code)| (area.bottom() - u16::try_from(end - row).unwrap(), code))
+        .collect();
     view.groups.clear();
     view.live_row = None;
     for &i in &app.visible_blocks {
@@ -255,7 +279,11 @@ fn starts_arc(entries: &[Entry], i: usize) -> bool {
 }
 
 // rendered lines, plus each block's (start, end) line range
-fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+fn transcript_layout(
+    app: &App,
+    width: usize,
+    copies: &mut Vec<(usize, String)>,
+) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
     let mut out = Vec::new();
     let mut bounds = Vec::with_capacity(app.transcript.len());
     let last = app.transcript.len().saturating_sub(1);
@@ -273,6 +301,8 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
                     width,
                     i == last && app.status == Status::Streaming,
                     starts_arc(&app.transcript, i),
+                    app.mode == Mode::Visual,
+                    copies,
                 );
             }
             Block::Fault { code, msg } => {
@@ -325,7 +355,15 @@ fn transcript_layout(app: &App, width: usize) -> (Vec<Line<'static>>, Vec<(usize
     (out, bounds)
 }
 
-fn prose(out: &mut Vec<Line<'static>>, block: &Block, width: usize, streaming: bool, starts: bool) {
+fn prose(
+    out: &mut Vec<Line<'static>>,
+    block: &Block,
+    width: usize,
+    streaming: bool,
+    starts: bool,
+    visual: bool,
+    copies: &mut Vec<(usize, String)>,
+) {
     let inline = width >= INLINE_WIDTH && !matches!(block, Block::System(_));
     let width = if inline { width - GUTTER - 2 } else { width };
     let first = out.len();
@@ -339,10 +377,22 @@ fn prose(out: &mut Vec<Line<'static>>, block: &Block, width: usize, streaming: b
             ("system", theme::DIM)
         }
         Block::Arc { text, partial } => {
+            let rendered = markdown::render(text, width, visual);
+            let offset = first + usize::from(!inline && starts);
+            copies.extend(
+                rendered
+                    .copies
+                    .into_iter()
+                    .map(|(row, source)| (offset + row, source)),
+            );
+            out.extend(rendered.rows);
             if streaming {
-                out.extend(markdown::render(&format!("{text}_"), width, theme::PLAIN));
-            } else {
-                out.extend(markdown::render(text, width, theme::PLAIN));
+                if first == out.len() || out.last().is_some_and(|line| line.width() >= width) {
+                    out.push(Line::default());
+                }
+                if let Some(last) = out.last_mut() {
+                    last.push_span("_");
+                }
             }
             if *partial {
                 out.push(Line::styled("-- cut --", theme::CUT));
@@ -1332,6 +1382,7 @@ const HELP: &[&str] = &[
     "U           usage and streaming (:status)",
     "Ctrl-P      sessions · Ctrl-N new",
     "v           o or click to toggle steps · Ctrl-O all",
+    "v           click copy above a code block",
     "R           rewind to your message in a new chat",
     "y / Y       copy last reply / conversation",
     ":attach     add an image by path",
@@ -1554,6 +1605,59 @@ mod tests {
             outcome: outcome as i32,
             content: "sample output".into(),
         }
+    }
+
+    #[test]
+    fn code_copy_tracks_the_rendered_header_and_preserves_source() {
+        let mut app = working_session();
+        app.sessions[0].title = "Wrapping code".into();
+        app.transcript[0].block = Block::You("How do I check the parser?".into());
+        let snippet = "fn main() {\n\tlet parsed = parse_records(source, options, default_separator);  \n\n\tprintln!(\"界: {parsed:?}\");\n}";
+        app.push_block(Block::Arc {
+            text: format!("Run this example:\n```rust\n{snippet}\n```\n\n> [!TIP]\n> Try this too:\n> > ~~~\n> > cargo test  \n> > \n> > ~~~"),
+            partial: false,
+        });
+        let mut view = View::default();
+        let initial = plain_text(&render_view(&mut app, 68, 26, &mut view, false));
+        println!("{initial}");
+        assert_eq!(initial.matches("v · copy").count(), 2);
+        assert!(view.copies.is_empty());
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('v')));
+        for width in [68, 38] {
+            let text = plain_text(&render_view(&mut app, width, 27, &mut view, false));
+            println!("{text}");
+            assert!(text.contains("↳ ") && !text.contains("v · copy"));
+            let headers: Vec<_> = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.ends_with("copy  "))
+                .map(|(row, _)| u16::try_from(row).unwrap())
+                .collect();
+            assert_eq!(headers.len(), 2);
+            assert_eq!(view.click(&mut app, width - 7, headers[0]), None);
+            assert_eq!(
+                view.click(&mut app, width - 6, headers[0]),
+                Some(Command::Yank(snippet.into()))
+            );
+            assert_eq!(
+                view.click(&mut app, width - 3, headers[1]),
+                Some(Command::Yank("cargo test  \n".into()))
+            );
+        }
+        app.on_scroll(true, 6);
+        let text = plain_text(&render_view(&mut app, 38, 15, &mut view, false));
+        let row = text
+            .lines()
+            .position(|line| line.ends_with("copy  "))
+            .unwrap();
+        assert_eq!(
+            view.click(&mut app, 34, u16::try_from(row).unwrap()),
+            Some(Command::Yank(snippet.into()))
+        );
+        assert_eq!(view.copies.len(), 1);
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(view.click(&mut app, 34, u16::try_from(row).unwrap()), None);
     }
 
     #[test]

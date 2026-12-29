@@ -10,37 +10,71 @@ const MARKER_OPEN: char = '\u{e200}';
 const MARKER_SEPARATOR: char = '\u{e202}';
 const MARKER_CLOSE: char = '\u{e201}';
 
-pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
-    render_lines(&text.split('\n').collect::<Vec<_>>(), width.max(8), base, 0)
+#[derive(Default)]
+pub struct Rendered {
+    pub rows: Vec<Line<'static>>,
+    pub copies: Vec<(usize, String)>,
 }
 
-fn render_lines(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    let mut fenced: Option<(syntax::Language, syntax::Carry)> = None;
+pub fn render(text: &str, width: usize, visual: bool) -> Rendered {
+    let mut rendered = Rendered::default();
+    render_lines(
+        &mut rendered,
+        &text.split('\n').collect::<Vec<_>>(),
+        width,
+        visual,
+        0,
+    );
+    rendered
+}
 
+fn render_lines(rendered: &mut Rendered, lines: &[&str], width: usize, visual: bool, depth: usize) {
+    let base = theme::PLAIN;
+    let first = rendered.rows.len();
     let mut at = 0;
     while at < lines.len() {
         let raw = lines[at];
-        if let Some(info) = fence_info(raw) {
-            fenced = match fenced {
-                Some(_) => None,
-                None if info.trim().is_empty() => {
-                    Some((syntax::sniff(block_after(lines, at)), syntax::Carry::None))
-                }
-                None => Some((syntax::language(info), syntax::Carry::None)),
+        if let Some((fence, info)) = fence_info(raw) {
+            let rest = &lines[at + 1..];
+            let end = rest.iter().position(|line| closes(line, fence));
+            let body = &rest[..end.unwrap_or(rest.len())];
+            let tag = info
+                .trim()
+                .split([',', ' ', '\t'])
+                .next()
+                .unwrap_or_default();
+            let (title, language) = if tag.is_empty() {
+                ("code", syntax::sniff(body))
+            } else {
+                (tag, syntax::language(tag))
             };
-            at += 1;
+            let mut header = Line::styled(format!("  {title}"), theme::DIM);
+            let hint = if visual { "copy" } else { "v · copy" };
+            let gap = width.saturating_sub(header.width() + display_width(hint));
+            if end.is_some() && gap > 0 && !matches!(body, [] | ["" | "\r"]) {
+                header.push_span(" ".repeat(gap));
+                header.push_span(hint);
+                if visual {
+                    let mut source = body.join("\n");
+                    if source.ends_with('\r') {
+                        source.pop();
+                    }
+                    rendered.copies.push((rendered.rows.len(), source));
+                }
+            }
+            rendered.rows.push(header);
+            let mut carry = syntax::Carry::None;
+            for raw in body {
+                carry = push_code(&mut rendered.rows, raw, width, language, carry);
+            }
+            at += 1 + body.len() + usize::from(end.is_some());
             continue;
         }
-        if let Some((language, carry)) = fenced {
-            fenced = Some((language, push_code(&mut out, raw, width, language, carry)));
-            at += 1;
-            continue;
-        }
+        let out = &mut rendered.rows;
         if let Some((body, span)) = math_block(lines, at) {
             for line in body {
                 wrap_into(
-                    &mut out,
+                    out,
                     vec![(line, theme::CODE)],
                     width,
                     Indent {
@@ -54,7 +88,7 @@ fn render_lines(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<
             continue;
         }
         if let Some(span) = table_span(lines, at) {
-            push_table(&mut out, &lines[at..at + span], width, base);
+            push_table(out, &lines[at..at + span], width, base);
             at += span;
             continue;
         }
@@ -64,21 +98,21 @@ fn render_lines(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<
         } else if let Some(rule) = horizontal_rule(line, width) {
             out.push(rule);
         } else if let Some((style, rest)) = heading(line) {
-            if out.last().is_some_and(|row| !row.spans.is_empty()) {
+            if out.len() > first && out.last().is_some_and(|row| !row.spans.is_empty()) {
                 out.push(Line::default());
             }
-            wrap_into(&mut out, inline(rest, style), width, Indent::none());
+            wrap_into(out, inline(rest, style), width, Indent::none());
         } else if depth < 16 && width > 2 && blockquote(line).is_some() {
             let quoted: Vec<_> = lines[at..].iter().map_while(|s| blockquote(s)).collect();
             at += quoted.len();
-            out.extend(quote_rows(&quoted, width - 2, base, depth + 1));
+            quote_rows(rendered, &quoted, width - 2, visual, depth + 1);
             continue;
         } else if let Some((marker, rest)) = list_item(line) {
             let hanging = " ".repeat(display_width(&marker));
             let mut spans = vec![(marker, theme::MARKER)];
             spans.extend(inline(rest, base));
             wrap_into(
-                &mut out,
+                out,
                 spans,
                 width,
                 Indent {
@@ -88,27 +122,24 @@ fn render_lines(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<
                 },
             );
         } else {
-            wrap_into(&mut out, inline(line, base), width, Indent::none());
+            wrap_into(out, inline(line, base), width, Indent::none());
         }
         at += 1;
     }
-    out
 }
 
-fn block_after<'a>(lines: &'a [&'a str], at: usize) -> &'a [&'a str] {
-    let body = &lines[at + 1..];
-    let end = body
-        .iter()
-        .position(|line| fence_info(line).is_some())
-        .unwrap_or(body.len());
-    &body[..end]
+fn fence_info(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = line.trim_start_matches(mark);
+    let length = line.len() - info.len();
+    (length >= 3).then(|| line.split_at(length))
 }
 
-fn fence_info(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    trimmed
-        .strip_prefix("```")
-        .or_else(|| trimmed.strip_prefix("~~~"))
+fn closes(line: &str, fence: &str) -> bool {
+    line.trim_start()
+        .strip_prefix(fence)
+        .is_some_and(|rest| rest.trim_end().bytes().all(|b| b == fence.as_bytes()[0]))
 }
 
 fn push_code(
@@ -118,31 +149,68 @@ fn push_code(
     language: syntax::Language,
     carry: syntax::Carry,
 ) -> syntax::Carry {
-    let room = width.saturating_sub(CODE_INDENT.len()).max(1);
-    let (spans, carry) = syntax::highlight(raw, language, carry);
-
-    let mut row: Vec<Span<'static>> = vec![Span::raw(CODE_INDENT)];
-    let mut col = 0;
-    for (text, style) in spans {
-        let mut rest = text.as_str();
-        while !rest.is_empty() {
-            let take = rest
-                .char_indices()
-                .nth(room - col)
-                .map_or(rest.len(), |(at, _)| at);
-            let (head, tail) = rest.split_at(take);
-            col += head.chars().count();
-            row.push(Span::styled(head.to_owned(), style));
-            if tail.is_empty() {
-                break;
-            }
-            out.push(Line::from(std::mem::take(&mut row)));
-            row.push(Span::raw(CODE_INDENT));
-            col = 0;
-            rest = tail;
+    let room = width.saturating_sub(2).max(2);
+    let mut expanded = String::new();
+    let mut column = 0;
+    for part in raw.trim_end_matches('\r').split_inclusive('\t') {
+        if let Some(head) = part.strip_suffix('\t') {
+            expanded.push_str(head);
+            column += display_width(head);
+            let spaces = 4 - column % 4;
+            expanded.push_str(&" ".repeat(spaces));
+            column += spaces;
+        } else {
+            expanded.push_str(part);
         }
     }
-    out.push(Line::from(row));
+    let (spans, carry) = syntax::highlight(&expanded, language, carry);
+    let line = Line::from(
+        spans
+            .into_iter()
+            .map(|(text, style)| Span::styled(text, style))
+            .collect::<Vec<_>>(),
+    );
+    let cells: Vec<_> = line.styled_graphemes(Style::default()).collect();
+    let mut rest = cells.as_slice();
+    let mut gutter = "│ ";
+    loop {
+        let mut used = 0;
+        let mut boundary = 0;
+        let mut take = 0;
+        let mut word = false;
+        for cell in rest {
+            used += Span::raw(cell.symbol).width();
+            if used > room {
+                break;
+            }
+            take += 1;
+            if cell.symbol != " " {
+                word = true;
+            } else if word {
+                boundary = take;
+            }
+        }
+        if take < rest.len() && rest[take].symbol != " " && boundary > 0 {
+            take = boundary;
+        }
+        let mut row = Line::from(Span::styled(gutter, theme::DIM));
+        for run in rest[..take].chunk_by(|a, b| a.style == b.style) {
+            let text = run.iter().map(|cell| cell.symbol).collect::<String>();
+            row.push_span(Span::styled(text, run[0].style));
+        }
+        out.push(row);
+        if take == rest.len() || take == 0 {
+            break;
+        }
+        rest = &rest[take..];
+        if word && rest[0].symbol == " " {
+            rest = &rest[1..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+        gutter = "↳ ";
+    }
     carry
 }
 
@@ -324,7 +392,7 @@ fn blockquote(line: &str) -> Option<&str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
-fn quote_rows(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<Line<'static>> {
+fn quote_rows(rendered: &mut Rendered, lines: &[&str], width: usize, visual: bool, depth: usize) {
     let alert = match lines[0].trim() {
         "[!NOTE]" => Some(("Note", Color::Cyan)),
         "[!TIP]" => Some(("Tip", Color::Green)),
@@ -333,16 +401,28 @@ fn quote_rows(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<Li
         "[!CAUTION]" => Some(("Caution", Color::Red)),
         _ => None,
     };
-    let mut rows = render_lines(&lines[usize::from(alert.is_some())..], width, base, depth);
+    let first = rendered.rows.len();
     if let Some((title, color)) = alert {
-        rows.insert(0, Line::styled(title, theme::STRONG.fg(color)));
-        for row in &mut rows {
+        rendered
+            .rows
+            .push(Line::styled(title, theme::STRONG.fg(color)));
+    }
+    render_lines(
+        rendered,
+        &lines[usize::from(alert.is_some())..],
+        width,
+        visual,
+        depth,
+    );
+    let rows = &mut rendered.rows[first..];
+    if let Some((_, color)) = alert {
+        for row in rows {
             row.spans
                 .insert(0, Span::styled("│ ", Style::new().fg(color)));
         }
     } else {
         let mut first = true;
-        for row in &mut rows {
+        for row in rows {
             if !row.spans.is_empty() {
                 let prefix = if first {
                     Span::styled("“ ", theme::QUOTE)
@@ -354,7 +434,6 @@ fn quote_rows(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<Li
             }
         }
     }
-    rows
 }
 
 fn list_item(line: &str) -> Option<(String, &str)> {
@@ -844,18 +923,19 @@ fn resolve(
 fn code_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut offset = 0;
-    let mut fenced: Option<usize> = None;
+    let mut fenced: Option<(usize, &str)> = None;
     for line in text.split('\n') {
         let start = offset;
         offset += line.len() + 1;
-        if fence_info(line).is_some() {
-            match fenced.take() {
-                Some(from) => spans.push((from, offset.min(text.len()))),
-                None => fenced = Some(start),
+        if let Some((from, fence)) = fenced {
+            if closes(line, fence) {
+                spans.push((from, offset.min(text.len())));
+                fenced = None;
             }
             continue;
         }
-        if fenced.is_some() {
+        if let Some((fence, _)) = fence_info(line) {
+            fenced = Some((start, fence));
             continue;
         }
         let mut rest = line;
@@ -869,7 +949,7 @@ fn code_spans(text: &str) -> Vec<(usize, usize)> {
             rest = &rest[backtick + len..];
         }
     }
-    if let Some(from) = fenced {
+    if let Some((from, _)) = fenced {
         spans.push((from, text.len()));
     }
     spans
@@ -977,14 +1057,16 @@ mod tests {
     }
 
     fn text(text: &str, width: usize) -> Vec<String> {
-        render(text, width, theme::PLAIN)
+        render(text, width, false)
+            .rows
             .iter()
             .map(ToString::to_string)
             .collect()
     }
 
     fn styles(text: &str, width: usize) -> Vec<(String, Style)> {
-        render(text, width, theme::PLAIN)
+        render(text, width, false)
+            .rows
             .into_iter()
             .flat_map(|line| line.spans)
             .map(|span| (span.content.into_owned(), span.style))
@@ -1029,7 +1111,7 @@ mod tests {
         );
         assert_eq!(
             text("```\n> literal\n---\n```", 20),
-            ["    > literal", "    ---"]
+            ["  code      v · copy", "│ > literal", "│ ---"]
         );
     }
 
@@ -1077,14 +1159,72 @@ mod tests {
     }
 
     #[test]
+    fn code_copy_uses_only_complete_matching_fences() {
+        let src = "````md\n```text\nhello\n```\n````\n~~~\nstill streaming";
+        let rendered = render(src, 30, true);
+        assert_eq!(rendered.copies, [(0, "```text\nhello\n```".to_owned())]);
+        assert_eq!(
+            rendered.rows.last().unwrap().to_string(),
+            "│ still streaming"
+        );
+        assert!(render("```\nhello\n```", 8, true).copies.is_empty());
+    }
+
+    #[test]
+    fn code_wraps_at_spaces_then_at_grapheme_boundaries() {
+        let block = render(
+            "```rust\nlet total = alpha + beta;\n界界界界界界界界界界\n```",
+            16,
+            true,
+        );
+        assert!(block.rows.iter().all(|line| line.width() <= 16));
+        let rows: Vec<_> = block
+            .rows
+            .iter()
+            .map(|r| r.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "  rust      copy",
+                "│ let total =",
+                "↳ alpha + beta;",
+                "│ 界界界界界界界",
+                "↳ 界界界"
+            ]
+        );
+        let block = render("~~~rust\n// one two three four five\n~~~", 12, true);
+        assert!(
+            block.rows[2]
+                .spans
+                .iter()
+                .skip(1)
+                .all(|span| span.style == theme::SYN_COMMENT)
+        );
+        assert_eq!(
+            text("```\ne\u{301}e\u{301}e\u{301}\n```", 4)[1..],
+            ["│ e\u{301}e\u{301}", "↳ e\u{301}"]
+        );
+    }
+
+    #[test]
     fn code_blocks_keep_their_columns() {
         assert_eq!(
             text("before\n```rust\nfn main() {}\n```\nafter", 40),
-            ["before", "    fn main() {}", "after"],
+            [
+                "before",
+                "  rust                          v · copy",
+                "│ fn main() {}",
+                "after"
+            ],
             "the fences themselves are not drawn"
         );
         assert_eq!(
-            styles("```\nlet x = 1;\n```", 40)[1].1,
+            styles("```\nlet x = 1;\n```", 40)
+                .into_iter()
+                .find(|(s, _)| s == "let")
+                .unwrap()
+                .1,
             theme::SYN_KEYWORD,
             "an untagged block is sniffed, so `let` still reads as Rust"
         );
@@ -1092,7 +1232,7 @@ mod tests {
 
     #[test]
     fn markup_inside_a_code_block_is_not_markup() {
-        expect!["    let a = **b;"].assert_eq(&lines("```\nlet a = **b;\n```", 40));
+        assert_eq!(text("```\nlet a = **b;\n```", 40)[1], "│ let a = **b;");
     }
 
     #[test]
@@ -1185,7 +1325,7 @@ mod tests {
             "the value a[i] counts"
         );
         expect!["$a_i$ counts"].assert_eq(&lines("`$a_i$` counts", 40));
-        expect!["    $$ a_i $$"].assert_eq(&lines("```\n$$ a_i $$\n```", 40));
+        assert_eq!(text("```\n$$ a_i $$\n```", 40)[1], "│ $$ a_i $$");
     }
 
     #[test]

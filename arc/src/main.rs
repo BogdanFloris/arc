@@ -153,17 +153,13 @@ async fn run(mut terminal: ratatui::DefaultTerminal, url: String) -> Result<()> 
                 Some(Ok(Event::Paste(text))) => app.on_paste(&text),
                 Some(Ok(Event::Mouse(mouse))) if app.mode == Mode::Visual => {
                     match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) if app.overlay == app::Overlay::None => {
-                            if let Some(index) = view.group_at(mouse.column, mouse.row) {
-                                app.toggle_group(index);
-                            }
-                        }
+                        MouseEventKind::Down(MouseButton::Left) => view.click(&mut app, mouse.column, mouse.row),
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                             app.on_scroll(mouse.kind == MouseEventKind::ScrollUp, 3);
+                            None
                         }
                         _ => continue,
                     }
-                    None
                 }
                 Some(Ok(_)) => None,
                 Some(Err(error)) => return Err(error.into()),
