@@ -14,9 +14,7 @@ pub const HEADING: Style = Style::new()
     .fg(Color::Indexed(208))
     .add_modifier(Modifier::BOLD);
 pub const CODE: Style = Style::new().fg(Color::Cyan);
-pub const QUOTE: Style = Style::new()
-    .fg(Color::DarkGray)
-    .add_modifier(Modifier::ITALIC);
+pub const QUOTE: Style = Style::new().fg(Color::Cyan);
 pub const STRONG: Style = Style::new().add_modifier(Modifier::BOLD);
 pub const EMPHASIS: Style = Style::new().add_modifier(Modifier::ITALIC);
 pub const MARKER: Style = Style::new().fg(Color::DarkGray);

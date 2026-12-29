@@ -1557,6 +1557,30 @@ mod tests {
     }
 
     #[test]
+    fn markdown_spacing_survives_a_split_pane() {
+        let mut app = working_session();
+        app.push_block(Block::Arc {
+            text: "## Frame timing\n\nThe app finished on time.\n### Evidence\n> The buffer arrived before the deadline, but missed the next refresh.\n\n---\n\nCheck the trace.".into(),
+            partial: false,
+        });
+        for width in [44, 56, 118] {
+            let frame = plain_text(&rendered_at(&mut app, width, 22));
+            println!("{frame}");
+            let rows: Vec<_> = frame.lines().map(str::trim).collect();
+            let title = rows
+                .iter()
+                .position(|r| r.ends_with("Frame timing"))
+                .unwrap();
+            assert_eq!(rows[title + 1], "");
+            assert_eq!(rows[title + 2], "The app finished on time.");
+            let evidence = rows.iter().position(|r| *r == "Evidence").unwrap();
+            assert!(rows[evidence + 1].starts_with("“ The buffer"));
+            assert_eq!(frame.matches('“').count(), 1);
+            assert!(rows.contains(&"────────────"));
+        }
+    }
+
+    #[test]
     fn activity_keeps_progress_separate_and_clicks_match_padded_rows() {
         use arc_proto::v1::ToolOutcome;
         use serde_json::json;

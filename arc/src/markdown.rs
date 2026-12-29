@@ -1,4 +1,4 @@
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use textwrap::core::display_width;
 
@@ -11,11 +11,13 @@ const MARKER_SEPARATOR: char = '\u{e202}';
 const MARKER_CLOSE: char = '\u{e201}';
 
 pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
-    let width = width.max(8);
+    render_lines(&text.split('\n').collect::<Vec<_>>(), width.max(8), base, 0)
+}
+
+fn render_lines(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut fenced: Option<(syntax::Language, syntax::Carry)> = None;
 
-    let lines: Vec<&str> = text.split('\n').collect();
     let mut at = 0;
     while at < lines.len() {
         let raw = lines[at];
@@ -23,7 +25,7 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
             fenced = match fenced {
                 Some(_) => None,
                 None if info.trim().is_empty() => {
-                    Some((syntax::sniff(block_after(&lines, at)), syntax::Carry::None))
+                    Some((syntax::sniff(block_after(lines, at)), syntax::Carry::None))
                 }
                 None => Some((syntax::language(info), syntax::Carry::None)),
             };
@@ -35,7 +37,7 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
             at += 1;
             continue;
         }
-        if let Some((body, span)) = math_block(&lines, at) {
+        if let Some((body, span)) = math_block(lines, at) {
             for line in body {
                 wrap_into(
                     &mut out,
@@ -51,7 +53,7 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
             at += span;
             continue;
         }
-        if let Some(span) = table_span(&lines, at) {
+        if let Some(span) = table_span(lines, at) {
             push_table(&mut out, &lines[at..at + span], width, base);
             at += span;
             continue;
@@ -61,20 +63,16 @@ pub fn render(text: &str, width: usize, base: Style) -> Vec<Line<'static>> {
             out.push(Line::default());
         } else if let Some(rule) = horizontal_rule(line, width) {
             out.push(rule);
-        } else if let Some(rest) = heading(line) {
-            wrap_into(
-                &mut out,
-                inline(rest, theme::HEADING),
-                width,
-                Indent::none(),
-            );
-        } else if let Some(rest) = blockquote(line) {
-            let gutter = Indent {
-                initial: " | ",
-                hanging: " | ",
-                style: theme::QUOTE,
-            };
-            wrap_into(&mut out, inline(rest, theme::QUOTE), width, gutter);
+        } else if let Some((style, rest)) = heading(line) {
+            if out.last().is_some_and(|row| !row.spans.is_empty()) {
+                out.push(Line::default());
+            }
+            wrap_into(&mut out, inline(rest, style), width, Indent::none());
+        } else if depth < 16 && width > 2 && blockquote(line).is_some() {
+            let quoted: Vec<_> = lines[at..].iter().map_while(|s| blockquote(s)).collect();
+            at += quoted.len();
+            out.extend(quote_rows(&quoted, width - 2, base, depth + 1));
+            continue;
         } else if let Some((marker, rest)) = list_item(line) {
             let hanging = " ".repeat(display_width(&marker));
             let mut spans = vec![(marker, theme::MARKER)];
@@ -304,21 +302,59 @@ fn horizontal_rule(line: &str, width: usize) -> Option<Line<'static>> {
     let is_rule = matches!(marker, '-' | '*' | '_')
         && trimmed.len() >= 3
         && trimmed.chars().all(|c| c == marker);
-    is_rule.then(|| Line::styled("-".repeat(width), theme::DIM))
+    is_rule.then(|| Line::styled("─".repeat(width.min(12)), theme::DIM))
 }
 
-fn heading(line: &str) -> Option<&str> {
+fn heading(line: &str) -> Option<(Style, &str)> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
     if hashes == 0 || hashes > 6 {
         return None;
     }
     let rest = line[hashes..].strip_prefix(' ')?;
-    Some(rest.trim_start())
+    let style = match hashes {
+        1 | 2 => theme::HEADING,
+        3 => theme::STRONG,
+        _ => theme::STRONG.patch(theme::EMPHASIS),
+    };
+    Some((style, rest.trim_start()))
 }
 
 fn blockquote(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix('>')?;
     Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn quote_rows(lines: &[&str], width: usize, base: Style, depth: usize) -> Vec<Line<'static>> {
+    let alert = match lines[0].trim() {
+        "[!NOTE]" => Some(("Note", Color::Cyan)),
+        "[!TIP]" => Some(("Tip", Color::Green)),
+        "[!IMPORTANT]" => Some(("Important", Color::Magenta)),
+        "[!WARNING]" => Some(("Warning", Color::Yellow)),
+        "[!CAUTION]" => Some(("Caution", Color::Red)),
+        _ => None,
+    };
+    let mut rows = render_lines(&lines[usize::from(alert.is_some())..], width, base, depth);
+    if let Some((title, color)) = alert {
+        rows.insert(0, Line::styled(title, theme::STRONG.fg(color)));
+        for row in &mut rows {
+            row.spans
+                .insert(0, Span::styled("│ ", Style::new().fg(color)));
+        }
+    } else {
+        let mut first = true;
+        for row in &mut rows {
+            if !row.spans.is_empty() {
+                let prefix = if first {
+                    Span::styled("“ ", theme::QUOTE)
+                } else {
+                    Span::raw("  ")
+                };
+                row.spans.insert(0, prefix);
+                first = false;
+            }
+        }
+    }
+    rows
 }
 
 fn list_item(line: &str) -> Option<(String, &str)> {
@@ -953,6 +989,48 @@ mod tests {
             .flat_map(|line| line.spans)
             .map(|span| (span.content.into_owned(), span.style))
             .collect()
+    }
+
+    #[test]
+    fn headings_keep_the_authors_spacing_and_emphasis() {
+        let src = "Intro\n## Results\n\nFirst\n### Notes\nSecond\n\n---";
+        assert_eq!(
+            text(src, 40),
+            [
+                "Intro",
+                "",
+                "Results",
+                "",
+                "First",
+                "",
+                "Notes",
+                "Second",
+                "",
+                "────────────"
+            ]
+        );
+        assert_eq!(styles("## Results", 40)[0].1, theme::HEADING);
+        assert_eq!(styles("### Notes", 40)[0].1, theme::STRONG);
+        assert_eq!(lines("---", 8), "────────");
+    }
+
+    #[test]
+    fn quotes_mark_the_start_not_every_wrapped_line() {
+        assert_eq!(
+            text("> short text\n> more\n>\n> again\n>> nest", 8),
+            ["“ short", "  text", "  more", "", "  again", "  “ nest"]
+        );
+        let quoted = styles("> example", 32);
+        assert_eq!(quoted[0].1, theme::QUOTE);
+        assert_eq!(quoted[1].1, theme::PLAIN);
+        assert_eq!(
+            text("> [!WARNING]\n> Avoid this.", 32),
+            ["│ Warning", "│ Avoid this."]
+        );
+        assert_eq!(
+            text("```\n> literal\n---\n```", 20),
+            ["    > literal", "    ---"]
+        );
     }
 
     #[test]
