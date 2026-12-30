@@ -1,3 +1,5 @@
+mod mouse;
+
 use std::ops::Range;
 use std::time::Instant;
 
@@ -31,6 +33,7 @@ const MASTHEAD_FLOOR: u16 = 12;
 
 #[derive(Default)]
 pub struct View {
+    drag: Option<mouse::Drag>,
     area: Rect,
     rows: Vec<Line<'static>>,
     total: usize,
@@ -45,7 +48,9 @@ impl View {
     }
 
     pub fn click(&self, app: &mut App, x: u16, y: u16) -> Option<Command> {
-        if app.mode != Mode::Visual || app.overlay != Overlay::None {
+        if !matches!(app.mode, Mode::Insert | Mode::Normal | Mode::Visual)
+            || app.overlay != Overlay::None
+        {
             return None;
         }
         let edge = self.area.right();
@@ -57,6 +62,7 @@ impl View {
         }
         if let Some(index) = self.group_at(x, y) {
             app.toggle_group(index);
+            app.restore_anchor = true;
         }
         None
     }
@@ -96,7 +102,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View, tick: bool) {
             Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(transcript);
         draw_session_heading(frame, inset(heading), app);
         let area = inset(body);
-        // Only a clock tick may reuse the previous viewport; all other events rebuild it.
+        // Clock ticks and mouse drags can reuse the last layout.
         if !tick || view.area != area {
             layout_viewport(view, area, app);
         }
@@ -131,6 +137,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, view: &mut View, tick: bool) {
         Overlay::SessionStatus => draw_status(frame, frame.area(), app),
         Overlay::None => {}
     }
+    view.draw_drag(frame, app);
 }
 
 fn inset(area: Rect) -> Rect {
@@ -150,17 +157,13 @@ fn layout_viewport(view: &mut View, area: Rect, app: &mut App) {
     if std::mem::take(&mut app.restore_anchor) {
         if let Some((block, offset)) = app.viewport_anchor {
             if let Some(&(from, to)) = bounds.get(block) {
-                let start = from + offset.min(to.saturating_sub(from + 1));
+                let start = from.saturating_add_signed(offset).min(to.saturating_sub(1));
                 app.scroll_back = lines.len().saturating_sub(start + height).min(max_back);
             }
         }
     }
 
-    if let Some(boundary) = app.visual_boundary().or_else(|| app.search_block()) {
-        if app.details_held_focus != Some(boundary) {
-            bring_into_view(app, &bounds, boundary, lines.len(), height, max_back);
-        }
-    }
+    let selected = focus_selection(app, &bounds, height, max_back);
 
     let end = lines.len() - app.scroll_back;
     let start = end.saturating_sub(height);
@@ -170,15 +173,15 @@ fn layout_viewport(view: &mut View, area: Rect, app: &mut App) {
         .filter(|(_, (from, to))| *to > start && *from < end)
         .map(|(index, _)| index)
         .collect();
-    app.viewport_anchor = app
-        .visible_blocks
-        .first()
-        .map(|&index| (index, start.saturating_sub(bounds[index].0)));
-    let selected = highlight_ranges(app, &bounds);
+    // A negative offset preserves the blank line before the first visible block.
+    app.viewport_anchor = app.visible_blocks.first().and_then(|&index| {
+        let offset = isize::try_from(start).ok()? - isize::try_from(bounds[index].0).ok()?;
+        Some((index, offset))
+    });
     // pad the top so a short transcript still sits on the bottom
     let mut visible: Vec<Line> = vec![Line::default(); height.saturating_sub(end - start)];
     visible.extend((start..end).map(|i| {
-        if selected.iter().any(|range| range.contains(&i)) {
+        if selected.contains(&i) {
             lines[i]
                 .clone()
                 .patch_style(Style::new().add_modifier(Modifier::REVERSED))
@@ -214,41 +217,30 @@ fn layout_viewport(view: &mut View, area: Rect, app: &mut App) {
     }
 }
 
-// keeps the boundary block's first line on screen
-fn bring_into_view(
+fn focus_selection(
     app: &mut App,
     bounds: &[(usize, usize)],
-    boundary: usize,
-    total: usize,
     height: usize,
     max_back: usize,
-) {
-    let Some(&(block_start, _)) = bounds.get(boundary) else {
-        return;
+) -> Range<usize> {
+    let Some(cursor) = app.visual_boundary().or_else(|| app.search_block()) else {
+        return 0..0;
     };
-    let end = total.saturating_sub(app.scroll_back);
-    let start = end.saturating_sub(height);
-    if block_start < start {
-        app.scroll_back = total.saturating_sub(block_start + height).min(max_back);
-    } else if block_start >= end {
-        app.scroll_back = total.saturating_sub(block_start + 1).min(max_back);
+    let (lo, hi) = app.visual_range().unwrap_or((cursor, cursor));
+    let selected = bounds[lo].0..bounds[hi].1;
+    if app.details_held_focus != Some(cursor) {
+        // Keep both ends visible when possible, otherwise follow the moving end.
+        let (from, to) = if selected.len() <= height {
+            (selected.start, selected.end)
+        } else {
+            bounds[cursor]
+        };
+        let top = (max_back - app.scroll_back)
+            .max(to.saturating_sub(height))
+            .min(from);
+        app.scroll_back = max_back.saturating_sub(top);
     }
-}
-
-// line ranges rendered reversed: the visual selection, plus the current search match
-fn highlight_ranges(app: &App, bounds: &[(usize, usize)]) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    if let Some((lo, hi)) = app.visual_range() {
-        if let (Some(&(from, _)), Some(&(_, to))) = (bounds.get(lo), bounds.get(hi)) {
-            ranges.push(from..to);
-        }
-    }
-    if let Some(block) = app.search_block() {
-        if let Some(&(from, to)) = bounds.get(block) {
-            ranges.push(from..to);
-        }
-    }
-    ranges
+    selected
 }
 
 fn draw_scrollbar(frame: &mut Frame, area: Rect, total: usize, height: usize, scroll_back: usize) {
@@ -301,7 +293,8 @@ fn transcript_layout(
                     width,
                     i == last && app.status == Status::Streaming,
                     starts_arc(&app.transcript, i),
-                    app.mode == Mode::Visual,
+                    matches!(app.mode, Mode::Insert | Mode::Normal | Mode::Visual)
+                        && app.overlay == Overlay::None,
                     copies,
                 );
             }
@@ -361,7 +354,7 @@ fn prose(
     width: usize,
     streaming: bool,
     starts: bool,
-    visual: bool,
+    can_copy: bool,
     copies: &mut Vec<(usize, String)>,
 ) {
     let inline = width >= INLINE_WIDTH && !matches!(block, Block::System(_));
@@ -377,7 +370,7 @@ fn prose(
             ("system", theme::DIM)
         }
         Block::Arc { text, partial } => {
-            let rendered = markdown::render(text, width, visual);
+            let rendered = markdown::render(text, width, can_copy);
             let offset = first + usize::from(!inline && starts);
             copies.extend(
                 rendered
@@ -1037,7 +1030,11 @@ fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
         Mode::Visual => (
             "visual",
             theme::VISUAL,
-            "o toggle · j/k select · y yank · Esc back",
+            if app.visual_point {
+                "j/k select · V extend · o toggle · y yank · Esc back"
+            } else {
+                "j/k extend · v single · y yank · Esc back"
+            },
         ),
         Mode::Normal => ("normal", theme::NORMAL, draft_hints("i insert · ? help")),
         Mode::Insert => (
@@ -1381,8 +1378,9 @@ const HELP: &[&str] = &[
     "Tab         model and thinking (:model)",
     "U           usage and streaming (:status)",
     "Ctrl-P      sessions · Ctrl-N new",
-    "v           o or click to toggle steps · Ctrl-O all",
-    "v           click copy above a code block",
+    "v / V       select one / extend · o toggle steps",
+    "Mouse       click copy or drag to copy text",
+    "Ctrl-O      toggle all steps",
     "R           rewind to your message in a new chat",
     "y / Y       copy last reply / conversation",
     ":attach     add an image by path",
@@ -1495,7 +1493,7 @@ mod tests {
         render_view(app, width, height, &mut View::default(), false)
     }
 
-    fn render_view(
+    pub(super) fn render_view(
         app: &mut App,
         width: u16,
         height: u16,
@@ -1510,7 +1508,7 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
-    fn plain_text(buffer: &ratatui::buffer::Buffer) -> String {
+    pub(super) fn plain_text(buffer: &ratatui::buffer::Buffer) -> String {
         let mut out = String::new();
         for y in 0..buffer.area.height {
             for x in 0..buffer.area.width {
@@ -1561,7 +1559,7 @@ mod tests {
         assert!(text.contains("‹ high ›"), "{text}");
     }
 
-    fn working_session() -> App {
+    pub(super) fn working_session() -> App {
         let mut app = App::new();
         let mut info = plain_session("code", "Repair adjacent long session titles");
         info.folder = "arc".to_owned();
@@ -1605,6 +1603,47 @@ mod tests {
             outcome: outcome as i32,
             content: "sample output".into(),
         }
+    }
+
+    #[test]
+    fn visual_selection_tracks_the_visible_message_across_resize() {
+        use ratatui::style::Modifier;
+        let mut app = working_session();
+        for i in 0..12 {
+            app.push_block(Block::Arc {
+                text: format!("Reply {i} has a short explanation that wraps."),
+                partial: false,
+            });
+        }
+        app.on_key(key(KeyCode::Esc));
+        app.on_scroll(true, 9);
+        let before = plain_text(&rendered_at(&mut app, 56, 14));
+        let first = app.visible_blocks[0];
+        assert!(first > 0 && first + 1 < app.transcript.len());
+        app.on_key(key(KeyCode::Char('V')));
+        let selected = rendered_at(&mut app, 56, 14);
+        assert_eq!(app.visual_range(), Some((first, first)));
+        assert_eq!(before.lines().nth(3), plain_text(&selected).lines().nth(3));
+        app.on_key(key(KeyCode::Char('j')));
+        let resized = rendered_at(&mut app, 44, 20);
+        let text = plain_text(&resized);
+        println!("{text}");
+        for i in [first - 1, first] {
+            let y = text
+                .lines()
+                .position(|l| l.contains(&format!("Reply {i} ")))
+                .unwrap();
+            assert!(
+                resized[(2, u16::try_from(y).unwrap())]
+                    .modifier
+                    .contains(Modifier::REVERSED)
+            );
+        }
+        assert_eq!(app.visual_range(), Some((first, first + 1)));
+        let Some(Command::Yank(yank)) = app.on_key(key(KeyCode::Char('y'))) else {
+            panic!("expected yank")
+        };
+        assert_eq!(yank.matches("arc: Reply").count(), 2);
     }
 
     #[test]
@@ -1662,9 +1701,18 @@ mod tests {
         let mut view = View::default();
         let initial = plain_text(&render_view(&mut app, 68, 26, &mut view, false));
         println!("{initial}");
-        assert_eq!(initial.matches("v · copy").count(), 2);
-        assert!(view.copies.is_empty());
+        assert!(!initial.contains("v · copy"));
+        let first = initial.lines().position(|s| s.ends_with("copy  ")).unwrap();
+        let first = u16::try_from(first).unwrap();
+        assert_eq!(
+            view.click(&mut app, 62, first),
+            Some(Command::Yank(snippet.into()))
+        );
         app.on_key(key(KeyCode::Esc));
+        assert_eq!(
+            view.click(&mut app, 62, first),
+            Some(Command::Yank(snippet.into()))
+        );
         app.on_key(key(KeyCode::Char('v')));
         for width in [68, 38] {
             let text = plain_text(&render_view(&mut app, width, 27, &mut view, false));
@@ -1699,6 +1747,11 @@ mod tests {
         );
         assert_eq!(view.copies.len(), 1);
         app.on_key(key(KeyCode::Esc));
+        assert_eq!(
+            view.click(&mut app, 34, u16::try_from(row).unwrap()),
+            Some(Command::Yank(snippet.into()))
+        );
+        app.overlay = Overlay::Help { scroll: 0 };
         assert_eq!(view.click(&mut app, 34, u16::try_from(row).unwrap()), None);
     }
 

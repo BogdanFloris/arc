@@ -18,19 +18,25 @@ pub struct Rendered {
     pub copies: Vec<(usize, String)>,
 }
 
-pub fn render(text: &str, width: usize, visual: bool) -> Rendered {
+pub fn render(text: &str, width: usize, can_copy: bool) -> Rendered {
     let mut rendered = Rendered::default();
     render_lines(
         &mut rendered,
         &text.split('\n').collect::<Vec<_>>(),
         width,
-        visual,
+        can_copy,
         0,
     );
     rendered
 }
 
-fn render_lines(rendered: &mut Rendered, lines: &[&str], width: usize, visual: bool, depth: usize) {
+fn render_lines(
+    rendered: &mut Rendered,
+    lines: &[&str],
+    width: usize,
+    can_copy: bool,
+    depth: usize,
+) {
     let base = theme::PLAIN;
     let first = rendered.rows.len();
     let mut at = 0;
@@ -51,18 +57,16 @@ fn render_lines(rendered: &mut Rendered, lines: &[&str], width: usize, visual: b
                 (tag, syntax::language(tag))
             };
             let mut header = Line::styled(format!("  {title}"), theme::DIM);
-            let hint = if visual { "copy" } else { "v · copy" };
+            let hint = "copy";
             let gap = width.saturating_sub(header.width() + display_width(hint));
-            if end.is_some() && gap > 0 && !matches!(body, [] | ["" | "\r"]) {
+            if can_copy && end.is_some() && gap > 0 && !matches!(body, [] | ["" | "\r"]) {
                 header.push_span(" ".repeat(gap));
                 header.push_span(hint);
-                if visual {
-                    let mut source = body.join("\n");
-                    if source.ends_with('\r') {
-                        source.pop();
-                    }
-                    rendered.copies.push((rendered.rows.len(), source));
+                let mut source = body.join("\n");
+                if source.ends_with('\r') {
+                    source.pop();
                 }
+                rendered.copies.push((rendered.rows.len(), source));
             }
             rendered.rows.push(header);
             let mut carry = syntax::Carry::None;
@@ -106,7 +110,7 @@ fn render_lines(rendered: &mut Rendered, lines: &[&str], width: usize, visual: b
         } else if depth < 16 && width > 2 && blockquote(line).is_some() {
             let quoted: Vec<_> = lines[at..].iter().map_while(|s| blockquote(s)).collect();
             at += quoted.len();
-            quote_rows(rendered, &quoted, width - 2, visual, depth + 1);
+            quote_rows(rendered, &quoted, width - 2, can_copy, depth + 1);
             continue;
         } else if let Some((marker, rest)) = list_item(line) {
             let hanging = " ".repeat(display_width(&marker));
@@ -254,7 +258,7 @@ fn blockquote(line: &str) -> Option<&str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
-fn quote_rows(rendered: &mut Rendered, lines: &[&str], width: usize, visual: bool, depth: usize) {
+fn quote_rows(rendered: &mut Rendered, lines: &[&str], width: usize, can_copy: bool, depth: usize) {
     let alert = match lines[0].trim() {
         "[!NOTE]" => Some(("Note", Color::Cyan)),
         "[!TIP]" => Some(("Tip", Color::Green)),
@@ -273,7 +277,7 @@ fn quote_rows(rendered: &mut Rendered, lines: &[&str], width: usize, visual: boo
         rendered,
         &lines[usize::from(alert.is_some())..],
         width,
-        visual,
+        can_copy,
         depth,
     );
     let rows = &mut rendered.rows[first..];
@@ -919,7 +923,7 @@ mod tests {
     }
 
     fn text(text: &str, width: usize) -> Vec<String> {
-        render(text, width, false)
+        render(text, width, true)
             .rows
             .iter()
             .map(ToString::to_string)
@@ -927,7 +931,7 @@ mod tests {
     }
 
     fn styles(text: &str, width: usize) -> Vec<(String, Style)> {
-        render(text, width, false)
+        render(text, width, true)
             .rows
             .into_iter()
             .flat_map(|line| line.spans)
@@ -973,7 +977,7 @@ mod tests {
         );
         assert_eq!(
             text("```\n> literal\n---\n```", 20),
-            ["  code      v · copy", "│ > literal", "│ ---"]
+            ["  code          copy", "│ > literal", "│ ---"]
         );
     }
 
@@ -1075,7 +1079,7 @@ mod tests {
             text("before\n```rust\nfn main() {}\n```\nafter", 40),
             [
                 "before",
-                "  rust                          v · copy",
+                "  rust                              copy",
                 "│ fn main() {}",
                 "after"
             ],

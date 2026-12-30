@@ -256,7 +256,7 @@ pub struct App {
     pub sessions: Vec<SessionInfo>,
     pub session_status: HashMap<String, arc_proto::v1::SessionStatus>,
     pub overlay: Overlay,
-    pub viewport_anchor: Option<(usize, usize)>,
+    pub viewport_anchor: Option<(usize, isize)>,
     pub restore_anchor: bool,
     pub details_held_focus: Option<usize>,
     pub visible_blocks: Vec<usize>,
@@ -293,7 +293,7 @@ pub struct App {
     picker_filter_stash: Option<String>,
     search_stash: Option<String>,
     visual_anchor: usize,
-    visual_point: bool,
+    pub visual_point: bool,
     pending_rewind: bool,
     visual_boundary: usize,
     pending_first: Option<(String, Vec<ImageAttachment>)>,
@@ -788,7 +788,7 @@ impl App {
             KeyCode::Char('y') if self.status != Status::Streaming => {
                 return self.yank_last_reply();
             }
-            KeyCode::Char('V') if self.status != Status::Streaming => self.enter_visual(false),
+            KeyCode::Char('V') => self.enter_visual(false),
             KeyCode::Char('v') => self.enter_visual(true),
             KeyCode::Char('R') => return self.enter_rewind(),
             KeyCode::Char('Y') if self.status != Status::Streaming => return self.yank_all(),
@@ -855,14 +855,23 @@ impl App {
             return;
         };
         self.pending.clear();
-        let last = if point {
-            self.current_foldable()
-                .map_or(last, |i| self.group_start(i))
-        } else {
-            last
-        };
-        self.visual_anchor = last;
-        self.visual_boundary = last;
+        let mut visible = self
+            .visible_blocks
+            .iter()
+            .copied()
+            .filter(|&i| i <= last && self.is_visual_stop(i));
+        let at = self.search_block().or_else(|| {
+            if self.scroll_back > 0 {
+                visible.next()
+            } else {
+                visible.next_back()
+            }
+        });
+        self.search = None;
+        let at = self.group_start(at.unwrap_or(last));
+        self.visual_anchor = at;
+        self.visual_boundary = at;
+        self.details_held_focus = Some(at);
         self.visual_point = point;
         self.mode = Mode::Visual;
     }
@@ -892,7 +901,7 @@ impl App {
             || (foldable(block) && (i == 0 || !foldable(&self.transcript[i - 1].block)))
     }
 
-    fn step_point(&mut self, up: bool) {
+    fn step_visual(&mut self, up: bool) {
         let found = if up {
             (0..self.visual_boundary)
                 .rev()
@@ -906,7 +915,7 @@ impl App {
         }
     }
 
-    fn jump_point(&mut self, to_end: bool) {
+    fn jump_visual(&mut self, to_end: bool) {
         let mut stops = (0..self.transcript.len()).filter(|&i| self.is_visual_stop(i));
         if let Some(at) = if to_end {
             stops.next_back()
@@ -934,7 +943,7 @@ impl App {
             set_details(&mut entry.block, !open);
         }
         self.restore_anchor = self.scroll_back > 0;
-        if self.visual_point {
+        if self.mode == Mode::Visual && self.visual_point {
             self.visual_boundary = first;
             self.follow_point();
         }
@@ -967,48 +976,39 @@ impl App {
         if !self.pending.is_empty() {
             self.pending.clear();
             if code == KeyCode::Char('g') {
-                if self.visual_point {
-                    self.jump_point(false);
-                } else {
-                    self.visual_boundary = 0;
-                }
+                self.jump_visual(false);
+                return None;
             }
-            return None;
         }
         match code {
             KeyCode::Tab => return self.open_models(),
             KeyCode::Esc => self.mode = Mode::Normal,
-            KeyCode::Char('j') => {
-                if self.visual_point {
-                    self.step_point(false);
+            KeyCode::Char('j') | KeyCode::Down => self.step_visual(false),
+            KeyCode::Char('k') | KeyCode::Up => self.step_visual(true),
+            KeyCode::Char('G') => self.jump_visual(true),
+            KeyCode::Char('v' | 'V') => {
+                let point = code == KeyCode::Char('v');
+                if self.visual_point == point {
+                    self.mode = Mode::Normal;
                 } else {
-                    while self.visual_boundary < self.visual_anchor {
-                        self.visual_boundary += 1;
-                        if !same_group(
-                            &self.transcript[self.visual_boundary - 1],
-                            &self.transcript[self.visual_boundary],
-                        ) {
-                            break;
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('k') => {
-                if self.visual_point {
-                    self.step_point(true);
-                } else {
-                    self.visual_boundary = self.group_start(self.visual_boundary.saturating_sub(1));
-                }
-            }
-            KeyCode::Char('G') => {
-                if self.visual_point {
-                    self.jump_point(true);
-                } else {
-                    self.visual_boundary = self.visual_anchor;
+                    self.visual_point = point;
+                    self.follow_point();
                 }
             }
             KeyCode::Char('g') => self.pending.push('g'),
-            KeyCode::Char('o') => self.toggle_group(self.visual_boundary),
+            KeyCode::Char('o') => {
+                let mut at = self.visual_boundary()?;
+                // From a reply, `vo` opens the visible steps immediately before it.
+                while self.visual_point
+                    && at > 0
+                    && matches!(self.transcript[at].block, Block::Arc { .. })
+                {
+                    at -= 1;
+                }
+                if at == self.visual_boundary || self.visible_blocks.contains(&at) {
+                    self.toggle_group(at);
+                }
+            }
             KeyCode::Char('y') => return self.yank_visual(),
             _ => {}
         }
@@ -1257,34 +1257,6 @@ impl App {
             return false;
         }
         true
-    }
-
-    fn current_foldable(&self) -> Option<usize> {
-        if let Some(at) = self.visual_boundary() {
-            return self
-                .transcript
-                .get(at)
-                .filter(|entry| foldable(&entry.block))
-                .map(|_| at);
-        }
-        let mut visible: Vec<usize> = self
-            .visible_blocks
-            .iter()
-            .copied()
-            .filter(|&at| {
-                self.transcript
-                    .get(at)
-                    .is_some_and(|entry| foldable(&entry.block))
-            })
-            .collect();
-        if self.scroll_back == 0 {
-            visible.reverse();
-        }
-        visible.first().copied().or_else(|| {
-            self.transcript
-                .iter()
-                .rposition(|entry| foldable(&entry.block))
-        })
     }
 
     fn open_models(&mut self) -> Option<Command> {
@@ -1837,7 +1809,7 @@ impl App {
                 });
                 if self.mode == Mode::Rewind && !self.pending_rewind && !appended_only {
                     if self.transcript.iter().any(|e| e.user_seq.is_some()) {
-                        self.jump_point(true);
+                        self.jump_visual(true);
                     } else {
                         self.mode = Mode::Normal;
                         self.yank_note = Some("No saved message to rewind".into());
@@ -5207,6 +5179,82 @@ mod tests {
         });
         app.on_key(key(KeyCode::Esc));
         app
+    }
+
+    #[test]
+    fn visual_starts_in_the_viewport_and_extends_in_both_directions() {
+        let mut app = conversation();
+        app.visible_blocks = vec![1, 2];
+        app.scroll_back = 5;
+        app.on_key(key(KeyCode::Char('V')));
+        assert_eq!(app.visual_range(), Some((1, 1)));
+        typed(&mut app, "jj");
+        assert_eq!(app.visual_range(), Some((1, 3)));
+        typed(&mut app, "kkk");
+        assert_eq!(app.visual_range(), Some((0, 1)));
+        typed(&mut app, "G");
+        assert_eq!(app.visual_range(), Some((1, 4)));
+        typed(&mut app, "gg");
+        assert_eq!(app.visual_range(), Some((0, 1)));
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Some(Command::Yank(
+                "you: first question\n\narc: first answer".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn visual_switches_between_a_single_message_and_a_range() {
+        let mut app = conversation();
+        app.visible_blocks = vec![3, 4];
+        typed(&mut app, "v");
+        assert_eq!(
+            app.visual_range(),
+            Some((4, 4)),
+            "do not jump to an offscreen tool"
+        );
+        typed(&mut app, "kVj");
+        assert_eq!(app.visual_range(), Some((3, 4)));
+        typed(&mut app, "v");
+        assert_eq!(app.visual_range(), Some((4, 4)));
+        typed(&mut app, "v");
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn visual_starts_on_the_reply_but_o_still_opens_its_steps() {
+        let mut app = conversation();
+        app.transcript.remove(3);
+        app.visible_blocks = vec![0, 1, 2, 3];
+        typed(&mut app, "v");
+        assert_eq!(
+            app.on_key(key(KeyCode::Char('y'))),
+            Some(Command::Yank("arc: second answer".into()))
+        );
+        typed(&mut app, "vo");
+        assert_eq!(app.visual_range(), Some((2, 2)));
+        assert_eq!(app.transcript[2].block.details(), Some(true));
+    }
+
+    #[test]
+    fn visual_can_select_during_a_turn_without_cancelling_it() {
+        let mut app = conversation();
+        app.status = Status::Streaming;
+        typed(&mut app, "Vk");
+        assert_eq!(app.visual_range(), Some((3, 4)));
+        assert_eq!(app.on_key(key(KeyCode::Esc)), None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.status, Status::Streaming);
+    }
+
+    #[test]
+    fn visual_can_start_from_a_search_match() {
+        let mut app = conversation();
+        search(&mut app, "first answer");
+        typed(&mut app, "Vj");
+        assert_eq!(app.visual_range(), Some((1, 2)));
+        assert_eq!(app.search_block(), None);
     }
 
     #[test]

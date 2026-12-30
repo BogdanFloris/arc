@@ -26,7 +26,7 @@ use base64::Engine as _;
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyEventKind, MouseButton, MouseEventKind,
+    EventStream, KeyEventKind, MouseEventKind,
 };
 use futures::StreamExt as _;
 use tokio::sync::mpsc;
@@ -50,6 +50,7 @@ keys:
                  j/k scroll; ctrl-u/ctrl-d page; gg/G top/end
                  Tab or :model picks model and thinking; ? help
   running turn   type to steer; esc esc stops from insert mode
+  mouse          click to copy code or toggle steps; drag to copy text; wheel to scroll
   attachments    :attach <path>; :attach clear
   any mode       ctrl-o toggles session details; pageup/pagedown scroll; ctrl-c quits";
 
@@ -60,7 +61,7 @@ async fn main() -> Result<()> {
         return Ok(());
     };
     let terminal = ratatui::init();
-    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
+    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     let result = run(terminal, url).await;
     let _ = crossterm::execute!(
         std::io::stdout(),
@@ -120,7 +121,11 @@ async fn run(mut terminal: ratatui::DefaultTerminal, url: String) -> Result<()> 
     let _ = commands.send(Command::List);
     let _ = metadata_commands.send(());
 
-    let mut keys = EventStream::new();
+    let mut keys = EventStream::new().filter(|event| {
+        std::future::ready(
+            !matches!(event, Ok(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved),
+        )
+    });
     let mut cursor = Mode::Insert;
     set_cursor_style(cursor);
 
@@ -151,15 +156,9 @@ async fn run(mut terminal: ratatui::DefaultTerminal, url: String) -> Result<()> 
             key = keys.next() => match key {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => app.on_key(key),
                 Some(Ok(Event::Paste(text))) => app.on_paste(&text),
-                Some(Ok(Event::Mouse(mouse))) if app.mode == Mode::Visual => {
-                    match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => view.click(&mut app, mouse.column, mouse.row),
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                            app.on_scroll(mouse.kind == MouseEventKind::ScrollUp, 3);
-                            None
-                        }
-                        _ => continue,
-                    }
+                Some(Ok(Event::Mouse(mouse))) => {
+                    tick = matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_));
+                    view.mouse(&mut app, mouse)
                 }
                 Some(Ok(_)) => None,
                 Some(Err(error)) => return Err(error.into()),
@@ -207,11 +206,6 @@ async fn run(mut terminal: ratatui::DefaultTerminal, url: String) -> Result<()> 
             None => {}
         }
         if app.mode != cursor {
-            if app.mode == Mode::Visual {
-                crossterm::execute!(std::io::stdout(), EnableMouseCapture)?;
-            } else if cursor == Mode::Visual {
-                crossterm::execute!(std::io::stdout(), DisableMouseCapture)?;
-            }
             cursor = app.mode;
             set_cursor_style(cursor);
         }
