@@ -1608,6 +1608,48 @@ mod tests {
     }
 
     #[test]
+    fn table_keeps_metrics_together_and_copy_below_it_targets_the_snippet() {
+        let mut app = working_session();
+        app.sessions[0].title = "Compare layout strategies".into();
+        app.transcript[0].block = Block::You("Which one should we use?".into());
+        app.push_block(Block::Arc {
+            text: "| Strategy | First draw | Scroll | Result | Trade-off |\n\
+                   | :-- | --: | --: | :-: | :-- |\n\
+                   | Full layout | 182 ms | 15 ms | Exact | Renders the entire conversation on every scroll. |\n\
+                   | Cached | 188 ms | 2 ms | Exact | Keeps the last layout in memory. |\n\
+                   | Windowed | 23 ms | 4 ms | Approx | Estimates the height of unseen messages. |\n\n\
+                   ```sh\ncargo test\n```".into(),
+            partial: false,
+        });
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('v')));
+        let mut view = View::default();
+        for (width, height) in [(118, 19), (56, 26), (44, 29), (32, 46)] {
+            let frame = plain_text(&render_view(&mut app, width, height, &mut view, false));
+            println!("{frame}");
+            let header = frame
+                .lines()
+                .find(|line| line.contains("Strategy"))
+                .unwrap();
+            assert_eq!(header.contains("Trade-off"), width == 118);
+            assert_eq!(header.contains("First draw"), width != 32);
+            assert_eq!(
+                frame.matches("Trade-off").count(),
+                if width == 118 { 1 } else { 3 }
+            );
+            assert!(frame.contains("messages."));
+            let row = frame
+                .lines()
+                .position(|line| line.ends_with("copy  "))
+                .unwrap();
+            assert_eq!(
+                view.click(&mut app, width - 3, u16::try_from(row).unwrap()),
+                Some(Command::Yank("cargo test".into()))
+            );
+        }
+    }
+
+    #[test]
     fn code_copy_tracks_the_rendered_header_and_preserves_source() {
         let mut app = working_session();
         app.sessions[0].title = "Wrapping code".into();

@@ -1,3 +1,5 @@
+mod table;
+
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use textwrap::core::display_width;
@@ -87,8 +89,7 @@ fn render_lines(rendered: &mut Rendered, lines: &[&str], width: usize, visual: b
             at += span;
             continue;
         }
-        if let Some(span) = table_span(lines, at) {
-            push_table(out, &lines[at..at + span], width, base);
+        if let Some(span) = table::push(out, &lines[at..], width) {
             at += span;
             continue;
         }
@@ -170,9 +171,22 @@ fn push_code(
             .map(|(text, style)| Span::styled(text, style))
             .collect::<Vec<_>>(),
     );
+    let first = out.len();
+    wrap_styled(out, line, room);
+    for (i, row) in out[first..].iter_mut().enumerate() {
+        let gutter = if i == 0 { "│ " } else { "↳ " };
+        row.spans.insert(0, Span::styled(gutter, theme::DIM));
+    }
+    carry
+}
+
+fn wrap_styled(out: &mut Vec<Line<'static>>, line: Line<'static>, room: usize) {
+    if line.width() <= room {
+        out.push(line);
+        return;
+    }
     let cells: Vec<_> = line.styled_graphemes(Style::default()).collect();
     let mut rest = cells.as_slice();
-    let mut gutter = "│ ";
     loop {
         let mut used = 0;
         let mut boundary = 0;
@@ -193,7 +207,7 @@ fn push_code(
         if take < rest.len() && rest[take].symbol != " " && boundary > 0 {
             take = boundary;
         }
-        let mut row = Line::from(Span::styled(gutter, theme::DIM));
+        let mut row = Line::default();
         for run in rest[..take].chunk_by(|a, b| a.style == b.style) {
             let text = run.iter().map(|cell| cell.symbol).collect::<String>();
             row.push_span(Span::styled(text, run[0].style));
@@ -209,159 +223,7 @@ fn push_code(
                 break;
             }
         }
-        gutter = "↳ ";
     }
-    carry
-}
-
-const CELL_GAP: &str = "  ";
-
-const CELL_FLOOR: usize = 3;
-
-fn table_span(lines: &[&str], at: usize) -> Option<usize> {
-    row_cells(lines[at])?;
-    if !lines
-        .get(at + 1)
-        .copied()
-        .and_then(row_cells)
-        .is_some_and(|cells| {
-            cells.iter().all(|cell| {
-                let dashes = cell.trim_start_matches(':').trim_end_matches(':');
-                !dashes.is_empty() && dashes.chars().all(|c| c == '-')
-            })
-        })
-    {
-        return None;
-    }
-    let rows = lines[at..]
-        .iter()
-        .take_while(|line| row_cells(line).is_some())
-        .count();
-    Some(rows)
-}
-
-fn row_cells(line: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
-    let body = trimmed.strip_prefix('|')?;
-    let body = body.strip_suffix('|').unwrap_or(body);
-    Some(body.split('|').map(|cell| cell.trim().to_owned()).collect())
-}
-
-fn push_table(out: &mut Vec<Line<'static>>, lines: &[&str], width: usize, base: Style) {
-    let rows: Vec<Vec<String>> = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != 1)
-        .filter_map(|(_, line)| row_cells(line))
-        .collect();
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if columns == 0 {
-        return;
-    }
-
-    let styled: Vec<Vec<Vec<(String, Style)>>> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let style = if i == 0 {
-                base.patch(theme::STRONG)
-            } else {
-                base
-            };
-            (0..columns)
-                .map(|col| inline(row.get(col).map_or("", String::as_str), style))
-                .collect()
-        })
-        .collect();
-
-    let mut widths: Vec<usize> = (0..columns)
-        .map(|col| {
-            styled
-                .iter()
-                .map(|row| segments_width(&row[col]))
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let gaps = CELL_GAP.len() * (columns - 1);
-    while widths.iter().sum::<usize>() + gaps > width {
-        let widest = (0..columns).max_by_key(|&col| widths[col]).unwrap_or(0);
-        if widths[widest] <= CELL_FLOOR {
-            break;
-        }
-        widths[widest] -= 1;
-    }
-
-    for (i, row) in styled.iter().enumerate() {
-        push_row(out, row, &widths);
-        if i == 0 {
-            let rule = widths
-                .iter()
-                .map(|w| "-".repeat(*w))
-                .collect::<Vec<_>>()
-                .join(CELL_GAP);
-            out.push(Line::styled(rule, theme::MARKER));
-        }
-    }
-}
-
-fn push_row(out: &mut Vec<Line<'static>>, row: &[Vec<(String, Style)>], widths: &[usize]) {
-    let cells: Vec<Vec<Vec<(String, Style)>>> = row
-        .iter()
-        .zip(widths)
-        .map(|(cell, w)| wrap_cell(cell, *w))
-        .collect();
-    let height = cells.iter().map(Vec::len).max().unwrap_or(0).max(1);
-
-    for line in 0..height {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (col, cell) in cells.iter().enumerate() {
-            let filled = match cell.get(line) {
-                Some(segments) => {
-                    let used = segments_width(segments);
-                    spans.extend(
-                        segments
-                            .iter()
-                            .map(|(text, style)| Span::styled(text.clone(), *style)),
-                    );
-                    used
-                }
-                None => 0,
-            };
-            if col + 1 < cells.len() {
-                let pad = widths[col].saturating_sub(filled) + CELL_GAP.len();
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-        }
-        out.push(Line::from(spans));
-    }
-}
-
-fn wrap_cell(segments: &[(String, Style)], width: usize) -> Vec<Vec<(String, Style)>> {
-    let mut lines: Vec<Vec<(String, Style)>> = Vec::new();
-    let mut current: Vec<(String, Style)> = Vec::new();
-    let mut col = 0;
-
-    for word in split_words(segments.to_vec()) {
-        let word_width: usize = word.iter().map(|(text, _)| display_width(text)).sum();
-        if !current.is_empty() && col + 1 + word_width > width {
-            lines.push(std::mem::take(&mut current));
-            col = 0;
-        } else if !current.is_empty() {
-            current.push((" ".to_owned(), Style::new()));
-            col += 1;
-        }
-        col += word_width;
-        current.extend(word);
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn segments_width(segments: &[(String, Style)]) -> usize {
-    segments.iter().map(|(text, _)| display_width(text)).sum()
 }
 
 fn horizontal_rule(line: &str, width: usize) -> Option<Line<'static>> {
@@ -518,7 +380,7 @@ fn link(rest: &str) -> Option<(&str, &str, usize)> {
 fn escape(rest: &str) -> Option<char> {
     let after = rest.strip_prefix('\\')?;
     let c = after.chars().next()?;
-    matches!(c, '*' | '`' | '_' | '\\' | '#' | '>' | '-' | '$').then_some(c)
+    matches!(c, '*' | '`' | '_' | '\\' | '#' | '>' | '-' | '$' | '|').then_some(c)
 }
 
 fn delimited<'a>(rest: &'a str, mark: &str) -> Option<(&'a str, usize)> {
@@ -1239,7 +1101,7 @@ mod tests {
     fn a_table_aligns_columns_under_a_bold_header_with_a_rule() {
         expect![[r#"
             Task    Status
-            ------  ------
+            ──────────────
             fork    todo
             rewind  done"#]]
         .assert_eq(&lines(
@@ -1257,7 +1119,7 @@ mod tests {
     fn a_wide_table_wraps_cells_within_their_columns() {
         expect![[r#"
             Concept     ARC
-            ----------  -----------------
+            ─────────────────────────────
             provenance  record level, not
                         derivation level
             intervals   implicit"#]]
@@ -1265,6 +1127,72 @@ mod tests {
             "| Concept | ARC |\n|---|---|\n| provenance | record level, not derivation level |\n| intervals | implicit |",
             29,
         ));
+    }
+
+    #[test]
+    fn table_squeezes_gaps_before_breaking_a_value_and_honours_alignment() {
+        let src = "Strategy | Rows | Empty | Match\n:--|--:|:-:|--:\nFull | 2,000 | 0 | Yes";
+        assert_eq!(
+            text(src, 28),
+            [
+                "Strategy  Rows Empty Match",
+                "──────────────────────────",
+                "Full     2,000   0     Yes"
+            ]
+        );
+        assert_eq!(render(src, 28, false).rows[1].style, theme::DIM);
+    }
+
+    #[test]
+    fn table_preserves_short_columns_and_labels_missing_values() {
+        let small = "| Owner | Action |\n|---|---|\n| Renderer | Compare the snapshots. |";
+        let rows = text(small, 20);
+        assert_eq!(rows[0], "Owner     Action");
+        assert_eq!(rows[2].trim_end(), "Renderer  Compare");
+        let src = "| Owner | ETA | Status |\n|---|---|---|\n| Team | | Complete |";
+        assert!(lines(src, 14).contains("ETA     —"));
+        let formula = "| Name | Value |\n|---|---|\n| Event | $P(a | b)$ |";
+        assert!(!lines(formula, 40).contains("Column 3"));
+    }
+
+    #[test]
+    fn table_keeps_ragged_rows_escaped_pipes_breaks_and_code() {
+        let src = "| Kind | Text |\n| --- | --- |\n| `a|b` | A\\|B<br>二 | **extra** |\n| short |\n| | last |";
+        let rows = text(src, 60);
+        assert!(rows[0].contains("Column 3"));
+        assert!(rows[2].contains("a|b") && rows[2].contains("A|B") && rows[2].ends_with("extra"));
+        assert_eq!(rows[3].trim(), "二");
+        assert_eq!(rows[4].trim(), "short");
+        assert_eq!(rows[5].trim(), "last");
+        assert!(styles(src, 60).contains(&("a|b".to_owned(), theme::CODE)));
+        assert!(styles(src, 60).contains(&("extra".to_owned(), theme::STRONG)));
+    }
+
+    #[test]
+    fn table_never_truncates_styled_words_or_link_destinations() {
+        let src = "| Label | Value |\n| --- | --- |\n| **wide** | [界界界](https://example.org/long/path) |";
+        for width in [6, 12, 22, 34, 62] {
+            let rows = render(src, width, false).rows;
+            assert!(
+                rows.iter().all(|line| line.width() <= width),
+                "{width}: {rows:?}"
+            );
+            let text = rows
+                .iter()
+                .map(ToString::to_string)
+                .collect::<String>()
+                .replace(' ', "");
+            assert!(
+                text.contains("界界界(https://example.org/long/path)"),
+                "{text}"
+            );
+            assert!(
+                rows.iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.content.contains('界') && span.style == theme::LINK)
+            );
+        }
+        assert_eq!(&text(src, 6)[..3], ["Label", "  wide", "Value"]);
     }
 
     #[test]
